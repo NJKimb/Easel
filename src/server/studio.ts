@@ -1,0 +1,541 @@
+// The studio holds the official canvas: three layers on @napi-rs/canvas, the log of every
+// mark, undo checkpoints, the pen's position, the live feed, the person's nudges, and
+// pause/stop state. Viewers and the recorder subscribe to its events.
+
+import { createCanvas, type Canvas } from "@napi-rs/canvas";
+import { floodFill } from "../shared/fill.js";
+import { hexToRgb, rgbToHex } from "../shared/color.js";
+import type { FeedItem, FeedKind, Mode, PenState, ServerMsg, Status, TokenUsage } from "../shared/protocol.js";
+import { composite, ctxOf, Raster, strokeTargets, type Ctx2D, type Surface } from "../shared/raster.js";
+import {
+  LAYERS,
+  type CanvasSpec,
+  type FillMark,
+  type LayerName,
+  type Mark,
+  type PackedSample,
+  type Rect,
+  type StrokeMark,
+  type StrokeStyle,
+} from "../shared/types.js";
+
+export class StoppedError extends Error {
+  constructor() {
+    super("The session was stopped by the person watching.");
+  }
+}
+
+export type StudioEvent = ServerMsg | { type: "reset" };
+
+/** One end of a stroke, and the nearest ink that was already on its layer. */
+export interface EndProbe {
+  x: number;
+  y: number;
+  ink: { x: number; y: number; d: number } | null;
+}
+
+export interface StrokeEnds {
+  start: EndProbe;
+  end: EndProbe;
+  /** the stroke came back to where it started */
+  closed: boolean;
+}
+
+/** How far around a stroke's end to look for ink, in px. */
+export const PROBE_REACH = 24;
+const PROBE_ALPHA = 64;
+
+const CHECKPOINT_EVERY = 25;
+const MAX_CHECKPOINTS = 8;
+const FEED_LIMIT = 500;
+
+interface Checkpoint {
+  count: number;
+  layers: Record<LayerName, ReturnType<Ctx2D["getImageData"]>>;
+}
+
+export interface StudioLimits {
+  maxMarks: number;
+  maxTurns: number;
+}
+
+export class Studio {
+  readonly raster = new Raster((w, h) => createCanvas(w, h) as unknown as Surface);
+  width = 0;
+  height = 0;
+  paper = "#ffffff";
+  layers!: Record<LayerName, Canvas>;
+  private wet!: Canvas;
+  private smudgeSrc!: Canvas;
+
+  marks: Mark[] = [];
+  /** whether this drawing has had its review before signing */
+  reviewed = false;
+  readonly bounds = new Map<number, Rect>();
+  private checkpoints: Checkpoint[] = [];
+  private nextId = 1;
+
+  pen: PenState = { x: 0, y: 0, down: false, brush: "pencil", color: "#1b1b1f", size: 3 };
+  active: { id: number; style: StrokeStyle; samples: PackedSample[] } | null = null;
+  feed: FeedItem[] = [];
+  private nextFeedId = 1;
+  startedAt = Date.now();
+
+  status: Status;
+  speed = 1;
+  paused = false;
+  stopped = false;
+  nudges: string[] = [];
+  viewerUrl = "";
+
+  private listeners = new Set<(e: StudioEvent) => void>();
+  private resumeWaiters = new Set<() => void>();
+  private lock: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    spec: CanvasSpec,
+    readonly mode: Mode,
+    public limits: StudioLimits,
+  ) {
+    this.status = {
+      state: "idle",
+      turn: 0,
+      maxTurns: limits.maxTurns,
+      marks: 0,
+      maxMarks: limits.maxMarks,
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      model: null,
+      sessionId: null,
+      title: null,
+    };
+    this.reset(spec);
+  }
+
+  // ------------------------------------------------------------ lifecycle & events
+
+  reset(spec: CanvasSpec, sessionId: string | null = null): void {
+    this.width = spec.width;
+    this.height = spec.height;
+    this.paper = spec.paper;
+    this.layers = {
+      paint: createCanvas(spec.width, spec.height),
+      lines: createCanvas(spec.width, spec.height),
+      highlights: createCanvas(spec.width, spec.height),
+      sketch: createCanvas(spec.width, spec.height),
+    };
+    this.wet = createCanvas(spec.width, spec.height);
+    this.smudgeSrc = createCanvas(spec.width, spec.height);
+    this.marks = [];
+    this.reviewed = false;
+    this.bounds.clear();
+    this.checkpoints = [];
+    this.nextId = 1;
+    this.pen = { x: Math.round(spec.width * 0.92), y: Math.round(spec.height * 0.92), down: false, brush: "pencil", color: "#1b1b1f", size: 3 };
+    this.active = null;
+    this.feed = [];
+    this.startedAt = Date.now();
+    this.paused = false;
+    this.stopped = false;
+    this.nudges = [];
+    this.status = {
+      ...this.status,
+      state: "idle",
+      turn: 0,
+      marks: 0,
+      maxTurns: this.limits.maxTurns,
+      maxMarks: this.limits.maxMarks,
+      tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      sessionId,
+      title: null,
+    };
+    this.emit({ type: "reset" });
+  }
+
+  get spec(): CanvasSpec {
+    return { width: this.width, height: this.height, paper: this.paper };
+  }
+
+  on(fn: (e: StudioEvent) => void): () => void {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+
+  emit(e: StudioEvent): void {
+    for (const fn of this.listeners) {
+      try {
+        fn(e);
+      } catch (err) {
+        console.error("[easel] listener failed:", err);
+      }
+    }
+  }
+
+  elapsed(): number {
+    return Date.now() - this.startedAt;
+  }
+
+  addFeed(kind: FeedKind, text: string, image?: string): number {
+    const item: FeedItem = { id: this.nextFeedId++, kind, text, image, at: this.elapsed() };
+    this.feed.push(item);
+    if (this.feed.length > FEED_LIMIT) this.feed.splice(0, this.feed.length - FEED_LIMIT);
+    this.emit({ type: "feed", item });
+    return item.id;
+  }
+
+  appendFeed(id: number, text: string): void {
+    const item = this.feed.find((f) => f.id === id);
+    if (item) item.text += text;
+    this.emit({ type: "feed_append", id, text });
+  }
+
+  setStatus(patch: Partial<Status>): void {
+    this.status = { ...this.status, ...patch, marks: this.marks.length };
+    this.emit({ type: "status", status: this.status });
+  }
+
+  addTokens(u: Partial<TokenUsage>): void {
+    const t = this.status.tokens;
+    this.setStatus({
+      tokens: {
+        input: t.input + (u.input ?? 0),
+        output: t.output + (u.output ?? 0),
+        cacheRead: t.cacheRead + (u.cacheRead ?? 0),
+        cacheWrite: t.cacheWrite + (u.cacheWrite ?? 0),
+      },
+    });
+  }
+
+  setSpeed(speed: number): void {
+    this.speed = speed;
+    this.emit({ type: "speed", speed });
+  }
+
+  // ------------------------------------------------------------ control
+
+  pause(): void {
+    if (this.paused) return;
+    this.paused = true;
+    this.addFeed("system", "Paused by the person watching.");
+    this.setStatus({ state: "paused" });
+  }
+
+  resume(): void {
+    if (!this.paused && !this.stopped) return;
+    const wasStopped = this.stopped;
+    this.paused = false;
+    this.stopped = false;
+    for (const w of this.resumeWaiters) w();
+    this.resumeWaiters.clear();
+    this.addFeed("system", wasStopped ? "Drawing allowed again." : "Resumed.");
+    this.setStatus({ state: "waiting" });
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.paused = false;
+    for (const w of this.resumeWaiters) w();
+    this.resumeWaiters.clear();
+    this.addFeed("system", "Stopped by the person watching.");
+    this.setStatus({ state: "stopped" });
+  }
+
+  /** Wait until not paused. Returns false if `limitMs` passed first. Throws if stopped. */
+  async waitWhilePaused(limitMs = Infinity): Promise<boolean> {
+    if (this.stopped) throw new StoppedError();
+    if (!this.paused) return true;
+    const ok = await new Promise<boolean>((resolve) => {
+      const done = () => resolve(true);
+      this.resumeWaiters.add(done);
+      if (Number.isFinite(limitMs)) {
+        setTimeout(() => {
+          this.resumeWaiters.delete(done);
+          resolve(false);
+        }, limitMs);
+      }
+    });
+    if (this.stopped) throw new StoppedError();
+    return ok;
+  }
+
+  nudge(text: string): void {
+    const clean = text.trim().slice(0, 2000);
+    if (!clean) return;
+    this.nudges.push(clean);
+    this.addFeed("nudge", clean);
+  }
+
+  takeNudges(): string[] {
+    const n = this.nudges;
+    this.nudges = [];
+    return n;
+  }
+
+  /** Run tool work one call at a time: there is only one hand. */
+  exclusive<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lock.then(fn, fn);
+    this.lock = run.catch(() => undefined);
+    return run;
+  }
+
+  // ------------------------------------------------------------ marks
+
+  allocId(): number {
+    return this.nextId++;
+  }
+
+  ctx(layer: LayerName): Ctx2D {
+    return ctxOf(this.layers[layer] as unknown as Surface);
+  }
+
+  /** Where a stroke starts and ends, and how close each end comes to ink already on its layer. */
+  probeEnds(style: StrokeStyle, samples: readonly { x: number; y: number }[]): StrokeEnds | null {
+    if (!samples.length || style.layer === "all") return null;
+    const ctx = this.ctx(style.layer);
+    const probe = (p: { x: number; y: number }): EndProbe => {
+      const x0 = Math.max(0, Math.floor(p.x - PROBE_REACH));
+      const y0 = Math.max(0, Math.floor(p.y - PROBE_REACH));
+      const x1 = Math.min(this.width, Math.ceil(p.x + PROBE_REACH) + 1);
+      const y1 = Math.min(this.height, Math.ceil(p.y + PROBE_REACH) + 1);
+      const at = { x: Math.round(p.x), y: Math.round(p.y), ink: null as EndProbe["ink"] };
+      if (x1 <= x0 || y1 <= y0) return at;
+      const d = ctx.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+      let best = PROBE_REACH * PROBE_REACH + 1;
+      for (let j = 0; j < y1 - y0; j++) {
+        for (let i = 0; i < x1 - x0; i++) {
+          if (d[(j * (x1 - x0) + i) * 4 + 3]! <= PROBE_ALPHA) continue;
+          const dx = x0 + i + 0.5 - p.x;
+          const dy = y0 + j + 0.5 - p.y;
+          const d2 = dx * dx + dy * dy;
+          if (d2 < best) {
+            best = d2;
+            at.ink = { x: x0 + i, y: y0 + j, d: Math.sqrt(d2) };
+          }
+        }
+      }
+      return at;
+    };
+    const first = samples[0]!;
+    const last = samples[samples.length - 1]!;
+    let travel = 0;
+    for (let i = 1; i < samples.length; i++) travel += Math.hypot(samples[i]!.x - samples[i - 1]!.x, samples[i]!.y - samples[i - 1]!.y);
+    const near = Math.max(3, style.size);
+    // a loop whose end comes back to, or a little past, where it started (hand-drawn loops overshoot)
+    const reach = (p: { x: number; y: number }, from: number, to: number) => {
+      let best = Infinity;
+      for (let i = Math.max(0, from); i < Math.min(samples.length, to); i++) best = Math.min(best, Math.hypot(samples[i]!.x - p.x, samples[i]!.y - p.y));
+      return best;
+    };
+    const quarter = Math.ceil(samples.length / 4);
+    const closed =
+      travel > near * 6 &&
+      (Math.hypot(first.x - last.x, first.y - last.y) <= near || reach(last, 0, quarter) <= near * 1.5 || reach(first, samples.length - quarter, samples.length) <= near * 1.5);
+    return { start: probe(first), end: probe(last), closed };
+  }
+
+  /** Dry a finished stroke onto its layers and log it. */
+  commitStroke(mark: StrokeMark): Rect | null {
+    const rect = this.renderStroke(mark);
+    if (rect) this.bounds.set(mark.id, rect);
+    this.pushMark(mark);
+    return rect;
+  }
+
+  private renderStroke(mark: StrokeMark): Rect | null {
+    const targets = strokeTargets(mark.style.layer).map((l) => this.ctx(l));
+    let smudgeSource: Surface | undefined;
+    if (mark.style.brush === "smudge" && mark.style.layer !== "all") {
+      const sctx = ctxOf(this.smudgeSrc as unknown as Surface);
+      sctx.clearRect(0, 0, this.width, this.height);
+      sctx.drawImage(this.layers[mark.style.layer] as unknown as Surface, 0, 0);
+      smudgeSource = this.smudgeSrc as unknown as Surface;
+    }
+    return this.raster.renderStroke(targets, this.wet as unknown as Surface, mark.style, mark.samples, smudgeSource);
+  }
+
+  fill(args: Omit<FillMark, "kind" | "id">): { mark: FillMark | null; area: number; rect: Rect | null; reason?: string } {
+    const mark: FillMark = { kind: "fill", id: this.allocId(), ...args };
+    const res = this.applyFill(mark);
+    if (!res.area) return { mark: null, area: 0, rect: null, reason: res.reason };
+    if (res.rect) this.bounds.set(mark.id, res.rect);
+    this.pushMark(mark);
+    this.emit({ type: "fill_tap", x: mark.x, y: mark.y, color: mark.color, rect: res.rect });
+    this.emitLayer(mark.layer);
+    return { mark, area: res.area, rect: res.rect };
+  }
+
+  private applyFill(mark: FillMark): { area: number; rect: Rect | null; reason?: string } {
+    const { width: w, height: h } = this;
+    const view = createCanvas(w, h);
+    composite(ctxOf(view as unknown as Surface), w, h, this.paper, this.layers as unknown as Record<LayerName, Surface>, ["paint", "lines"]);
+    const reference = ctxOf(view as unknown as Surface).getImageData(0, 0, w, h).data;
+    const lines = this.ctx("lines").getImageData(0, 0, w, h).data;
+    const r = floodFill({ width: w, height: h, reference, lines, x: mark.x, y: mark.y, tolerance: mark.tolerance, gapClose: mark.gapClose });
+    if (!r.area || !r.bbox) return { area: 0, rect: null, reason: r.reason ?? "nothing to fill there" };
+    const box = r.bbox;
+    const tmp = createCanvas(box.w, box.h);
+    const tctx = ctxOf(tmp as unknown as Surface);
+    if (mark.gradient) {
+      const rawCtx = tmp.getContext("2d");
+      let grad: CanvasGradient;
+      if (mark.gradient.style === "radial") {
+        const from = mark.gradient.from ?? [box.x + box.w / 2, box.y + box.h / 2];
+        const to = mark.gradient.to ?? [box.x + box.w, box.y + box.h];
+        const fx = from[0] - box.x;
+        const fy = from[1] - box.y;
+        const radius = Math.max(1, Math.hypot(to[0] - from[0], to[1] - from[1]));
+        grad = rawCtx.createRadialGradient(fx, fy, 0, fx, fy, radius);
+      } else {
+        const from = mark.gradient.from ?? [box.x, box.y];
+        const to = mark.gradient.to ?? [box.x, box.y + box.h];
+        grad = rawCtx.createLinearGradient(from[0] - box.x, from[1] - box.y, to[0] - box.x, to[1] - box.y);
+      }
+      grad.addColorStop(0, mark.color);
+      grad.addColorStop(1, mark.gradient.color);
+      rawCtx.fillStyle = grad;
+      rawCtx.fillRect(0, 0, box.w, box.h);
+      const img = tctx.getImageData(0, 0, box.w, box.h);
+      for (let y = 0; y < box.h; y++) {
+        for (let x = 0; x < box.w; x++) {
+          const idx = (box.y + y) * w + box.x + x;
+          img.data[(y * box.w + x) * 4 + 3] = r.alpha ? r.alpha[idx] : (r.mask[idx] ? 255 : 0);
+        }
+      }
+      tctx.putImageData(img, 0, 0);
+    } else {
+      const { r: cr, g: cg, b: cb } = hexToRgb(mark.color);
+      const img = tctx.getImageData(0, 0, box.w, box.h);
+      for (let y = 0; y < box.h; y++) {
+        for (let x = 0; x < box.w; x++) {
+          const idx = (box.y + y) * w + box.x + x;
+          const a = r.alpha ? r.alpha[idx] : (r.mask[idx] ? 255 : 0);
+          if (!a) continue;
+          const o = (y * box.w + x) * 4;
+          img.data[o] = cr;
+          img.data[o + 1] = cg;
+          img.data[o + 2] = cb;
+          img.data[o + 3] = a;
+        }
+      }
+      tctx.putImageData(img, 0, 0);
+    }
+    const ctx = this.ctx(mark.layer);
+    ctx.save();
+    ctx.globalAlpha = mark.opacity ?? 1;
+    ctx.globalCompositeOperation = "source-over";
+    ctx.drawImage(tmp as unknown as Surface, box.x, box.y);
+    ctx.restore();
+    return { area: r.area, rect: box };
+  }
+
+  clearLayer(layer: LayerName): void {
+    const mark: Mark = { kind: "clear", id: this.allocId(), layer };
+    this.applyClear(layer);
+    this.pushMark(mark);
+    this.emitLayer(layer);
+  }
+
+  private applyClear(layer: LayerName): void {
+    this.ctx(layer).clearRect(0, 0, this.width, this.height);
+  }
+
+  setPaper(color: string): void {
+    this.paper = color;
+    this.emit({ type: "paper", color });
+  }
+
+  private pushMark(mark: Mark): void {
+    this.marks.push(mark);
+    if (this.marks.length % CHECKPOINT_EVERY === 0) this.saveCheckpoint();
+    this.setStatus({});
+  }
+
+  private saveCheckpoint(): void {
+    const layers = {} as Checkpoint["layers"];
+    for (const l of LAYERS) layers[l] = this.ctx(l).getImageData(0, 0, this.width, this.height);
+    this.checkpoints.push({ count: this.marks.length, layers });
+    if (this.checkpoints.length > MAX_CHECKPOINTS) this.checkpoints.shift();
+  }
+
+  /** Take back the last `count` marks. Returns what was removed, oldest first. */
+  undo(count: number): Mark[] {
+    const n = Math.max(0, Math.min(count, this.marks.length));
+    if (!n) return [];
+    const removed = this.marks.slice(this.marks.length - n);
+    this.rebuild(this.marks.slice(0, this.marks.length - n));
+    return removed;
+  }
+
+  /** Remove specific marks (rolling back strokes drawn from a turn that did not complete). */
+  removeMarks(ids: Set<number>): Mark[] {
+    if (!ids.size) return [];
+    const removed = this.marks.filter((m) => ids.has(m.id));
+    if (!removed.length) return [];
+    this.rebuild(this.marks.filter((m) => !ids.has(m.id)));
+    return removed;
+  }
+
+  /** Restore the newest checkpoint that is still a prefix of `keep`, then replay the rest. */
+  private rebuild(keep: Mark[]): void {
+    let prefix = 0;
+    while (prefix < keep.length && prefix < this.marks.length && keep[prefix] === this.marks[prefix]) prefix++;
+    this.checkpoints = this.checkpoints.filter((c) => c.count <= prefix);
+    const cp = this.checkpoints[this.checkpoints.length - 1];
+    for (const l of LAYERS) {
+      const ctx = this.ctx(l);
+      ctx.clearRect(0, 0, this.width, this.height);
+      if (cp) ctx.putImageData(cp.layers[l], 0, 0);
+    }
+    const from = cp ? cp.count : 0;
+    this.marks = keep.slice(0, from);
+    for (const mark of keep.slice(from)) {
+      if (mark.kind === "stroke") this.renderStroke(mark);
+      else if (mark.kind === "fill") this.applyFill(mark);
+      else this.applyClear(mark.layer);
+      this.marks.push(mark);
+      if (this.marks.length % CHECKPOINT_EVERY === 0) this.saveCheckpoint();
+    }
+    for (const id of [...this.bounds.keys()]) if (!keep.some((m) => m.id === id)) this.bounds.delete(id);
+    for (const l of LAYERS) this.emitLayer(l);
+    this.setStatus({});
+  }
+
+  // ------------------------------------------------------------ reading the canvas
+
+  /** The visible picture (paper + layers), optionally only some layers. */
+  view(only?: readonly LayerName[]): Canvas {
+    const c = createCanvas(this.width, this.height);
+    composite(ctxOf(c as unknown as Surface), this.width, this.height, this.paper, this.layers as unknown as Record<LayerName, Surface>, only);
+    return c;
+  }
+
+  sampleColor(x: number, y: number): string {
+    const ctx = ctxOf(this.view() as unknown as Surface);
+    const d = ctx.getImageData(Math.round(x), Math.round(y), 1, 1).data;
+    return rgbToHex(d[0], d[1], d[2]);
+  }
+
+  layerDataUrl(layer: LayerName): string {
+    return "data:image/png;base64," + this.layers[layer].encodeSync("png").toString("base64");
+  }
+
+  emitLayer(layer: LayerName): void {
+    if (!this.listeners.size) return;
+    this.emit({ type: "layer_snapshot", layer, png: this.layerDataUrl(layer) });
+  }
+
+  markBounds(marks: Mark[]): Rect | null {
+    let out: Rect | null = null;
+    for (const m of marks) {
+      const r = this.bounds.get(m.id) ?? (m.kind === "clear" ? { x: 0, y: 0, w: this.width, h: this.height } : null);
+      if (!r) continue;
+      if (!out) out = { ...r };
+      else {
+        const x = Math.min(out.x, r.x);
+        const y = Math.min(out.y, r.y);
+        out = { x, y, w: Math.max(out.x + out.w, r.x + r.w) - x, h: Math.max(out.y + out.h, r.y + r.h) - y };
+      }
+    }
+    return out;
+  }
+
+}

@@ -1,0 +1,38 @@
+{
+  "name": "easel",
+  "version": "0.1.0",
+  "description": "A harness that lets LLMs draw on a canvas by hand, gesture by gesture, while you watch live.",
+  "type": "module",
+  "private": true,
+  "bin": {
+    "easel": "dist/server/index.js"
+  },
+  "scripts": {
+    "build:viewer": "node scripts/build-viewer.mjs",
+    "build:server": "tsc -p tsconfig.build.json",
+    "build": "npm run build:viewer && npm run build:server",
+    "dev": "npm run build:viewer && tsx src/server/index.ts serve --open",
+    "serve": "npm run build:viewer && tsx src/server/index.ts serve",
+    "mcp": "tsx src/server/index.ts mcp",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.20.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@napi-rs/canvas": "^1.2.1",
+    "ws": "^8.23.2",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

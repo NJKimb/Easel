@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Easel</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M6 26 L16 5 L26 26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M10.5 17 H21.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+          <circle cx="16" cy="5" r="2.6" fill="#c0532b" />
+        </svg>
+        <span class="name">Easel</span>
+        <span class="mode" id="mode"></span>
+      </div>
+      <div class="status" id="status" data-state="idle">
+        <span class="dot"></span>
+        <span id="status-text">Connecting…</span>
+      </div>
+      <div class="counters" id="counters"></div>
+    </header>
+
+    <main>
+      <section class="desk">
+        <div class="stage-area" id="stage-area">
+          <div class="stage-frame" id="stage-frame">
+            <div class="stage" id="stage"></div>
+            <div class="titlecard hidden" id="titlecard"></div>
+          </div>
+          <div class="replay-banner hidden" id="replay-banner">
+            <span id="replay-label">Replay</span>
+            <div class="progress"><div id="replay-progress"></div></div>
+            <button id="exit-replay" type="button">Back to live</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <div class="seg" id="speed" role="group" aria-label="Pen speed"></div>
+          <div class="spacer"></div>
+          <button id="pause" type="button">Pause</button>
+          <button id="stop" type="button" class="danger">Stop</button>
+          <a id="download" class="btn" href="/api/canvas.png" download="easel.png">Download PNG</a>
+          <button id="sessions-btn" type="button">Replays</button>
+        </div>
+      </section>
+
+      <aside class="side">
+        <div class="side-head">
+          <span>Studio log</span>
+          <button id="new-btn" type="button" class="link hidden">New drawing</button>
+        </div>
+        <form id="start" class="card start hidden" autocomplete="off">
+          <label for="prompt">What should the artist draw?</label>
+          <textarea id="prompt" rows="3" placeholder="A lighthouse on a cliff at sunset" required></textarea>
+          <div class="row">
+            <label>Model<select id="model"></select></label>
+            <label><span id="effort-label">Effort</span><select id="effort"></select></label>
+          </div>
+          <div class="row">
+            <label>Paper size
+              <select id="canvas">
+                <option value="landscape">Landscape 1024×768</option>
+                <option value="portrait">Portrait 768×1024</option>
+                <option value="square">Square 896×896</option>
+              </select>
+            </label>
+            <label>Paper<input id="paper" type="color" value="#fbf8f1" /></label>
+          </div>
+          <button type="submit" class="primary">Start drawing</button>
+          <p class="hint hidden" id="cred-hint">
+            No Claude credentials found. In a terminal run <code>ant auth login</code> (or set <code>ANTHROPIC_API_KEY</code>), then restart Easel.
+          </p>
+          <p class="hint hidden" id="gemini-cred-hint">
+            No Gemini API key found. Set <code>GEMINI_API_KEY</code> (or <code>GOOGLE_API_KEY</code>) in your terminal, then restart Easel.
+          </p>
+          <p class="hint muted hidden" id="ollama-hint"></p>
+        </form>
+        <div id="feed" class="feed" aria-live="polite"></div>
+        <form id="nudge" class="composer" autocomplete="off">
+          <input id="nudge-text" placeholder="Say something to the artist…" maxlength="2000" />
+          <button type="submit">Send</button>
+        </form>
+      </aside>
+    </main>
+
+    <dialog id="sessions">
+      <div class="dialog-head">
+        <h2>Replays</h2>
+        <button type="button" class="link" id="sessions-close">Close</button>
+      </div>
+      <div id="sessions-list" class="sessions-list"></div>
+    </dialog>
+
+    <dialog id="lightbox">
+      <img id="lightbox-img" alt="What the artist saw" />
+      <p id="lightbox-caption"></p>
+    </dialog>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>
