@@ -86,6 +86,7 @@ export class Studio {
   speed = 1;
   paused = false;
   stopped = false;
+  private pausedFrom: Status["state"] | null = null;
   nudges: string[] = [];
   viewerUrl = "";
 
@@ -132,6 +133,7 @@ export class Studio {
     this.startedAt = Date.now();
     this.paused = false;
     this.stopped = false;
+    this.pausedFrom = null;
     this.nudges = [];
     this.status = {
       ...this.status,
@@ -211,6 +213,7 @@ export class Studio {
   pause(): void {
     if (this.paused) return;
     this.paused = true;
+    this.pausedFrom = this.status.state;
     this.addFeed("system", "Paused by the person watching.");
     this.setStatus({ state: "paused" });
   }
@@ -218,11 +221,21 @@ export class Studio {
   resume(): void {
     if (!this.paused && !this.stopped) return;
     const wasStopped = this.stopped;
+    const next: Status["state"] = wasStopped
+      ? this.mode === "runner"
+        ? "thinking"
+        : "waiting"
+      : this.pausedFrom && this.pausedFrom !== "paused"
+        ? this.pausedFrom
+        : this.mode === "runner"
+          ? "thinking"
+          : "waiting";
     this.paused = false;
     this.stopped = false;
+    this.pausedFrom = null;
     this.wakeWaiters();
     this.addFeed("system", wasStopped ? "Drawing allowed again." : "Resumed.");
-    this.setStatus({ state: "waiting" });
+    this.setStatus({ state: next });
   }
 
   stop(): void {

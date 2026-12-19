@@ -139,7 +139,11 @@ if (mode === "runner") {
   });
   mcpHttp = createHttpMcpHandler(studio, env, pkg.version, {
     beforeCall: () => {
-      studio.setStatus({ turn: studio.status.turn + 1 });
+      if (studio.status.state === "waiting") {
+        studio.setStatus({ state: "thinking", turn: studio.status.turn + 1 });
+      } else {
+        studio.setStatus({ turn: studio.status.turn + 1 });
+      }
       return null;
     },
   });

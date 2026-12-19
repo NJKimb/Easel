@@ -19,7 +19,7 @@ import {
 import { createHttpMcpHandler } from "../src/server/mcp.js";
 import { PenDriver } from "../src/server/pen.js";
 import { Studio } from "../src/server/studio.js";
-import type { ToolEnv } from "../src/server/tools.js";
+import { runTool, type ToolEnv } from "../src/server/tools.js";
 
 function parseSseOrJson(body: string, contentType: string | null): unknown {
   if (contentType?.includes("text/event-stream")) {
@@ -95,6 +95,17 @@ Available models:
       parseCliStreamLine('{"type":"result","stats":{"input_tokens":100,"output_tokens":40,"cached_tokens":10}}'),
     ).toEqual({
       usage: { input: 100, output: 40, cacheRead: 10 },
+    });
+    expect(
+      parseCliStreamLine('{"event":"result","result":{"usage":{"prompt_tokens":150,"completion_tokens":45}}}'),
+    ).toEqual({
+      usage: { input: 150, output: 45, cacheRead: 0 },
+    });
+    expect(parseCliStreamLine('{"event":"thinking","text":"Considering lighting"}')).toEqual({
+      thinking: "Considering lighting",
+    });
+    expect(parseCliStreamLine('{"type":"content_block_delta","delta":{"type":"text_delta","text":"hi"}}')).toEqual({
+      text: "hi",
     });
     expect(parseCliStreamLine("not json")).toBeNull();
   });
@@ -259,5 +270,23 @@ describe("Streamable HTTP MCP endpoint", () => {
     expect(drawJson.result.isError).toBeFalsy();
     expect(studio.marks).toHaveLength(1);
     expect(studio.sampleColor(110, 100)).toMatch(/^#d[0-9a-f]{5}$/);
+  });
+
+  it("keeps runner status in thinking after look/draw and restores it across pause/resume", async () => {
+    const studio = new Studio({ width: 300, height: 200, paper: "#fbf8f1" }, "runner", { maxMarks: 50, maxTurns: 10 });
+    studio.setSpeed(0);
+    const pen = new PenDriver(studio);
+    const env: ToolEnv = { studio, pen, mode: "runner", imageFormat: "png", glimpses: false };
+
+    await runTool("look", {}, env);
+    expect(studio.status.state).toBe("thinking");
+
+    await runTool("draw", { tool: "ink", strokes: [{ points: [[20, 40], [100, 40]] }] }, env);
+    expect(studio.status.state).toBe("thinking");
+
+    studio.pause();
+    expect(studio.status.state).toBe("paused");
+    studio.resume();
+    expect(studio.status.state).toBe("thinking");
   });
 });

@@ -235,12 +235,23 @@ function extractPartsText(value: unknown): { text: string; thinking: string } {
 }
 
 function extractUsage(obj: Record<string, unknown>): CliUsage | undefined {
+  const result = obj.result && typeof obj.result === "object" ? (obj.result as Record<string, unknown>) : undefined;
   const src =
     (obj.stats && typeof obj.stats === "object" ? (obj.stats as Record<string, unknown>) : undefined) ??
-    (obj.usage && typeof obj.usage === "object" ? (obj.usage as Record<string, unknown>) : undefined);
+    (obj.usage && typeof obj.usage === "object" ? (obj.usage as Record<string, unknown>) : undefined) ??
+    (result?.usage && typeof result.usage === "object" ? (result.usage as Record<string, unknown>) : undefined) ??
+    (result?.stats && typeof result.stats === "object" ? (result.stats as Record<string, unknown>) : undefined);
   if (!src) return undefined;
   const input = pickNumber(src, "input_tokens", "inputTokens", "prompt_tokens", "promptTokenCount");
-  const output = pickNumber(src, "output_tokens", "outputTokens", "candidates_tokens", "candidatesTokenCount");
+  const output = pickNumber(
+    src,
+    "output_tokens",
+    "outputTokens",
+    "completion_tokens",
+    "completionTokens",
+    "candidates_tokens",
+    "candidatesTokenCount",
+  );
   const cacheRead = pickNumber(src, "cache_read_input_tokens", "cached_tokens", "cached", "cachedContentTokenCount");
   if (!input && !output && !cacheRead) return undefined;
   return { input, output, cacheRead };
@@ -259,31 +270,51 @@ export function parseCliStreamLine(line: string): ParsedCliEvent | null {
   if (!obj || typeof obj !== "object") return null;
 
   const out: ParsedCliEvent = {};
-  const sessionId = pickString(obj, "session_id", "conversation_id", "sessionId");
+  const payload = (
+    obj.result && typeof obj.result === "object"
+      ? obj.result
+      : obj.data && typeof obj.data === "object"
+        ? obj.data
+        : obj
+  ) as Record<string, unknown>;
+  const sessionId =
+    pickString(obj, "session_id", "conversation_id", "sessionId") ??
+    pickString(payload, "session_id", "conversation_id", "sessionId");
   if (sessionId) out.sessionId = sessionId;
 
-  const type = typeof obj.type === "string" ? obj.type : "";
+  const type = pickString(obj, "type", "event") ?? "";
   if (type === "thinking" || type === "thought") {
-    const t = pickString(obj, "text", "thinking", "content", "delta");
+    const t = pickString(obj, "text", "thinking", "content", "delta") ?? pickString(payload, "text", "thinking", "content", "delta");
     if (t) out.thinking = t;
   } else if (type === "message" && obj.role === "assistant") {
     const extracted = extractPartsText(obj.content);
     if (extracted.thinking) out.thinking = (out.thinking ?? "") + extracted.thinking;
     if (extracted.text) out.text = extracted.text;
   } else if (type === "text") {
-    const t = pickString(obj, "text", "content", "delta");
+    const t = pickString(obj, "text", "content", "delta") ?? pickString(payload, "text", "content", "delta");
     if (t) out.text = t;
+  } else if (type === "delta" || type === "content_block_delta") {
+    const delta = (obj.delta && typeof obj.delta === "object" ? obj.delta : payload) as Record<string, unknown>;
+    const dt = pickString(delta, "type") ?? "";
+    if (dt === "thinking_delta" || typeof delta.thinking === "string") {
+      const t = pickString(delta, "thinking", "text");
+      if (t) out.thinking = t;
+    } else if (dt === "text_delta" || typeof delta.text === "string") {
+      const t = pickString(delta, "text");
+      if (t) out.text = t;
+    }
   } else if (type === "assistant") {
     const msg = obj.message && typeof obj.message === "object" ? (obj.message as Record<string, unknown>) : obj;
     const extracted = extractPartsText(msg.content);
     if (extracted.thinking) out.thinking = (out.thinking ?? "") + extracted.thinking;
     if (extracted.text) out.text = extracted.text;
   } else if (type === "tool_use") {
-    const name = pickString(obj, "tool_name", "name");
+    const name = pickString(obj, "tool_name", "name") ?? pickString(payload, "tool_name", "name");
     if (name) out.toolUse = name;
   } else if (type === "error") {
     const msg =
       pickString(obj, "message") ??
+      pickString(payload, "message") ??
       (typeof obj.error === "string"
         ? obj.error
         : obj.error && typeof obj.error === "object"
@@ -291,10 +322,10 @@ export function parseCliStreamLine(line: string): ParsedCliEvent | null {
           : undefined);
     if (msg) out.error = msg;
   } else if (type === "result") {
-    const usage = extractUsage(obj);
+    const usage = extractUsage(obj) ?? extractUsage(payload);
     if (usage) out.usage = usage;
-    if (obj.status === "error" || obj.is_error === true) {
-      const msg = pickString(obj, "error", "message");
+    if (obj.status === "error" || obj.status === "ERROR" || obj.is_error === true) {
+      const msg = pickString(obj, "error", "message") ?? pickString(payload, "error", "message");
       if (msg) out.error = msg;
     }
   } else if (obj.part && typeof obj.part === "object") {

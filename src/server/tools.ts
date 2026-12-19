@@ -291,7 +291,9 @@ export async function runTool(name: string, rawInput: unknown, env: ToolEnv, cal
         const first = result.content.find((c) => c.type === "text");
         reportRejected(env, name, first?.type === "text" ? first.text : "rejected", rawInput);
       }
-      if (st.status.state === "drawing" || st.status.state === "looking") st.setStatus({ state: "waiting" });
+      if (st.status.state === "drawing" || st.status.state === "looking") {
+        st.setStatus({ state: env.mode === "runner" ? "thinking" : "waiting" });
+      }
       return withFooter(result, env);
     } catch (err) {
       if (err instanceof StoppedError) return fail(err.message + " Stop drawing now.");
