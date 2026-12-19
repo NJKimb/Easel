@@ -176,6 +176,7 @@ if (mode === "mcp") {
     openViewer: opt.open ? () => openBrowser(hub.url) : undefined,
   });
   log("MCP server ready on stdio");
+  process.stdin.on("end", () => void shutdown());
   process.stdin.on("close", () => void shutdown());
 } else {
   if (opt.open) openBrowser(hub.url);

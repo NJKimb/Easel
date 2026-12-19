@@ -131,12 +131,16 @@ class CliSession implements AgentSession {
   }
 
   async run(req: AgentRunRequest, on: AgentEvents): Promise<{ error?: string }> {
+    const systemRules =
+      this.cli === "antigravity"
+        ? `${req.system}\n\nAlways call tools on the "easel_easel" MCP server (never a global "easel" server).`
+        : req.system;
     const result = await runGoogleCli({
       kind: this.cli,
       model: this.model,
       effort: this.effort,
       prompt: req.message,
-      systemRules: req.system,
+      systemRules,
       mcpUrl: req.tools.url,
       mcpToken: req.tools.token,
       resumeId: this.sessionId,

@@ -127,7 +127,15 @@ claude mcp add easel -- node /path/to/Easel/dist/server/index.js mcp --open
 }
 ```
 
-**Antigravity and Gemini CLI:** run `agy` or `gemini` in the Easel folder. The configs in `.agents/` and `.gemini/` register Easel for them.
+**Antigravity (`agy`):** register Easel once:
+
+```
+agy mcp add easel -- node /path/to/Easel/dist/server/index.js mcp --open
+```
+
+Verify with `agy mcp list`, then start a new `agy` session.
+
+**Gemini CLI:** run `gemini` in the Easel folder; `.gemini/settings.json` registers Easel for it.
 
 Then ask: *"Use easel to draw a fox in the snow."*
 - With `--open`, the viewer opens on the first tool call.
