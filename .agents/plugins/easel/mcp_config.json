@@ -2,7 +2,7 @@
   "mcpServers": {
     "easel": {
       "command": "node",
-      "args": ["dist/server/index.js", "mcp", "--open"]
+      "args": ["${PLUGIN_ROOT}/mcp.mjs", "mcp", "--open"]
     }
   }
 }
