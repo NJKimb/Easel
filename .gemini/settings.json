@@ -2,7 +2,7 @@
   "mcpServers": {
     "easel": {
       "command": "node",
-      "args": ["C:/Projects/Draw-Harness/dist/server/index.js", "mcp", "--open"]
+      "args": ["dist/server/index.js", "mcp", "--open"]
     }
   }
 }

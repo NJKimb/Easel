@@ -162,7 +162,7 @@ How Easel adapts to local models:
 To have Claude Code itself run on an Ollama model and draw through Easel's MCP server, start it from this folder with Ollama's launcher. Claude Code then picks up the `.mcp.json` here:
 
 ```
-cd C:/Projects/Draw-Harness
+cd /path/to/Easel
 ollama launch claude
 ```
 
@@ -187,7 +187,7 @@ Easel is also an MCP server. In MCP mode no API key is needed; the client's own 
 **Claude Code:** this repo ships a `.mcp.json`, so starting Claude Code in this folder offers the `easel` server. Elsewhere:
 
 ```
-claude mcp add easel -- node C:/Projects/Draw-Harness/dist/server/index.js mcp --open
+claude mcp add easel -- node /path/to/Easel/dist/server/index.js mcp --open
 ```
 
 **Claude Desktop:** add this to `claude_desktop_config.json`:
@@ -197,7 +197,7 @@ claude mcp add easel -- node C:/Projects/Draw-Harness/dist/server/index.js mcp -
   "mcpServers": {
     "easel": {
       "command": "node",
-      "args": ["C:/Projects/Draw-Harness/dist/server/index.js", "mcp", "--open"]
+      "args": ["/path/to/Easel/dist/server/index.js", "mcp", "--open"]
     }
   }
 }
