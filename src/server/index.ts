@@ -5,7 +5,8 @@
 //   easel mcp     run as an MCP server over stdio (and start the viewer)
 //
 // This file reads the command line and wires the pieces together. The viewer's buttons
-// are handled in controls.ts, MCP sessions in mcp.ts, and the model backends in providers/.
+// are handled in controls.ts, MCP (stdio and the local /mcp endpoint) in mcp.ts, and the
+// model backends in providers/.
 
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -17,12 +18,16 @@ import type { Mode } from "../shared/protocol.js";
 import { CANVAS_PRESETS, DEFAULT_PAPER, type CanvasSpec } from "../shared/types.js";
 import { viewerControls } from "./controls.js";
 import { startHub } from "./http.js";
-import { startMcp } from "./mcp.js";
+import { createHttpMcpHandler, startMcp, type HttpMcpHandler } from "./mcp.js";
 import { PenDriver } from "./pen.js";
 import {
+  ANTIGRAVITY_EFFORTS,
+  ANTIGRAVITY_PREFIX,
   CLAUDE_EFFORTS,
   DEFAULT_EFFORT,
   DEFAULT_MODEL,
+  GEMINI_CLI_EFFORTS,
+  GEMINI_CLI_PREFIX,
   GEMINI_EFFORTS,
   GEMINI_PREFIX,
   OLLAMA_EFFORTS,
@@ -39,8 +44,8 @@ import type { ImageFormat } from "./vision.js";
 const USAGE = `Easel: LLMs draw by hand while you watch.
 
 Usage:
-  easel serve [options]   viewer + built-in runner for Claude, Gemini or Ollama models (open the URL, type a prompt)
-  easel mcp [options]     MCP server over stdio for Claude Code, Claude Desktop, etc.
+  easel serve [options]   viewer + built-in runner for Claude, Google AI Pro (CLIs), Gemini API, or Ollama models
+  easel mcp [options]     MCP server over stdio for Claude Code, Antigravity, Gemini CLI, Claude Desktop, etc.
 
 Options:
   --port <n>            viewer port (default 4777; the next free port is used if taken)
@@ -52,10 +57,13 @@ Options:
   --max-marks <n>       marks allowed per session (default 1500)
   --max-turns <n>       model turns per session, serve only (default 160)
   --model <id>          default model, serve only (default ${DEFAULT_MODEL});
-                        a Gemini model is written ${GEMINI_PREFIX}<name>, e.g. ${GEMINI_PREFIX}gemini-4-hydrogen
+                        Google AI Pro (no API key): ${ANTIGRAVITY_PREFIX}auto or ${GEMINI_CLI_PREFIX}auto
+                        a Gemini API model is written ${GEMINI_PREFIX}<name>, e.g. ${GEMINI_PREFIX}gemini-4-hydrogen
                         an Ollama model is written ${OLLAMA_PREFIX}<name>, e.g. ${OLLAMA_PREFIX}qwen3-vl:8b
   --effort <level>      default effort, serve only: ${CLAUDE_EFFORTS.join(", ")} (default ${DEFAULT_EFFORT});
-                        for Gemini models: ${GEMINI_EFFORTS.join(", ")} (thinking);
+                        for Antigravity CLI: ${ANTIGRAVITY_EFFORTS.join(", ")};
+                        for Gemini CLI: ${GEMINI_CLI_EFFORTS.join(", ")};
+                        for Gemini API models: ${GEMINI_EFFORTS.join(", ")} (thinking);
                         for Ollama models: ${OLLAMA_EFFORTS.join(" or ")} (thinking)
   --ollama-url <url>    where Ollama listens (default $OLLAMA_HOST or http://127.0.0.1:11434)
   --ollama-context <n>  context size to ask Ollama for, in tokens (default 16384)
@@ -116,6 +124,8 @@ const recorder = new Recorder(studio, resolve(opt["sessions-dir"] ?? join(root, 
 const env: ToolEnv = { studio, pen, mode, imageFormat, glimpses: !opt["no-glimpse"], critique: !opt["no-critique"] };
 
 let runner: Runner | null = null;
+/** in serve mode, the local MCP endpoint agent backends (the Google AI Pro CLIs) draw through */
+let mcpHttp: HttpMcpHandler | null = null;
 if (mode === "runner") {
   const providers = new Providers({
     ollama: { url: ollamaUrl(opt["ollama-url"] ?? process.env.OLLAMA_HOST), context: Math.max(4096, positiveInt(opt["ollama-context"], 16384)) },
@@ -126,6 +136,12 @@ if (mode === "runner") {
     effort: providers.resolveEffort(model, opt.effort),
     maxTurns,
     liveInk: !opt["no-live-ink"],
+  });
+  mcpHttp = createHttpMcpHandler(studio, env, pkg.version, {
+    beforeCall: () => {
+      studio.setStatus({ turn: studio.status.turn + 1 });
+      return null;
+    },
   });
 }
 
@@ -141,8 +157,10 @@ const hub = await startHub(studio, {
   recorder,
   runnerChoices: () => runner?.choices() ?? null,
   beforeHello: () => runner?.refreshModels() ?? Promise.resolve(),
+  mcpHandler: mcpHttp?.handle,
   onClientMessage: viewerControls({ studio, recorder, runner, sheet }),
 });
+if (mcpHttp) runner?.setToolEndpoint({ url: `${hub.url}/mcp`, token: mcpHttp.token });
 log(`viewer: ${hub.url}`);
 
 if (mode === "mcp") {
@@ -171,6 +189,7 @@ async function shutdown(): Promise<void> {
   closing = true;
   runner?.halt();
   recorder.end();
+  await mcpHttp?.close().catch(() => undefined);
   await hub.close().catch(() => undefined);
   process.exit(0);
 }

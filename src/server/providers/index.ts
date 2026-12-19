@@ -5,11 +5,13 @@ import type { RunnerChoices } from "../../shared/protocol.js";
 import { ClaudeProvider } from "./claude.js";
 import { pickEffort, type Provider } from "./common.js";
 import { GeminiProvider } from "./gemini.js";
+import { AntigravityProvider, GeminiCliProvider } from "./google-cli.js";
 import { OllamaProvider, type OllamaOptions } from "./ollama.js";
 
 export { CLAUDE_EFFORTS, CLAUDE_MODELS } from "./claude.js";
-export type { Provider, ProviderSession } from "./common.js";
+export type { AgentSession, Provider, ProviderSession, ToolEndpoint, TurnSession } from "./common.js";
 export { GEMINI_EFFORTS, GEMINI_PREFIX } from "./gemini.js";
+export { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI_PREFIX } from "./google-cli.js";
 export { ollamaUrl } from "./ollama-api.js";
 export { OLLAMA_EFFORTS, OLLAMA_PREFIX } from "./ollama.js";
 
@@ -24,7 +26,8 @@ export class Providers {
   readonly list: readonly Provider[];
 
   constructor(opts: ProviderOptions) {
-    this.list = [new ClaudeProvider(), new GeminiProvider(), new OllamaProvider(opts.ollama)];
+    // in the order the start form lists them
+    this.list = [new ClaudeProvider(), new AntigravityProvider(), new GeminiCliProvider(), new GeminiProvider(), new OllamaProvider(opts.ollama)];
   }
 
   /** The provider that serves a model id, if any does. */

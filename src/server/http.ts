@@ -19,6 +19,8 @@ export interface HubOptions {
   runnerChoices: () => RunnerChoices | null;
   /** Called before a viewer gets its hello, e.g. to look for new Ollama models. */
   beforeHello?: () => Promise<void>;
+  /** Optional local-only Streamable HTTP MCP handler mounted at /mcp. */
+  mcpHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   onClientMessage: (msg: ClientMsg) => void;
 }
 
@@ -155,6 +157,13 @@ function isClientMsg(m: unknown): m is ClientMsg {
 function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: HubOptions): void {
   const url = new URL(req.url ?? "/", "http://local");
   const path = decodeURIComponent(url.pathname);
+  if (path === "/mcp" && opts.mcpHandler) {
+    void opts.mcpHandler(req, res).catch((err) => {
+      console.error("[easel] /mcp error:", err);
+      if (!res.headersSent) reply(res, 500, "mcp handler error");
+    });
+    return;
+  }
   if (req.method !== "GET" && req.method !== "HEAD") return reply(res, 405, "method not allowed");
 
   if (path === "/api/canvas.png") {

@@ -1,0 +1,166 @@
+// Google AI Pro through its local CLIs (Antigravity CLI and Gemini CLI), using the
+// process side in google-cli-api.ts. Each CLI is an agent: it runs its own loop and draws
+// through Easel's local MCP endpoint, so these providers open agent sessions.
+
+import type { ModelChoice, ProviderInfo } from "../../shared/protocol.js";
+import type { AgentEvents, AgentRunRequest, AgentSession, Provider } from "./common.js";
+import {
+  ANTIGRAVITY_EFFORTS,
+  ANTIGRAVITY_MODELS,
+  ANTIGRAVITY_PREFIX,
+  discoverAntigravity,
+  discoverGeminiCli,
+  GEMINI_CLI_EFFORTS,
+  GEMINI_CLI_MODELS,
+  GEMINI_CLI_PREFIX,
+  runGoogleCli,
+  type AntigravityStatus,
+  type GeminiCliStatus,
+} from "./google-cli-api.js";
+
+export { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI_PREFIX };
+
+type CliKind = "antigravity" | "gemini-cli";
+
+const AUTO_LABEL = "Auto (Google AI Pro default)";
+const SIGN_IN_TROUBLE = /sign\s*in|not signed in|login|auth/i;
+
+/** The model list for one CLI: its known models, plus the configured default if missing. */
+function cliModels(p: Provider, prefix: string, names: readonly string[], defaultModel: string, extra: Pick<ModelChoice, "usable" | "note">): ModelChoice[] {
+  const models: ModelChoice[] = names.map((name) => ({ id: prefix + name, label: name === "auto" ? AUTO_LABEL : name, provider: p.id, ...extra }));
+  if (p.owns(defaultModel) && !models.some((m) => m.id === defaultModel)) {
+    models.push({ id: defaultModel, label: defaultModel.slice(prefix.length), provider: p.id, usable: extra.usable });
+  }
+  return models;
+}
+
+export class AntigravityProvider implements Provider {
+  readonly id = "antigravity" as const;
+  readonly efforts = ANTIGRAVITY_EFFORTS;
+  readonly defaultEffort = "high";
+  private status: AntigravityStatus = { installed: false, signedIn: false, models: [...ANTIGRAVITY_MODELS] };
+
+  owns(model: string): boolean {
+    return model.startsWith(ANTIGRAVITY_PREFIX);
+  }
+
+  async refresh(): Promise<void> {
+    this.status = await discoverAntigravity();
+  }
+
+  info(): ProviderInfo {
+    const { installed, signedIn } = this.status;
+    return {
+      id: this.id,
+      label: "Google AI Pro (Antigravity CLI)",
+      effortLabel: "Thinking",
+      efforts: ANTIGRAVITY_EFFORTS,
+      defaultEffort: this.defaultEffort,
+      setupHint: !installed
+        ? "Antigravity CLI (<code>agy</code>) isn't installed on this machine."
+        : !signedIn
+          ? "Run <code>agy login</code> in a terminal to sign in with your Google AI Pro account, then reload."
+          : undefined,
+    };
+  }
+
+  models(defaultModel: string): ModelChoice[] {
+    const { installed, signedIn } = this.status;
+    const note = !installed ? "agy CLI not installed" : !signedIn ? "run agy login" : undefined;
+    return cliModels(this, ANTIGRAVITY_PREFIX, this.status.models, defaultModel, { usable: installed, note });
+  }
+
+  open(model: string, effort: string): AgentSession {
+    return new CliSession("antigravity", model.slice(ANTIGRAVITY_PREFIX.length), effort);
+  }
+}
+
+export class GeminiCliProvider implements Provider {
+  readonly id = "gemini-cli" as const;
+  readonly efforts = GEMINI_CLI_EFFORTS;
+  readonly defaultEffort = "default";
+  private status: GeminiCliStatus = { installed: false };
+
+  owns(model: string): boolean {
+    return model.startsWith(GEMINI_CLI_PREFIX);
+  }
+
+  async refresh(): Promise<void> {
+    this.status = await discoverGeminiCli();
+  }
+
+  info(): ProviderInfo {
+    return {
+      id: this.id,
+      label: "Google AI Pro (Gemini CLI)",
+      effortLabel: "Effort",
+      efforts: GEMINI_CLI_EFFORTS,
+      defaultEffort: this.defaultEffort,
+      setupHint: this.status.installed
+        ? undefined
+        : "Install with <code>npm install -g @google/gemini-cli</code>, run <code>gemini</code> once to sign in with Google AI Pro, then reload.",
+    };
+  }
+
+  models(defaultModel: string): ModelChoice[] {
+    const { installed } = this.status;
+    return cliModels(this, GEMINI_CLI_PREFIX, GEMINI_CLI_MODELS, defaultModel, { usable: installed, note: installed ? undefined : "gemini CLI not installed" });
+  }
+
+  open(model: string, effort: string): AgentSession {
+    return new CliSession("gemini-cli", model.slice(GEMINI_CLI_PREFIX.length), effort);
+  }
+}
+
+/** One drawing with a CLI. Later runs resume the CLI's own session, so it keeps its context. */
+class CliSession implements AgentSession {
+  readonly kind = "agent" as const;
+  readonly who: string;
+  private sessionId: string | null = null;
+
+  constructor(
+    private readonly cli: CliKind,
+    private readonly model: string,
+    private readonly effort: string,
+  ) {
+    this.who = `${cli === "antigravity" ? "Antigravity" : "Gemini CLI"} (${model})`;
+  }
+
+  get resumable(): boolean {
+    return this.sessionId !== null;
+  }
+
+  async run(req: AgentRunRequest, on: AgentEvents): Promise<{ error?: string }> {
+    const result = await runGoogleCli({
+      kind: this.cli,
+      model: this.model,
+      effort: this.effort,
+      prompt: req.message,
+      systemRules: req.system,
+      mcpUrl: req.tools.url,
+      mcpToken: req.tools.token,
+      resumeId: this.sessionId,
+      signal: req.signal,
+      onSessionId: (id) => {
+        this.sessionId = id;
+      },
+      onThinking: on.thinking,
+      onText: on.text,
+      onToolUse: on.toolUse,
+      onError: on.error,
+      onUsage: on.usage,
+    });
+    if (result.sessionId) this.sessionId = result.sessionId;
+    if (result.exitCode === 0) return {};
+    const detail = result.stderr || `exit code ${result.exitCode ?? "unknown"}`;
+    if (SIGN_IN_TROUBLE.test(detail)) {
+      return {
+        error:
+          this.cli === "antigravity"
+            ? "Run 'agy login' in a terminal to sign in with your Google AI Pro account, then try again."
+            : "Run 'gemini' in a terminal to sign in with your Google AI Pro account, then try again.",
+      };
+    }
+    return { error: `${this.who} exited with an error: ${detail}` };
+  }
+}

@@ -7,6 +7,7 @@ import {
   type CritiqueTurnRequest,
   type Provider,
   type ProviderSession,
+  type TurnSession,
   type Turn,
   type TurnEvents,
   type TurnRequest,
@@ -101,7 +102,8 @@ export class OllamaProvider implements Provider {
   }
 }
 
-class OllamaSession implements ProviderSession {
+class OllamaSession implements TurnSession {
+  readonly kind = "turns" as const;
   readonly autoContinue = AUTO_CONTINUE;
   /** where the trimmed history starts; only moves forward */
   private readonly window: ContextWindow = { start: 1 };

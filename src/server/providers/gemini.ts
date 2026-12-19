@@ -9,6 +9,7 @@ import {
   type CritiqueTurnRequest,
   type Provider,
   type ProviderSession,
+  type TurnSession,
   type Turn,
   type TurnEvents,
   type TurnRequest,
@@ -50,13 +51,13 @@ export class GeminiProvider implements Provider {
   info(): ProviderInfo {
     return {
       id: this.id,
-      label: "Gemini",
+      label: "Gemini API (API key)",
       effortLabel: "Thinking",
       efforts: GEMINI_EFFORTS,
       defaultEffort: this.defaultEffort,
       setupHint: geminiApiKey()
         ? undefined
-        : "No Gemini API key found. Set <code>GEMINI_API_KEY</code> (or <code>GOOGLE_API_KEY</code>) in your terminal, then restart Easel.",
+        : "No Gemini API key found. Set <code>GEMINI_API_KEY</code> (or <code>GOOGLE_API_KEY</code>) in your terminal, then restart Easel. On a Google AI Pro plan, pick <strong>Google AI Pro (Antigravity CLI)</strong> or <strong>Google AI Pro (Gemini CLI)</strong> instead.",
     };
   }
 
@@ -73,7 +74,8 @@ export class GeminiProvider implements Provider {
   }
 }
 
-class GeminiSession implements ProviderSession {
+class GeminiSession implements TurnSession {
+  readonly kind = "turns" as const;
   readonly who: string;
   readonly autoContinue = 0;
   /** Gemini wants its own parts (thoughts and their signatures) echoed back exactly. */

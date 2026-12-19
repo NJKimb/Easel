@@ -13,6 +13,7 @@ import {
   type CritiqueTurnRequest,
   type Provider,
   type ProviderSession,
+  type TurnSession,
   type Turn,
   type TurnEvents,
   type TurnRequest,
@@ -75,7 +76,8 @@ export class ClaudeProvider implements Provider {
   }
 }
 
-class ClaudeSession implements ProviderSession {
+class ClaudeSession implements TurnSession {
+  readonly kind = "turns" as const;
   readonly who = "Claude";
   readonly autoContinue = 0;
   private readonly fallback: { betas: string[]; fallbacks: "default" } | object;

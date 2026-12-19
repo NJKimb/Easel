@@ -2,6 +2,10 @@
 // backend lives in providers/; the runner owns the conversation, retries, the studio log
 // and live ink, whichever backend answers.
 //
+// Most backends answer a turn at a time (turnLoop). Agent backends, such as the Google AI
+// Pro CLIs, run their own loop and call Easel's tools over the local MCP endpoint; for
+// those the runner only starts them and passes on the person's messages (agentLoop).
+//
 // History is append-only: earlier messages are never edited, which keeps the prompt
 // cache valid and the conversation's thinking blocks usable. (A provider may send a
 // trimmed copy, as Ollama does to fit a small context.) The person's nudges ride along
@@ -16,8 +20,8 @@ import type { RunnerChoices } from "../shared/protocol.js";
 import { LiveInk } from "./live-ink.js";
 import type { PenDriver } from "./pen.js";
 import { artistBriefing, CRITIC_BRIEFING, critiqueRequest } from "./prompts.js";
-import { ProviderError, type Turn, type TurnEvents } from "./providers/common.js";
-import type { Providers, ProviderSession } from "./providers/index.js";
+import { ProviderError, type AgentEvents, type Turn, type TurnEvents } from "./providers/common.js";
+import type { AgentSession, Providers, ProviderSession, ToolEndpoint, TurnSession } from "./providers/index.js";
 import { StoppedError, type Studio } from "./studio.js";
 import { runTool, type CritiqueRequest, type ToolEnv, type ToolResult } from "./tools.js";
 
@@ -42,6 +46,11 @@ export class Runner {
   private idleTurns = 0;
   private prompt = "";
   private session: ProviderSession | null = null;
+  /** where agent backends reach Easel's tools */
+  private toolEndpoint: ToolEndpoint | null = null;
+  /** agent sessions: whether the agent has been given the request, and whether it signed the piece */
+  private agentStarted = false;
+  private agentFinished = false;
   model: string;
   effort: string;
 
@@ -57,6 +66,14 @@ export class Runner {
     this.live = new LiveInk(studio, pen);
     if (cfg.liveInk) env.claimLiveInk = (id) => this.live.claim(id);
     env.critic = (req) => this.critique(req);
+    studio.on((e) => {
+      if (e.type === "finished") this.agentFinished = true;
+    });
+  }
+
+  /** Where agent backends (which call Easel's tools over MCP) find the tools. */
+  setToolEndpoint(endpoint: ToolEndpoint): void {
+    this.toolEndpoint = endpoint;
   }
 
   /** Ask the providers which models are available. Cheap; called whenever a viewer connects. */
@@ -74,7 +91,8 @@ export class Runner {
    * the drawing's history, and lists what to fix. Returns null if it has nothing to say.
    */
   async critique(req: CritiqueRequest): Promise<string | null> {
-    if (!this.session) return null;
+    // agents review their own work: the finish tool asks them to look once more
+    if (this.session?.kind !== "turns") return null;
     const st = this.studio;
     this.abort = new AbortController();
     const res = await this.session.critique({
@@ -100,6 +118,8 @@ export class Runner {
     this.session = this.providers.for(this.model)!.open(this.model, this.effort);
     this.messages = [];
     this.idleTurns = 0;
+    this.agentStarted = false;
+    this.agentFinished = false;
     this.prompt = prompt;
     this.pending = [
       {
@@ -120,7 +140,7 @@ export class Runner {
 
   /** Carry on after the person pressed stop and then resume. */
   resume(): void {
-    if (this.active || !this.messages.length) return;
+    if (this.active || !this.session || (this.session.kind === "turns" && !this.messages.length)) return;
     this.active = true;
     void this.loop();
   }
@@ -138,8 +158,16 @@ export class Runner {
   private async loop(): Promise<void> {
     if (this.running || !this.session) return;
     this.running = true;
+    try {
+      if (this.session.kind === "turns") await this.turnLoop(this.session);
+      else await this.agentLoop(this.session);
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async turnLoop(session: TurnSession): Promise<void> {
     const st = this.studio;
-    const session = this.session;
     try {
       while (this.active) {
         await st.waitWhilePaused();
@@ -233,8 +261,62 @@ export class Runner {
         st.addFeed("error", `The runner failed: ${(err as Error).message}`);
         st.setStatus({ state: "error" });
       }
-    } finally {
-      this.running = false;
+    }
+  }
+
+  /** An agent draws on its own; start it, then wake it again for each of the person's messages. */
+  private async agentLoop(session: AgentSession): Promise<void> {
+    const st = this.studio;
+    if (!this.toolEndpoint) {
+      st.addFeed("error", "The local MCP endpoint is not ready for CLI drawing.");
+      st.setStatus({ state: "error" });
+      return;
+    }
+    const system = `${artistBriefing(st.width, st.height, "runner")}\n\nUse ONLY the easel MCP tools. Never run shell commands, write code, or read/write files.`;
+    try {
+      while (this.active) {
+        await st.waitWhilePaused();
+        const nudges = st.takeNudges().map((n) => `Message from the person watching: ${n}`);
+        let message: string;
+        if (!this.agentStarted) {
+          this.agentStarted = true;
+          message = [
+            `Please draw: ${this.prompt}`,
+            "",
+            `Your sheet is ${st.width}×${st.height} px on ${st.paper} paper, and it is blank.`,
+            "Make every mark strictly using the easel MCP tools (look, look_closer, measure, preview, draw, fill, undo, clear_layer, set_paper, finish). Do not use shell, file, or code tools. When the drawing is complete, call finish with a title.",
+            ...nudges.map((n) => `\n${n}`),
+          ].join("\n");
+        } else if (nudges.length) {
+          message = nudges.join("\n");
+        } else if (session.resumable && !this.agentFinished) {
+          message = "Continue the drawing using the easel MCP tools, and call finish when complete.";
+        } else break;
+
+        this.abort = new AbortController();
+        st.setStatus({ state: "thinking" });
+        const outcome = await session.run({ message, system, tools: this.toolEndpoint, signal: this.abort.signal }, this.agentEvents());
+        if (st.stopped || !this.active) break;
+        if (outcome.error) {
+          st.addFeed("error", outcome.error);
+          st.setStatus({ state: "error" });
+          break;
+        }
+        if (this.agentFinished) {
+          st.setStatus({ state: "done" });
+          break;
+        }
+        if (st.nudges.length) continue;
+        st.addFeed("system", `${this.who} has finished its turn and is waiting. Send a message to continue.`);
+        st.setStatus({ state: "waiting" });
+        break;
+      }
+    } catch (err) {
+      if (!(err instanceof StoppedError || st.stopped || (err as Error).name === "AbortError")) {
+        console.error(`[easel] ${this.who} failed:`, err);
+        st.addFeed("error", `The ${this.who} runner failed: ${(err as Error).message}`);
+        st.setStatus({ state: "error" });
+      }
     }
   }
 
@@ -249,7 +331,7 @@ export class Runner {
   }
 
   /** One streamed turn, retried when the stream breaks. Returns null if it was aborted or failed for good. */
-  private async request(session: ProviderSession): Promise<Turn | null> {
+  private async request(session: TurnSession): Promise<Turn | null> {
     const st = this.studio;
     const system = artistBriefing(st.width, st.height, "runner");
     for (let attempt = 0; ; attempt++) {
@@ -279,21 +361,13 @@ export class Runner {
   private turnEvents(): TurnEvents {
     const st = this.studio;
     const liveInk = this.cfg.liveInk;
-    let feedId: number | null = null;
-    let feedKind: "thinking" | "say" | null = null;
-    const write = (kind: "thinking" | "say", text: string) => {
-      if (!text) return;
-      if (feedId === null || feedKind !== kind) {
-        feedId = st.addFeed(kind, text);
-        feedKind = kind;
-      } else st.appendFeed(feedId, text);
-    };
+    const feed = this.feedWriter();
     return {
-      thinking: (d) => write("thinking", d),
-      text: (d) => write("say", d),
+      thinking: feed.thinking,
+      text: feed.text,
       blockStart: (block) => {
-        feedId = null;
-        if (block.type === "tool_use") st.setStatus({ state: block.name?.startsWith("look") ? "looking" : "drawing" });
+        feed.next();
+        if (block.type === "tool_use") this.showToolUse(block.name ?? "");
         if (liveInk) this.live.blockStart(block);
       },
       blockDone: (block) => {
@@ -304,6 +378,49 @@ export class Runner {
       },
       note: (text) => st.addFeed("system", text),
     };
+  }
+
+  /** Streams an agent's run into the studio log and the status line. */
+  private agentEvents(): AgentEvents {
+    const st = this.studio;
+    const feed = this.feedWriter();
+    return {
+      thinking: feed.thinking,
+      text: feed.text,
+      toolUse: (name) => {
+        feed.next();
+        this.showToolUse(name);
+      },
+      error: (msg) => st.addFeed("error", `${this.who}: ${msg}`),
+      usage: (u) => st.addTokens(u),
+    };
+  }
+
+  /** Writes streamed thinking and speech into the log, one item per run of the same kind. */
+  private feedWriter() {
+    const st = this.studio;
+    let feedId: number | null = null;
+    let feedKind: "thinking" | "say" | null = null;
+    const write = (kind: "thinking" | "say", text: string) => {
+      if (!text) return;
+      if (feedId === null || feedKind !== kind) {
+        feedId = st.addFeed(kind, text);
+        feedKind = kind;
+      } else st.appendFeed(feedId, text);
+    };
+    return {
+      thinking: (d: string) => write("thinking", d),
+      text: (d: string) => write("say", d),
+      /** start a new log item for whatever comes next */
+      next: () => {
+        feedId = null;
+      },
+    };
+  }
+
+  /** Show on the status line what a tool call is doing. Agents' tool names may carry a server prefix. */
+  private showToolUse(name: string): void {
+    this.studio.setStatus({ state: name.includes("look") ? "looking" : "drawing" });
   }
 }
 
