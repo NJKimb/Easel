@@ -27,6 +27,7 @@ export type BrushName =
   | "ink"
   | "marker"
   | "brush"
+  | "flat"
   | "charcoal"
   | "pastel"
   | "rake"
@@ -37,6 +38,7 @@ export const BRUSHES: readonly BrushName[] = [
   "ink",
   "marker",
   "brush",
+  "flat",
   "charcoal",
   "pastel",
   "rake",

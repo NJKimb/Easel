@@ -352,7 +352,7 @@ async function runDraw(input: DrawInput, env: ToolEnv, callId?: string): Promise
   for (let i = reused.length; i < input.strokes.length; i++) {
     const id = st.allocId();
     const seed = strokeSeed(id);
-    const p = planGesture(input.strokes[i], i, st.width, st.height, seed);
+    const p = planGesture(input.strokes[i], i, st.width, st.height, seed, style.brush);
     if (!p.ok) {
       if (!reused.length) return fail(p.error);
       await Promise.allSettled(reused.map((q) => q.done));
@@ -436,7 +436,7 @@ async function runPreview(input: DrawInput, env: ToolEnv): Promise<ToolResult> {
   const strokes: { style: StrokeStyle; samples: Sample[] }[] = [];
   for (let i = 0; i < input.strokes.length; i++) {
     const seed = previewSeed(i);
-    const p = planGesture(input.strokes[i], i, st.width, st.height, seed);
+    const p = planGesture(input.strokes[i], i, st.width, st.height, seed, style.brush);
     if (!p.ok) return fail(p.error);
     strokes.push({ style: { ...style, seed }, samples: p.samples });
   }

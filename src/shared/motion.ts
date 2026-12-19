@@ -62,10 +62,11 @@ interface PathPoint {
   s: number;
 }
 
-export function strokeSamples(input: Waypoint[], pace: Pace, seed: number, taper: TaperMode = "both"): Sample[] {
+/** `steady` leaves out the hand tremor, for tips whose straight edges it would tilt. */
+export function strokeSamples(input: Waypoint[], pace: Pace, seed: number, taper: TaperMode = "both", steady = false): Sample[] {
   const pts = dedupe(input);
   if (pts.length === 0) return [];
-  if (pts.length === 1) return dot(pts[0], seed);
+  if (pts.length === 1) return dot(pts[0], seed, steady);
 
   const explicitPressure = pts.some((p) => p.p !== undefined);
   if (explicitPressure) fillPressure(pts);
@@ -88,7 +89,7 @@ export function strokeSamples(input: Waypoint[], pace: Pace, seed: number, taper
     clock += duration;
   });
 
-  applyTremor(out, TREMOR_AMP[pace], seed);
+  if (!steady) applyTremor(out, TREMOR_AMP[pace], seed);
   if (explicitPressure) {
     for (const s of out) s.p = clamp(s.p, 0.03, 1);
   } else {
@@ -197,14 +198,14 @@ function fillPressure(pts: Waypoint[]): void {
   }
 }
 
-function dot(p: Waypoint, seed: number): Sample[] {
+function dot(p: Waypoint, seed: number, steady: boolean): Sample[] {
   const rng = new Rng(seed);
   const out: Sample[] = [];
   const steps = 6;
   for (let i = 0; i <= steps; i++) {
     const u = i / steps;
     const a = rng.range(0, Math.PI * 2);
-    const r = 0.35 * Math.sin(u * Math.PI);
+    const r = steady ? 0 : 0.35 * Math.sin(u * Math.PI);
     const pressure = p.p ?? 0.55 + 0.35 * Math.sin(u * Math.PI);
     out.push({ x: p.x + Math.cos(a) * r, y: p.y + Math.sin(a) * r, p: pressure, t: u * 60 });
   }

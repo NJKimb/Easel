@@ -111,7 +111,7 @@ export class LiveInk {
       const raw = parsed.data;
       const id = st.allocId();
       const seed = strokeSeed(id);
-      const p = planGesture(raw, i, st.width, st.height, seed);
+      const p = planGesture(raw, i, st.width, st.height, seed, claim.style.brush);
       if (!p.ok) {
         cur.live = false; // the draw tool will report the problem
         return;

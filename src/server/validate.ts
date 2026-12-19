@@ -274,10 +274,11 @@ export function planGesture(
   width: number,
   height: number,
   seed: number,
+  brush: BrushName,
 ): { ok: true; samples: Sample[] } | { ok: false; error: string } {
   const p = planStroke(s, index, width, height, seed);
   if (!p.ok) return p;
-  return { ok: true, samples: strokeSamples(p.stroke.waypoints, p.stroke.pace, seed, p.stroke.taper) };
+  return { ok: true, samples: strokeSamples(p.stroke.waypoints, p.stroke.pace, seed, p.stroke.taper, BRUSH_PRESETS[brush].steady) };
 }
 
 /** The line the person watching sees when strokes start, e.g. "roof line  (ink · 4px · 3 strokes)". */

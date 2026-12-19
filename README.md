@@ -48,7 +48,7 @@ The log beside the canvas shows what the artist is doing and thinking as it work
 ## How it draws
 
 - **By hand.** Each stroke is a few waypoints. Easel turns them into real pen motion, with a slight tremor and natural pressure, and plays it out in real time.
-- **With a real kit.** Nine tools, from pencil, ink and marker to brush, charcoal, pastel, rake and smudge, on four layers: paint, lines, highlights and a faded sketch layer.
+- **With a real kit.** Ten tools, from pencil, ink and marker to brush, flat brush, charcoal, pastel, rake and smudge, on four layers: paint, lines, highlights and a faded sketch layer.
 - **By looking.** The model can step back to see the whole sheet, lean in on a detail, and measure exactly where its marks are.
 - **With a second opinion.** Before it signs, a fresh pair of eyes reviews the piece and the artist gets a chance to fix things.
 

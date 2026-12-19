@@ -70,8 +70,8 @@ export async function preview(
   const wet = createCanvas(studio.width, studio.height);
   let touched: Rect | null = null;
   for (const s of strokes) {
-    // a hard pen of the same width shows exactly where the stroke would go
-    const style: StrokeStyle = { ...s.style, brush: "ink", color: GHOST, opacity: 0.9, layer: "paint" };
+    // a hard pen of the same width and the same kind of ends shows exactly where the stroke would go
+    const style: StrokeStyle = { ...s.style, brush: s.style.brush === "flat" ? "flat" : "ink", color: GHOST, opacity: 0.9, layer: "paint" };
     touched = unionRect(touched, studio.raster.renderStroke([ctxOf(surface(ghost))], surface(wet), style, s.samples));
   }
   if (!touched) return null;

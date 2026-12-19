@@ -57,4 +57,4 @@ A session is one of two kinds (see `providers/common.ts`):
 1. Add its name to `BRUSHES` in `src/shared/types.ts`.
 2. Add a preset to `BRUSH_PRESETS` in `src/shared/brushes.ts`: the lines the model reads (`brief` for the briefing, `blurb` for the `draw` tool) and its defaults.
 
-The tool schema, the briefing and the viewer pick it up from there. A brush with a new kind of tip also needs a dab function in the `tips` table in `src/shared/raster.ts`.
+The tool schema, the briefing and the viewer pick it up from there. A brush with a new kind of tip also needs a dab function in the `tips` table in `src/shared/raster.ts`. The flat brush is the exception: it is laid down as continuous pieces (`addFlat`), not dabs, so it can stop exactly at its end points.

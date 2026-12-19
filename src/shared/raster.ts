@@ -63,6 +63,10 @@ export function surface(canvas: object): Surface {
 
 const SPRITE_RADIUS = 64;
 const GRAIN_TILE = 256;
+/** How far pieces of a flat stroke overlap, in px, so no anti-aliased seam shows between them. */
+const FLAT_OVERLAP = 1.5;
+/** Flat strokes keep pointed corners up to this ratio of corner reach to half-width (3 = a 141° turn); sharper ones are cut off. */
+const FLAT_MITER = 3;
 
 export class Raster {
   private sprites = new Map<string, Surface>();
@@ -252,6 +256,9 @@ export class StrokeRenderer {
   private dirY = 0;
   private hasMoved = false;
   private dabIndex = 0;
+  /** where a flat stroke started, and which way it first went */
+  private flatStart: { x: number; y: number; dirX: number; dirY: number } | null = null;
+  private flatDotted = false;
 
   constructor(
     private readonly raster: Raster,
@@ -267,6 +274,7 @@ export class StrokeRenderer {
 
   /** Stamp dabs for new samples. Returns the rect touched by this call, or null. */
   add(samples: Sample[]): Rect | null {
+    if (this.preset.tip === "flat") return this.addFlat(samples);
     let x0 = Infinity;
     let y0 = Infinity;
     let x1 = -Infinity;
@@ -326,6 +334,96 @@ export class StrokeRenderer {
     return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
 
+  /**
+   * A flat tip held square to the stroke. It is laid down as one piece per sample instead of
+   * spaced dabs, so the paint stops exactly at the first and last points.
+   */
+  private addFlat(samples: Sample[]): Rect | null {
+    const r = dabRadius(this.preset, this.style.size, 1);
+    let x0 = Infinity;
+    let y0 = Infinity;
+    let x1 = -Infinity;
+    let y1 = -Infinity;
+    const ctx = this.wet;
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = this.colorOverride ?? this.style.color;
+    const piece = (pts: [number, number][]) => {
+      ctx.beginPath();
+      pts.forEach(([x, y], i) => {
+        if (i) ctx.lineTo(x, y);
+        else ctx.moveTo(x, y);
+        x0 = Math.min(x0, x - 1);
+        y0 = Math.min(y0, y - 1);
+        x1 = Math.max(x1, x + 1);
+        y1 = Math.max(y1, y + 1);
+      });
+      ctx.closePath();
+      ctx.fill();
+    };
+    /** Fill the open wedge on the outside of a turn at (x, y), from direction a to direction b. */
+    const corner = (x: number, y: number, ax: number, ay: number, bx: number, by: number, back: number, ahead: number) => {
+      const cross = ax * by - ay * bx;
+      const dot = ax * bx + ay * by;
+      if (Math.abs(cross) < 1e-4) return;
+      const side = cross > 0 ? r : -r;
+      const pax = x + ay * side;
+      const pay = y - ax * side;
+      const pbx = x + by * side;
+      const pby = y - bx * side;
+      const pts: [number, number][] = [
+        [x - ax * back, y - ay * back],
+        [pax - ax * back, pay - ay * back],
+        [pax, pay],
+      ];
+      if (Math.sqrt(2 / (1 + dot)) <= FLAT_MITER) {
+        pts.push([x + ((ay + by) * side) / (1 + dot), y - ((ax + bx) * side) / (1 + dot)]);
+      }
+      pts.push([pbx, pby], [pbx + bx * ahead, pby + by * ahead], [x + bx * ahead, y + by * ahead]);
+      piece(pts);
+    };
+
+    for (const s of samples) {
+      const a = this.last;
+      if (!a) {
+        this.last = s;
+        continue;
+      }
+      const dist = Math.hypot(s.x - a.x, s.y - a.y);
+      if (dist < 1e-6) {
+        // a pen that rests where it landed is a dot: one upright square
+        if (!this.hasMoved && !this.flatDotted) {
+          this.flatDotted = true;
+          piece([[s.x - r, s.y - r], [s.x + r, s.y - r], [s.x + r, s.y + r], [s.x - r, s.y + r]]);
+        }
+        continue;
+      }
+      const ux = (s.x - a.x) / dist;
+      const uy = (s.y - a.y) / dist;
+      let back = 0;
+      if (this.hasMoved) {
+        const reach = Math.min(FLAT_OVERLAP, dist);
+        corner(a.x, a.y, this.dirX, this.dirY, ux, uy, reach, reach);
+        // on a sharp turn, reaching back would poke out past the corner
+        if (this.dirX * ux + this.dirY * uy > 0.9) back = reach;
+      } else {
+        this.flatStart = { x: a.x, y: a.y, dirX: ux, dirY: uy };
+      }
+      const bx = a.x - ux * back;
+      const by = a.y - uy * back;
+      piece([[bx - uy * r, by + ux * r], [s.x - uy * r, s.y + ux * r], [s.x + uy * r, s.y - ux * r], [bx + uy * r, by - ux * r]]);
+      this.dirX = ux;
+      this.dirY = uy;
+      const st = this.flatStart;
+      // back where it started: the outline is closed, so that corner is a corner too
+      if (this.hasMoved && st && Math.hypot(s.x - st.x, s.y - st.y) < 0.05) {
+        corner(s.x, s.y, ux, uy, st.dirX, st.dirY, Math.min(FLAT_OVERLAP, dist), Math.min(FLAT_OVERLAP, dist));
+      }
+      this.hasMoved = true;
+      this.last = s;
+    }
+    return x0 === Infinity ? null : { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  }
+
   private spacing(p: number): number {
     return Math.max(0.35, 2 * dabRadius(this.preset, this.style.size, p) * this.preset.spacing);
   }
@@ -342,13 +440,14 @@ export class StrokeRenderer {
       // eraser strokes are drawn in black on the wet buffer; only their alpha matters
       color: this.colorOverride ?? (this.style.brush === "eraser" ? "#000000" : this.style.color),
     };
-    const extent = this.tips[this.preset.tip ?? "round"](dab);
+    const tip = this.preset.tip ?? "round";
+    const extent = tip === "flat" ? -1 : this.tips[tip](dab);
     this.wet.globalAlpha = 1;
     return extent;
   }
 
-  /** How each tip lays down a dab. A new tip is one more entry here (and in BrushTip). */
-  private readonly tips: Record<BrushTip, (d: Dab) => number> = {
+  /** How each tip lays down a dab. A new tip is one more entry here (and in BrushTip). Flat strokes go through addFlat. */
+  private readonly tips: Record<Exclude<BrushTip, "flat">, (d: Dab) => number> = {
     round: (d) => this.roundDab(d),
     bristle: (d) => this.bristleDab(d),
     charcoal: (d) => this.charcoalDab(d),

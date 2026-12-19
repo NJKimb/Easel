@@ -2,7 +2,7 @@
 
 import { BRUSHES, type BlendMode, type BrushName, type StrokeTarget } from "./types.js";
 
-export type BrushTip = "round" | "bristle" | "charcoal" | "rake" | "smudge";
+export type BrushTip = "round" | "flat" | "bristle" | "charcoal" | "rake" | "smudge";
 
 export interface BrushPreset {
   name: BrushName;
@@ -27,6 +27,8 @@ export interface BrushPreset {
   composite: BlendMode;
   /** dab stamp shape (defaults to "round") */
   tip?: BrushTip;
+  /** a wide tip guided without hand tremor, which would tilt its straight edges */
+  steady?: boolean;
 }
 
 export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
@@ -86,6 +88,24 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
     grain: 0.18,
     composite: "source-over",
     tip: "round",
+  },
+  flat: {
+    name: "flat",
+    brief:
+      "flat brush with a straight, hard edge. Opaque, the same width all along, and it stops square exactly at its first and last points with no overhang. For blocks, walls, planks, windows, pixel art and anything with straight sides and square corners.",
+    blurb:
+      "flat, square-ended brush; opaque, hard-edged, constant width (ignores pressure and taper). Paint stops exactly at the first and last points, so one straight stroke is a clean rectangle: its length by size. One point stamps an upright square. For blocks and hard-edged shapes.",
+    defaultSize: 30,
+    defaultOpacity: 1,
+    defaultLayer: "paint",
+    spacing: 0.1,
+    hardness: 1,
+    sizeFromPressure: 0,
+    alphaFromPressure: 0,
+    grain: 0,
+    composite: "source-over",
+    tip: "flat",
+    steady: true,
   },
   charcoal: {
     name: "charcoal",

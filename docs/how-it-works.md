@@ -11,12 +11,12 @@ Easel turns that into real pen motion:
 - The pen draws a smooth curve through the waypoints. Where the line turns more than about 55°, it stops and changes direction, so a box is 5 points.
 - In a path, straight segments stay straight and corners stay sharp.
 - Each movement speeds up and slows down like a real arm.
-- A little seeded tremor and natural pressure (tapered ends, lighter when fast) make the line look hand-drawn.
+- A little seeded tremor and natural pressure (tapered ends, lighter when fast) make the line look hand-drawn. The flat brush skips both, so its edges stay straight and its width constant.
 - The pen hovers from one stroke to the next, and you see it travel.
 
 ## The kit
 
-Nine tools, each with its own default layer:
+Ten tools, each with its own default layer:
 
 | Tool | Character | Default layer |
 |---|---|---|
@@ -24,6 +24,7 @@ Nine tools, each with its own default layer:
 | ink | crisp, swells with pressure, tapered ends | lines |
 | marker | translucent and even; overlapping passes darken | paint |
 | brush | smooth feathered paint brush, up to 240 px | paint |
+| flat | opaque, hard-edged and square-ended; one straight stroke is a clean rectangle | paint |
 | charcoal | rich toothy grain, pressure-sensitive darks | paint |
 | pastel | broken dry-media bristle stroke | paint |
 | rake | parallel multi-bristle strands (hair, fur, grass) | paint |
