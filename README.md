@@ -1,5 +1,10 @@
 # Easel
 
+## Human Written Introduction
+This is a harness meant to let LLMs draw in a similar way to how humans can. I made this mainly as a test to see the full capabilities of new LLMs, writing no code myself and using agents for all of the coding and design decisions. I have not reviewed any of the code so it is likely disorganized and difficult to read.
+
+## Everything below this line including the docs is written by LLMs
+
 **Watch an AI draw by hand, one stroke at a time.**
 
 Easel gives a language model a pencil, pens, brushes and a sheet of paper, and lets you watch it draw live in your browser. The model never writes code that draws for it. It makes every stroke itself, steps back to look at the work, fixes mistakes, and listens when you speak up.
