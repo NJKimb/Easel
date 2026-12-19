@@ -5,7 +5,7 @@
 // (with size, center and color), and where a horizontal or vertical line crosses them.
 
 import { nearestName, rgbToHex } from "../shared/color.js";
-import { LAYERS, type LayerName, type Rect } from "../shared/types.js";
+import { clampRect, LAYERS, type LayerName, type Rect } from "../shared/types.js";
 import type { Studio } from "./studio.js";
 
 export interface MeasureRequest {
@@ -68,14 +68,6 @@ export function measure(st: Studio, req: MeasureRequest): MeasureResult {
   if (req.column !== undefined) lines.push(crossings(st, layers, "column", req.column));
   lines.push("Shapes are groups of touching marked pixels; an outline and the color inside it count as one shape when they touch.");
   return { text: lines.join("\n"), summary };
-}
-
-function clampRect(r: Rect, width: number, height: number): Rect | null {
-  const x0 = Math.max(0, Math.floor(Math.min(r.x, r.x + r.w)));
-  const y0 = Math.max(0, Math.floor(Math.min(r.y, r.y + r.h)));
-  const x1 = Math.min(width, Math.ceil(Math.max(r.x, r.x + r.w)));
-  const y1 = Math.min(height, Math.ceil(Math.max(r.y, r.y + r.h)));
-  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
 }
 
 function maskOf(st: Studio, layers: LayerName[], r: Rect): Uint8Array {

@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 // Easel: a harness where LLMs draw by hand while you watch.
 //
-//   easel serve   start the viewer and the built-in Claude runner
+//   easel serve   start the viewer and the built-in runner
 //   easel mcp     run as an MCP server over stdio (and start the viewer)
+//
+// This file reads the command line and wires the pieces together. The viewer's buttons
+// are handled in controls.ts, MCP sessions in mcp.ts, and the model backends in providers/.
 
 import { spawn } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -10,15 +13,25 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { parseColor } from "../shared/color.js";
-import type { ClientMsg, Mode } from "../shared/protocol.js";
-import { CANVAS_PRESETS, DEFAULT_PAPER } from "../shared/types.js";
+import type { Mode } from "../shared/protocol.js";
+import { CANVAS_PRESETS, DEFAULT_PAPER, type CanvasSpec } from "../shared/types.js";
+import { viewerControls } from "./controls.js";
 import { startHub } from "./http.js";
-import { isMarkingTool, startMcp } from "./mcp.js";
+import { startMcp } from "./mcp.js";
 import { PenDriver } from "./pen.js";
+import {
+  CLAUDE_EFFORTS,
+  DEFAULT_EFFORT,
+  DEFAULT_MODEL,
+  GEMINI_EFFORTS,
+  GEMINI_PREFIX,
+  OLLAMA_EFFORTS,
+  OLLAMA_PREFIX,
+  ollamaUrl,
+  Providers,
+} from "./providers/index.js";
 import { Recorder } from "./recorder.js";
-import { GEMINI_EFFORTS, GEMINI_PREFIX, isGeminiModel } from "./gemini.js";
-import { isOllamaModel, OLLAMA_PREFIX, ollamaUrl } from "./ollama.js";
-import { DEFAULT_EFFORT, DEFAULT_MODEL, EFFORTS, MODELS, OLLAMA_EFFORTS, Runner } from "./runner.js";
+import { Runner } from "./runner.js";
 import { Studio } from "./studio.js";
 import type { ToolEnv } from "./tools.js";
 import type { ImageFormat } from "./vision.js";
@@ -41,7 +54,7 @@ Options:
   --model <id>          default model, serve only (default ${DEFAULT_MODEL});
                         a Gemini model is written ${GEMINI_PREFIX}<name>, e.g. ${GEMINI_PREFIX}gemini-4-hydrogen
                         an Ollama model is written ${OLLAMA_PREFIX}<name>, e.g. ${OLLAMA_PREFIX}qwen3-vl:8b
-  --effort <level>      default effort, serve only: ${EFFORTS.join(", ")} (default ${DEFAULT_EFFORT});
+  --effort <level>      default effort, serve only: ${CLAUDE_EFFORTS.join(", ")} (default ${DEFAULT_EFFORT});
                         for Gemini models: ${GEMINI_EFFORTS.join(", ")} (thinking);
                         for Ollama models: ${OLLAMA_EFFORTS.join(" or ")} (thinking)
   --ollama-url <url>    where Ollama listens (default $OLLAMA_HOST or http://127.0.0.1:11434)
@@ -52,6 +65,8 @@ Options:
   --no-critique         skip the review before a drawing is signed
   --sessions-dir <dir>  where recordings go (default ./sessions)
 `;
+
+const IMAGE_FORMATS: readonly ImageFormat[] = ["png", "webp", "jpeg"];
 
 const root = findRoot(dirname(fileURLToPath(import.meta.url)));
 const pkg = JSON.parse(readFileSync(join(root, "package.json"), "utf8")) as { version: string };
@@ -89,26 +104,32 @@ const { values: opt } = parseArgs({
 
 const log = (...a: unknown[]) => console.error("[easel]", ...a);
 
-const preset = CANVAS_PRESETS[opt.canvas!] ?? CANVAS_PRESETS.landscape;
-const paper = parseColor(opt.paper!) ?? DEFAULT_PAPER;
-const imageFormat = (["png", "webp", "jpeg"].includes(opt["image-format"] ?? "") ? opt["image-format"] : mode === "runner" ? "webp" : "png") as ImageFormat;
+// ---- the studio and what records and draws on it
+
+const sheet: CanvasSpec = { ...(CANVAS_PRESETS[opt.canvas!] ?? CANVAS_PRESETS.landscape), paper: parseColor(opt.paper!) ?? DEFAULT_PAPER };
+const imageFormat = IMAGE_FORMATS.find((f) => f === opt["image-format"]) ?? (mode === "runner" ? "webp" : "png");
 const maxTurns = positiveInt(opt["max-turns"], 160);
-const studio = new Studio({ ...preset, paper }, mode, { maxMarks: positiveInt(opt["max-marks"], 1500), maxTurns });
+const studio = new Studio(sheet, mode, { maxMarks: positiveInt(opt["max-marks"], 1500), maxTurns });
 studio.setSpeed(Math.max(0, Number(opt.speed) || 0));
 const pen = new PenDriver(studio);
 const recorder = new Recorder(studio, resolve(opt["sessions-dir"] ?? join(root, "sessions")));
 const env: ToolEnv = { studio, pen, mode, imageFormat, glimpses: !opt["no-glimpse"], critique: !opt["no-critique"] };
 
-const runnerCfg = {
-  model: MODELS.includes(opt.model!) || isGeminiModel(opt.model!) || isOllamaModel(opt.model!) ? opt.model! : DEFAULT_MODEL,
-  effort: [...EFFORTS, ...GEMINI_EFFORTS, ...OLLAMA_EFFORTS].includes(opt.effort!) ? opt.effort! : DEFAULT_EFFORT,
-  maxTurns,
-  liveInk: !opt["no-live-ink"],
-  ollamaUrl: ollamaUrl(opt["ollama-url"] ?? process.env.OLLAMA_HOST),
-  ollamaContext: Math.max(4096, positiveInt(opt["ollama-context"], 16384)),
-};
-const runner = mode === "runner" ? new Runner(studio, pen, env, runnerCfg) : null;
-if (mode === "mcp") studio.setStatus({ model: "MCP client", maxTurns: 0 });
+let runner: Runner | null = null;
+if (mode === "runner") {
+  const providers = new Providers({
+    ollama: { url: ollamaUrl(opt["ollama-url"] ?? process.env.OLLAMA_HOST), context: Math.max(4096, positiveInt(opt["ollama-context"], 16384)) },
+  });
+  const model = providers.resolveModel(opt.model, DEFAULT_MODEL);
+  runner = new Runner(studio, pen, env, providers, {
+    model,
+    effort: providers.resolveEffort(model, opt.effort),
+    maxTurns,
+    liveInk: !opt["no-live-ink"],
+  });
+}
+
+// ---- the viewer
 
 const viewerDir = join(root, "dist", "viewer");
 if (!existsSync(join(viewerDir, "index.html"))) log("The viewer is not built yet. Run: npm run build:viewer");
@@ -118,42 +139,24 @@ const hub = await startHub(studio, {
   port: positiveInt(opt.port, 4777),
   viewerDir,
   recorder,
-  runnerChoices: () => (runner ? runner.choices() : null),
-  beforeHello: () => (runner ? runner.refreshModels() : Promise.resolve()),
-  onClientMessage: handleClient,
+  runnerChoices: () => runner?.choices() ?? null,
+  beforeHello: () => runner?.refreshModels() ?? Promise.resolve(),
+  onClientMessage: viewerControls({ studio, recorder, runner, sheet }),
 });
 log(`viewer: ${hub.url}`);
-// in MCP mode the viewer opens when drawing actually starts, not whenever the client launches
-if (opt.open && mode === "runner") openBrowser(hub.url);
 
 if (mode === "mcp") {
-  let firstCall = true;
-  await startMcp(
-    studio,
-    env,
-    {
-      beforeCall: (tool) => {
-        const notes: string[] = [];
-        if (firstCall) {
-          firstCall = false;
-          if (opt.open) openBrowser(hub.url);
-          notes.push(`The person is watching you draw live at ${hub.url}`);
-        }
-        if (!recorder.current) {
-          beginMcpSession(false);
-        } else if (studio.status.state === "done" && isMarkingTool(tool)) {
-          beginMcpSession(true);
-          notes.push("Started a fresh sheet; your finished piece is saved.");
-        }
-        studio.setStatus({ turn: studio.status.turn + 1 });
-        return notes.length ? notes.join("\n") : null;
-      },
-    },
-    pkg.version,
-  );
+  await startMcp(studio, env, {
+    version: pkg.version,
+    recorder,
+    sheet,
+    viewerUrl: hub.url,
+    openViewer: opt.open ? () => openBrowser(hub.url) : undefined,
+  });
   log("MCP server ready on stdio");
   process.stdin.on("close", () => void shutdown());
 } else {
+  if (opt.open) openBrowser(hub.url);
   log(`open ${hub.url} and give the artist something to draw`);
 }
 
@@ -161,62 +164,6 @@ process.on("SIGINT", () => void shutdown());
 process.on("SIGTERM", () => void shutdown());
 
 // ------------------------------------------------------------------------------------
-
-function handleClient(msg: ClientMsg): void {
-  switch (msg.type) {
-    case "start": {
-      if (!runner) {
-        studio.addFeed("system", "This Easel is in MCP mode: the drawing is driven by your MCP client, not from here.");
-        return;
-      }
-      const prompt = msg.prompt.trim();
-      if (!prompt) return;
-      runner.halt();
-      const size = CANVAS_PRESETS[msg.canvas ?? ""] ?? preset;
-      const sheet = { ...size, paper: parseColor(msg.paper ?? "") ?? paper };
-      const model = MODELS.includes(msg.model ?? "") || isGeminiModel(msg.model ?? "") || isOllamaModel(msg.model ?? "") ? msg.model! : runnerCfg.model;
-      const effort = msg.effort ?? runnerCfg.effort; // the runner checks it against the model
-      recorder.end();
-      const id = Recorder.newId(prompt);
-      studio.reset(sheet, id);
-      recorder.begin({ id, mode, prompt, model, effort, canvas: studio.spec });
-      studio.addFeed("prompt", prompt);
-      runner.begin(prompt, model, effort);
-      return;
-    }
-    case "nudge":
-      if (runner) runner.nudge(msg.text);
-      else studio.nudge(msg.text);
-      return;
-    case "control":
-      if (msg.action === "pause") studio.pause();
-      else if (msg.action === "resume") {
-        const wasStopped = studio.stopped;
-        studio.resume();
-        if (runner && wasStopped) runner.resume();
-      } else {
-        studio.stop();
-        runner?.halt();
-        recorder.saveFinal();
-      }
-      return;
-    case "speed":
-      studio.setSpeed(msg.speed);
-      return;
-  }
-}
-
-function beginMcpSession(fresh: boolean): void {
-  const id = Recorder.newId("mcp");
-  if (fresh) {
-    recorder.end();
-    studio.reset({ ...preset, paper }, id);
-    studio.setStatus({ model: "MCP client", maxTurns: 0 });
-  } else {
-    studio.setStatus({ sessionId: id });
-  }
-  recorder.begin({ id, mode, prompt: null, model: "MCP client", effort: null, canvas: studio.spec });
-}
 
 let closing = false;
 async function shutdown(): Promise<void> {

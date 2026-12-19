@@ -1,0 +1,137 @@
+// What every model backend gives the runner, and the helpers they share.
+//
+// The runner keeps one Anthropic-shaped history for every model (BetaMessageParam[]). A
+// provider turns that history into its own wire format, streams one turn back, and reports
+// what happened through TurnEvents. Retrying, the studio log and live ink are the runner's
+// job, so a provider only has to speak its API.
+
+import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import type { ModelChoice, ProviderId, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
+import { TOOLS } from "../tools.js";
+import { jsonSchema } from "../validate.js";
+import type { VisionImage } from "../vision.js";
+
+export type { ProviderId };
+
+/** A complete tool call, as backends that send calls whole report them. */
+export interface ToolCallBlock {
+  type: "tool_use";
+  id: string;
+  name: string;
+  input: unknown;
+}
+
+/** What one turn produced, whichever backend answered it. */
+export interface Turn {
+  content: BetaContentBlockParam[];
+  /** end_turn, tool_use, max_tokens, refusal, … */
+  stopReason: string | null;
+  /** why the model declined, if it said */
+  explanation?: string;
+  usage: Partial<TokenUsage>;
+}
+
+/** How a provider reports a turn while it streams in. */
+export interface TurnEvents {
+  thinking(delta: string): void;
+  text(delta: string): void;
+  /** A content block began. Backends that send tool calls whole call blockStart, then blockDone. */
+  blockStart(block: { type: string; id?: string; name?: string }): void;
+  /** A content block is complete; for a tool call, its input is final. */
+  blockDone(block: { type: string; id?: string; input?: unknown }): void;
+  /** The partial input of the current tool call grew (streaming backends only). */
+  inputSnapshot(snapshot: unknown): void;
+  /** Something the person watching should know, e.g. which model actually answered. */
+  note(text: string): void;
+}
+
+export interface TurnRequest {
+  system: string;
+  messages: BetaMessageParam[];
+  signal: AbortSignal;
+}
+
+export interface CritiqueTurnRequest {
+  system: string;
+  text: string;
+  image: VisionImage;
+  signal: AbortSignal;
+}
+
+/** One drawing's conversation with one model. Holds whatever the backend must remember between turns. */
+export interface ProviderSession {
+  /** "Claude", or the model's name, for messages in the studio log */
+  readonly who: string;
+  /** Times a model that stops without a tool call, or runs past its output limit, is sent back to the paper. */
+  readonly autoContinue: number;
+  turn(req: TurnRequest, on: TurnEvents): Promise<Turn>;
+  /** A fresh-eyes review of the finished canvas, without the drawing's history. */
+  critique(req: CritiqueTurnRequest): Promise<{ text: string | null; usage: Partial<TokenUsage> }>;
+}
+
+export interface Provider {
+  readonly id: ProviderId;
+  readonly efforts: readonly string[];
+  /** The effort used when neither the request nor the configured default fits this provider. */
+  readonly defaultEffort: string;
+  /** Whether a model id belongs to this provider. */
+  owns(model: string): boolean;
+  /** Look for newly available models. Cheap; called whenever a viewer connects. */
+  refresh?(): Promise<void>;
+  /** How the viewer's start form should present this provider. */
+  info(): ProviderInfo;
+  /** The models the viewer offers. `defaultModel` is listed even if discovery did not find it. */
+  models(defaultModel: string): ModelChoice[];
+  open(model: string, effort: string): ProviderSession;
+}
+
+/** A failure a provider understands. Anything else thrown from a turn is treated as a dropped stream. */
+export class ProviderError extends Error {
+  constructor(
+    message: string,
+    /** True when asking again may well work (rate limit, server error, broken stream). */
+    readonly retryable = false,
+  ) {
+    super(message);
+  }
+}
+
+/** The tool definitions in a neutral shape (name, description, JSON Schema) for providers to wrap. */
+export function toolSpecs(): { name: string; description: string; parameters: Record<string, unknown> }[] {
+  return TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: jsonSchema(t.schema) }));
+}
+
+/** A stored message's content as a list of blocks. */
+export function messageBlocks(m: BetaMessageParam): BetaContentBlockParam[] {
+  return typeof m.content === "string" ? [{ type: "text", text: m.content }] : ((m.content ?? []) as BetaContentBlockParam[]);
+}
+
+/** The text blocks of a reply joined together, or null if there are none. */
+export function replyText(content: readonly { type: string; text?: string }[]): string | null {
+  return content.flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("\n").trim() || null;
+}
+
+/** The lines of a streamed HTTP body (SSE and NDJSON alike), without their line endings. */
+export async function* streamLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+  const decoder = new TextDecoder();
+  let buf = "";
+  for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
+    buf += decoder.decode(chunk, { stream: true });
+    let i: number;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      yield trimCr(buf.slice(0, i));
+      buf = buf.slice(i + 1);
+    }
+  }
+  buf += decoder.decode();
+  if (buf) yield trimCr(buf);
+}
+
+const trimCr = (line: string) => (line.endsWith("\r") ? line.slice(0, -1) : line);
+
+/** Pick `wanted` if this provider takes it, else `fallback` if it does, else the provider's default. */
+export function pickEffort(p: Pick<Provider, "efforts" | "defaultEffort">, wanted: string | undefined, fallback?: string): string {
+  if (wanted && p.efforts.includes(wanted)) return wanted;
+  if (fallback && p.efforts.includes(fallback)) return fallback;
+  return p.defaultEffort;
+}

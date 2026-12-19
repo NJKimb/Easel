@@ -1,0 +1,172 @@
+// Claude through the Anthropic API, streamed with the official SDK.
+
+import Anthropic from "@anthropic-ai/sdk";
+import type { BetaContentBlockParam, BetaTool } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { ModelChoice, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
+import {
+  ProviderError,
+  replyText,
+  toolSpecs,
+  type CritiqueTurnRequest,
+  type Provider,
+  type ProviderSession,
+  type Turn,
+  type TurnEvents,
+  type TurnRequest,
+} from "./common.js";
+
+export const CLAUDE_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"];
+export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+type Effort = "low" | "medium" | "high" | "xhigh" | "max";
+
+/** Models that accept the server-side refusal fallback in its "default" form. */
+const FALLBACK_MODELS = new Set(["claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1", "claude-sonnet-5-5"]);
+const FALLBACK_BETA = "server-side-fallback-2026-07-01";
+const MAX_TOKENS = 64000;
+const CRITIQUE_MAX_TOKENS = 8000;
+/** The review doesn't need the artist's deepest effort. */
+const CRITIQUE_MAX_EFFORT = "high";
+
+export function hasClaudeCredentials(): boolean {
+  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_PROFILE) return true;
+  const base = process.env.ANTHROPIC_CONFIG_DIR || join(homedir(), ".config", "anthropic");
+  return existsSync(base);
+}
+
+export class ClaudeProvider implements Provider {
+  readonly id = "claude" as const;
+  readonly efforts = CLAUDE_EFFORTS;
+  readonly defaultEffort = "high";
+  private client: Anthropic | null = null;
+  private readonly tools: BetaTool[] = toolSpecs().map((t) => ({
+    name: t.name,
+    description: t.description,
+    input_schema: t.parameters as BetaTool["input_schema"],
+    eager_input_streaming: true,
+  }));
+
+  owns(model: string): boolean {
+    return CLAUDE_MODELS.includes(model);
+  }
+
+  info(): ProviderInfo {
+    return {
+      id: this.id,
+      label: "Claude",
+      effortLabel: "Effort",
+      efforts: CLAUDE_EFFORTS,
+      defaultEffort: this.defaultEffort,
+      setupHint: hasClaudeCredentials()
+        ? undefined
+        : "No Claude credentials found. In a terminal run <code>ant auth login</code> (or set <code>ANTHROPIC_API_KEY</code>), then restart Easel.",
+    };
+  }
+
+  models(): ModelChoice[] {
+    return CLAUDE_MODELS.map((id) => ({ id, label: id, provider: this.id }));
+  }
+
+  open(model: string, effort: string): ProviderSession {
+    this.client ??= new Anthropic();
+    return new ClaudeSession(this.client, this.tools, model, effort as Effort);
+  }
+}
+
+class ClaudeSession implements ProviderSession {
+  readonly who = "Claude";
+  readonly autoContinue = 0;
+  private readonly fallback: { betas: string[]; fallbacks: "default" } | object;
+
+  constructor(
+    private readonly client: Anthropic,
+    private readonly tools: BetaTool[],
+    private readonly model: string,
+    private readonly effort: Effort,
+  ) {
+    this.fallback = FALLBACK_MODELS.has(model) ? { betas: [FALLBACK_BETA], fallbacks: "default" as const } : {};
+  }
+
+  async turn(req: TurnRequest, on: TurnEvents): Promise<Turn> {
+    const stream = this.client.beta.messages.stream(
+      {
+        model: this.model,
+        max_tokens: MAX_TOKENS,
+        system: req.system,
+        thinking: { type: "adaptive", display: "summarized" },
+        output_config: { effort: this.effort },
+        cache_control: { type: "ephemeral" },
+        tools: this.tools,
+        messages: req.messages,
+        ...this.fallback,
+      },
+      { signal: req.signal },
+    );
+    stream.on("streamEvent", (event, snapshot) => {
+      if (event.type === "content_block_start") {
+        on.blockStart(event.content_block as { type: string; id?: string; name?: string });
+      } else if (event.type === "content_block_stop") {
+        const block = snapshot.content[event.index];
+        if (block) on.blockDone(block as { type: string; id?: string; input?: unknown });
+      }
+    });
+    stream.on("thinking", (delta) => on.thinking(delta));
+    stream.on("text", (delta) => on.text(delta));
+    stream.on("inputJson", (_delta, snapshot) => on.inputSnapshot(snapshot));
+
+    const message = await stream.finalMessage().catch(rethrowKnown);
+    if (message.model && message.model !== this.model) on.note(`This turn was answered by ${message.model}.`);
+    return {
+      content: message.content as BetaContentBlockParam[],
+      stopReason: message.stop_reason,
+      explanation: message.stop_details?.explanation ?? undefined,
+      usage: usageOf(message.usage),
+    };
+  }
+
+  async critique(req: CritiqueTurnRequest): Promise<{ text: string | null; usage: Partial<TokenUsage> }> {
+    const effort = CLAUDE_EFFORTS.indexOf(this.effort) > CLAUDE_EFFORTS.indexOf(CRITIQUE_MAX_EFFORT) ? CRITIQUE_MAX_EFFORT : this.effort;
+    const msg = await this.client.beta.messages
+      .create(
+        {
+          model: this.model,
+          max_tokens: CRITIQUE_MAX_TOKENS,
+          system: req.system,
+          thinking: { type: "adaptive" },
+          output_config: { effort: effort as Effort },
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "image", source: { type: "base64", media_type: req.image.mediaType as ImageMediaType, data: req.image.data } },
+                { type: "text", text: req.text },
+              ],
+            },
+          ],
+          ...this.fallback,
+        },
+        { signal: req.signal },
+      )
+      .catch(rethrowKnown);
+    const usage = usageOf(msg.usage);
+    return { text: msg.stop_reason === "refusal" ? null : replyText(msg.content), usage };
+  }
+}
+
+type ImageMediaType = "image/png" | "image/webp" | "image/jpeg";
+
+function usageOf(u: { input_tokens?: number | null; output_tokens?: number | null; cache_read_input_tokens?: number | null; cache_creation_input_tokens?: number | null }): Partial<TokenUsage> {
+  return { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 };
+}
+
+/** Turn API errors that asking again won't fix into ProviderErrors; let the rest (dropped streams, aborts) through. */
+function rethrowKnown(err: unknown): never {
+  if (err instanceof Anthropic.APIUserAbortError) throw err;
+  if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
+    throw new ProviderError("Claude could not be reached: no valid credentials. Run `ant auth login` (or set ANTHROPIC_API_KEY) in a terminal, restart Easel, and try again.");
+  }
+  if (err instanceof Anthropic.APIError) throw new ProviderError(`The Claude API returned an error (${err.status ?? "?"}): ${err.message}`);
+  throw err;
+}

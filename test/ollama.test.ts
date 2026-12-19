@@ -1,6 +1,6 @@
 import type { BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { describe, expect, it } from "vitest";
-import { buildMessages, ollamaUrl, type ContextWindow } from "../src/server/ollama.js";
+import { buildMessages, ollamaUrl, type ContextWindow } from "../src/server/providers/ollama-api.js";
 
 const img = (w = 1024, h = 768) => ({ type: "image" as const, source: { type: "base64" as const, media_type: "image/webp" as const, data: "AAAA" }, width: w, height: h });
 

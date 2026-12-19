@@ -9,6 +9,17 @@ export const SKETCH_OPACITY = 0.6;
 
 export type BlendMode = "source-over" | "multiply" | "screen" | "lighter" | "source-atop" | "destination-out";
 
+/** The blends a draw call may ask for, and the canvas operation each means (null: the brush's own). */
+export const BLEND_OPTIONS = {
+  normal: null,
+  multiply: "multiply",
+  screen: "screen",
+  lighter: "lighter",
+  /** paint only inside marks already on the layer */
+  clip: "source-atop",
+} as const satisfies Record<string, BlendMode | null>;
+export type BlendOption = keyof typeof BLEND_OPTIONS;
+
 export type TaperMode = "both" | "start" | "end" | "none";
 
 export type BrushName =
@@ -137,6 +148,10 @@ function round3(n: number): number {
   return Math.round(n * 1000) / 1000;
 }
 
+export function clamp(v: number, lo: number, hi: number): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
 export function unionRect(a: Rect | null, b: Rect | null): Rect | null {
   if (!a) return b;
   if (!b) return a;
@@ -145,12 +160,14 @@ export function unionRect(a: Rect | null, b: Rect | null): Rect | null {
   return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
 }
 
-/** Clamp a rect to the canvas and snap it to whole pixels. Returns null if nothing is left. */
+/**
+ * Clamp a rect to a width × height surface and snap it outward to whole pixels. A negative
+ * width or height counts from the other edge. Returns null if nothing is left.
+ */
 export function clampRect(r: Rect, width: number, height: number): Rect | null {
-  const x0 = Math.max(0, Math.floor(r.x));
-  const y0 = Math.max(0, Math.floor(r.y));
-  const x1 = Math.min(width, Math.ceil(r.x + r.w));
-  const y1 = Math.min(height, Math.ceil(r.y + r.h));
-  if (x1 <= x0 || y1 <= y0) return null;
-  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+  const x0 = Math.max(0, Math.floor(Math.min(r.x, r.x + r.w)));
+  const y0 = Math.max(0, Math.floor(Math.min(r.y, r.y + r.h)));
+  const x1 = Math.min(width, Math.ceil(Math.max(r.x, r.x + r.w)));
+  const y1 = Math.min(height, Math.ceil(Math.max(r.y, r.y + r.h)));
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
 }

@@ -2,10 +2,22 @@
 // the same pen samples, as they stream in; shows the pen moving; and keeps the studio log.
 
 import { BRUSH_PRESETS } from "../shared/brushes.js";
-import type { ClientMsg, FeedItem, ModelChoice, PenState, RunnerChoices, ServerMsg, Status } from "../shared/protocol.js";
+import type { ClientMsg, FeedItem, PenState, ProviderInfo, RunnerChoices, ServerMsg, SessionMeta, Status } from "../shared/protocol.js";
 import { SPEEDS } from "../shared/protocol.js";
-import { ctxOf, Raster, StrokeRenderer, strokeTargets, type Ctx2D, type Surface } from "../shared/raster.js";
-import { LAYERS, SKETCH_OPACITY, unpackSample, type CanvasSpec, type LayerName, type PackedSample, type Rect, type Sample, type StrokeStyle } from "../shared/types.js";
+import { ctxOf, Raster, StrokeRenderer, strokeTargets, surface, type Ctx2D, type Surface } from "../shared/raster.js";
+import {
+  clampRect,
+  LAYERS,
+  SKETCH_OPACITY,
+  unpackSample,
+  type BlendMode,
+  type CanvasSpec,
+  type LayerName,
+  type PackedSample,
+  type Rect,
+  type Sample,
+  type StrokeStyle,
+} from "../shared/types.js";
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -15,8 +27,19 @@ const makeCanvas = (w: number, h: number): HTMLCanvasElement => {
   c.height = h;
   return c;
 };
-const raster = new Raster((w, h) => makeCanvas(w, h) as unknown as Surface);
-const ctx = (c: HTMLCanvasElement) => ctxOf(c as unknown as Surface) as Ctx2D;
+const raster = new Raster((w, h) => surface(makeCanvas(w, h)));
+const ctx = (c: HTMLCanvasElement): Ctx2D => ctxOf(surface(c));
+
+/** How the wet stroke is previewed over its layer while it is still being drawn. */
+const CSS_BLEND: Record<BlendMode, string> = {
+  "source-over": "normal",
+  multiply: "multiply",
+  screen: "screen",
+  lighter: "plus-lighter",
+  // these depend on what is already on the layer; the stroke shows as is until it dries
+  "source-atop": "normal",
+  "destination-out": "normal",
+};
 
 // ------------------------------------------------------------------- the stage
 
@@ -114,15 +137,14 @@ class Stage {
     const z = style.layer === "all" ? 9 : Z[style.layer] + 1;
     s.zIndex = String(z);
     s.opacity = String(eraser ? 0.92 : style.opacity * (style.layer === "sketch" ? SKETCH_OPACITY : 1));
-    const blend = style.blend ?? BRUSH_PRESETS[style.brush].composite;
-    s.mixBlendMode = blend === "multiply" ? "multiply" : blend === "screen" ? "screen" : blend === "lighter" ? "plus-lighter" : "normal";
+    s.mixBlendMode = CSS_BLEND[style.blend ?? BRUSH_PRESETS[style.brush].composite];
     let smudgeSource: Surface | undefined;
     if (style.brush === "smudge") {
       const targetLayer = style.layer === "all" ? "paint" : style.layer;
       const sc = ctx(this.smudgeSource);
       sc.clearRect(0, 0, this.spec.width, this.spec.height);
       sc.drawImage(this.layers[targetLayer], 0, 0);
-      smudgeSource = this.smudgeSource as unknown as Surface;
+      smudgeSource = surface(this.smudgeSource);
     }
     this.active = {
       id,
@@ -145,15 +167,12 @@ class Stage {
 
   /** Copy the wet stroke into the visible wet canvas for `rect`, biting grain out of it. */
   private refreshWet(r: Rect, style: StrokeStyle): void {
-    const x = Math.max(0, Math.floor(r.x));
-    const y = Math.max(0, Math.floor(r.y));
-    const w = Math.min(this.spec.width, Math.ceil(r.x + r.w)) - x;
-    const h = Math.min(this.spec.height, Math.ceil(r.y + r.h)) - y;
-    if (w <= 0 || h <= 0) return;
+    const c = clampRect(r, this.spec.width, this.spec.height);
+    if (!c) return;
     const show = ctx(this.wetShow);
-    show.clearRect(x, y, w, h);
-    show.drawImage(this.wetRaw, x, y, w, h, x, y, w, h);
-    if (style.brush !== "eraser" && style.brush !== "smudge") raster.applyGrain(show, { x, y, w, h }, BRUSH_PRESETS[style.brush].grain);
+    show.clearRect(c.x, c.y, c.w, c.h);
+    show.drawImage(this.wetRaw, c.x, c.y, c.w, c.h, c.x, c.y, c.w, c.h);
+    if (style.brush !== "eraser" && style.brush !== "smudge") raster.applyGrain(show, c, BRUSH_PRESETS[style.brush].grain);
   }
 
   end(id: number): void {
@@ -163,7 +182,7 @@ class Stage {
     const { style, samples, smudgeSource } = a;
     this.enqueue(() => {
       const targets = strokeTargets(style.layer).map((l) => ctx(this.layers[l]));
-      raster.renderStroke(targets, this.dryScratch as unknown as Surface, style, samples, smudgeSource);
+      raster.renderStroke(targets, surface(this.dryScratch), style, samples, smudgeSource);
     });
     // the dry job runs in a microtask, before the next frame paints
     this.enqueue(() => {
@@ -537,16 +556,11 @@ function fillModels(r: RunnerChoices): void {
   const sel = $<HTMLSelectElement>("model");
   const keep = sel.value || r.defaultModel;
   sel.replaceChildren();
-  const groups: [ModelChoice["provider"], string][] = [
-    ["claude", "Claude"],
-    ["gemini", "Gemini"],
-    ["ollama", "Ollama (local)"],
-  ];
-  for (const [provider, label] of groups) {
-    const models = r.models.filter((m) => m.provider === provider);
+  for (const provider of r.providers) {
+    const models = r.models.filter((m) => m.provider === provider.id);
     if (!models.length) continue;
     const group = document.createElement("optgroup");
-    group.label = label;
+    group.label = provider.label;
     for (const m of models) {
       const o = new Option(m.note ? `${m.label} (${m.note})` : m.label, m.id);
       o.disabled = m.usable === false;
@@ -559,24 +573,35 @@ function fillModels(r: RunnerChoices): void {
   modelChanged();
 }
 
-/** Effort means effort for Claude; thinking level for Gemini; thinking off/on for Ollama. */
+/** The effort control follows the selected model's provider (an effort level, a thinking level, thinking off/on). */
 function modelChanged(): void {
   const r = choices;
   if (!r) return;
   const m = r.models.find((x) => x.id === $<HTMLSelectElement>("model").value);
-  const provider = m?.provider ?? "claude";
-  const local = provider === "ollama";
-  const gemini = provider === "gemini";
+  const provider = r.providers.find((p) => p.id === m?.provider) ?? r.providers[0];
+  if (!provider) return;
   const sel = $<HTMLSelectElement>("effort");
-  const values = local ? r.efforts.ollama : gemini ? r.efforts.gemini : r.efforts.claude;
-  const keep = values.includes(sel.value) ? sel.value : values.includes(r.defaultEffort) ? r.defaultEffort : local ? "off" : "high";
+  const values = m?.efforts ?? provider.efforts;
+  const keep = values.includes(sel.value) ? sel.value : values.includes(r.defaultEffort) ? r.defaultEffort : provider.defaultEffort;
   sel.replaceChildren(...values.map((v) => new Option(v, v)));
-  sel.value = keep;
-  sel.disabled = local && !m?.thinking;
-  if (sel.disabled) sel.value = "off";
-  $("effort-label").textContent = local || gemini ? "Thinking" : "Effort";
-  $("cred-hint").classList.toggle("hidden", provider !== "claude" || r.credentials);
-  $("gemini-cred-hint").classList.toggle("hidden", provider !== "gemini" || r.geminiCredentials);
+  sel.value = values.includes(keep) ? keep : (values[0] ?? "");
+  sel.disabled = values.length <= 1;
+  $("effort-label").textContent = provider.effortLabel;
+  showSetupHints(r, provider.id);
+}
+
+/** Setup hints: for the selected model's provider, and for any provider that lists no models at all. */
+function showSetupHints(r: RunnerChoices, selected: ProviderInfo["id"]): void {
+  const hints = r.providers.filter((p) => p.setupHint && (p.id === selected || !r.models.some((m) => m.provider === p.id)));
+  const box = $("setup-hints");
+  box.replaceChildren(
+    ...hints.map((p) => {
+      const el = document.createElement("p");
+      el.className = p.id === selected ? "hint" : "hint muted";
+      el.innerHTML = p.setupHint!;
+      return el;
+    }),
+  );
 }
 
 $("model").addEventListener("change", modelChanged);
@@ -591,14 +616,6 @@ function setupRunnerForm(msg: Extract<ServerMsg, { type: "hello" }>): void {
     return;
   }
   fillModels(r);
-  const hint = $("ollama-hint");
-  const local = r.models.filter((m) => m.provider === "ollama");
-  hint.innerHTML = !r.ollama.reachable
-    ? `Local models: Ollama isn't running at <code>${r.ollama.url}</code>. Start it and reload to see them here.`
-    : !local.length
-      ? `Ollama is running but has no models yet. Try <code>ollama pull qwen3-vl:8b</code>, then reload.`
-      : "";
-  hint.classList.toggle("hidden", !hint.innerHTML);
   const fresh = !msg.status.sessionId && msg.status.state === "idle";
   form.classList.toggle("hidden", !fresh);
   if (fresh) $<HTMLTextAreaElement>("prompt").focus();
@@ -653,16 +670,6 @@ $("download").addEventListener("click", (e) => {
 $("lightbox").addEventListener("click", () => ($("lightbox") as HTMLDialogElement).close());
 
 // ------------------------------------------------------------------- replays
-
-interface SessionMeta {
-  id: string;
-  prompt: string | null;
-  title: string | null;
-  model: string | null;
-  canvas: CanvasSpec;
-  startedAt: string;
-  marks: number;
-}
 
 $("sessions-btn").addEventListener("click", async () => {
   const dlg = $("sessions") as HTMLDialogElement;

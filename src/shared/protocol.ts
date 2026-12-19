@@ -55,26 +55,58 @@ export interface PenState {
   size: number;
 }
 
+export type ProviderId = "claude" | "gemini" | "ollama";
+
 export interface ModelChoice {
   id: string;
   label: string;
-  provider: "claude" | "gemini" | "ollama";
+  provider: ProviderId;
   /** Shown next to the name, e.g. "no vision: draws blind". */
   note?: string;
   /** False when the model can't call tools, so it can't draw. */
   usable?: boolean;
-  thinking?: boolean;
+  /** Overrides the provider's effort levels for this model, e.g. ["off"] for a model that can't think. */
+  efforts?: string[];
+}
+
+/** How the start form presents one provider's models. */
+export interface ProviderInfo {
+  id: ProviderId;
+  /** heading of its group in the model list */
+  label: string;
+  /** what the effort control is called for its models, e.g. "Effort" or "Thinking" */
+  effortLabel: string;
+  efforts: string[];
+  /** the effort picked when the server's default doesn't apply to this provider */
+  defaultEffort: string;
+  /**
+   * HTML shown under the form when the provider needs setting up (no credentials, not
+   * running): while one of its models is selected, or always if it lists no models.
+   */
+  setupHint?: string;
 }
 
 export interface RunnerChoices {
   models: ModelChoice[];
-  /** Claude takes an effort level; Gemini takes a thinking level; for Ollama models the control switches thinking off/on. */
-  efforts: { claude: string[]; gemini: string[]; ollama: string[] };
+  /** in the order the model list groups them */
+  providers: ProviderInfo[];
   defaultModel: string;
   defaultEffort: string;
-  credentials: boolean;
-  geminiCredentials: boolean;
-  ollama: { url: string; reachable: boolean };
+}
+
+/** A recorded session, as listed for replay. */
+export interface SessionMeta {
+  id: string;
+  mode: string;
+  prompt: string | null;
+  model: string | null;
+  effort: string | null;
+  canvas: CanvasSpec;
+  startedAt: string;
+  finishedAt: string | null;
+  title: string | null;
+  statement: string | null;
+  marks: number;
 }
 
 export type ServerMsg =

@@ -1,0 +1,60 @@
+// Every model backend the runner can drive. To add one, implement Provider (see common.ts)
+// and list it here; the runner, the CLI and the viewer's start form pick it up from this list.
+
+import type { RunnerChoices } from "../../shared/protocol.js";
+import { ClaudeProvider } from "./claude.js";
+import { pickEffort, type Provider } from "./common.js";
+import { GeminiProvider } from "./gemini.js";
+import { OllamaProvider, type OllamaOptions } from "./ollama.js";
+
+export { CLAUDE_EFFORTS, CLAUDE_MODELS } from "./claude.js";
+export type { Provider, ProviderSession } from "./common.js";
+export { GEMINI_EFFORTS, GEMINI_PREFIX } from "./gemini.js";
+export { ollamaUrl } from "./ollama-api.js";
+export { OLLAMA_EFFORTS, OLLAMA_PREFIX } from "./ollama.js";
+
+export const DEFAULT_MODEL = "claude-opus-5-5";
+export const DEFAULT_EFFORT = "high";
+
+export interface ProviderOptions {
+  ollama: OllamaOptions;
+}
+
+export class Providers {
+  readonly list: readonly Provider[];
+
+  constructor(opts: ProviderOptions) {
+    this.list = [new ClaudeProvider(), new GeminiProvider(), new OllamaProvider(opts.ollama)];
+  }
+
+  /** The provider that serves a model id, if any does. */
+  for(model: string | undefined): Provider | undefined {
+    return model ? this.list.find((p) => p.owns(model)) : undefined;
+  }
+
+  /** `model` if some provider serves it, otherwise `fallback`. */
+  resolveModel(model: string | undefined, fallback: string): string {
+    return this.for(model) ? model! : fallback;
+  }
+
+  /** An effort the model's provider takes: `effort` if it fits, else `fallback`, else the provider's default. */
+  resolveEffort(model: string, effort: string | undefined, fallback?: string): string {
+    const p = this.for(model);
+    return p ? pickEffort(p, effort, fallback) : (effort ?? fallback ?? DEFAULT_EFFORT);
+  }
+
+  /** Ask the providers that discover models what is available now. */
+  async refresh(): Promise<void> {
+    await Promise.all(this.list.map((p) => p.refresh?.()));
+  }
+
+  /** What the viewer's start form offers. */
+  choices(defaultModel: string, defaultEffort: string): RunnerChoices {
+    return {
+      models: this.list.flatMap((p) => p.models(defaultModel)),
+      providers: this.list.map((p) => p.info()),
+      defaultModel,
+      defaultEffort,
+    };
+  }
+}

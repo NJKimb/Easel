@@ -10,7 +10,7 @@ import {
   sanitizeSchema,
   toGeminiTools,
   type GeminiPart,
-} from "../src/server/gemini.js";
+} from "../src/server/providers/gemini-api.js";
 
 describe("gemini client helpers", () => {
   afterEach(() => {

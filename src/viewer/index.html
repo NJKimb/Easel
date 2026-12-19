@@ -70,13 +70,7 @@
             <label>Paper<input id="paper" type="color" value="#fbf8f1" /></label>
           </div>
           <button type="submit" class="primary">Start drawing</button>
-          <p class="hint hidden" id="cred-hint">
-            No Claude credentials found. In a terminal run <code>ant auth login</code> (or set <code>ANTHROPIC_API_KEY</code>), then restart Easel.
-          </p>
-          <p class="hint hidden" id="gemini-cred-hint">
-            No Gemini API key found. Set <code>GEMINI_API_KEY</code> (or <code>GOOGLE_API_KEY</code>) in your terminal, then restart Easel.
-          </p>
-          <p class="hint muted hidden" id="ollama-hint"></p>
+          <div id="setup-hints"></div>
         </form>
         <div id="feed" class="feed" aria-live="polite"></div>
         <form id="nudge" class="composer" autocomplete="off">

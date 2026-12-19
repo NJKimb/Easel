@@ -1,4 +1,4 @@
-// Ollama support for the built-in runner.
+// The Ollama client (the wire format; the runner-facing side is ollama.ts).
 //
 // Easel talks to Ollama's native /api/chat rather than its Anthropic-compatible endpoint,
 // because only the native API lets a request set the context size (Ollama's default is
@@ -12,6 +12,7 @@
 // same for many turns afterwards and Ollama can reuse its cache.
 
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import { messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
 
 export const OLLAMA_PREFIX = "ollama:";
 export const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
@@ -42,16 +43,6 @@ export interface NativeMessage {
   tool_name?: string;
 }
 
-export class OllamaError extends Error {
-  /** True when asking again may well work (a server error, a broken stream). */
-  constructor(
-    message: string,
-    readonly retryable = false,
-  ) {
-    super(message);
-  }
-}
-
 /** Normalize an Ollama address the way OLLAMA_HOST is written ("0.0.0.0", "host:port", a URL). */
 export function ollamaUrl(raw: string | undefined): string {
   let s = (raw ?? "").trim();
@@ -74,7 +65,7 @@ export async function discoverOllama(url: string, timeoutMs = 2000): Promise<Oll
       body: body ? JSON.stringify(body) : undefined,
       signal: AbortSignal.timeout(timeoutMs),
     });
-    if (!res.ok) throw new OllamaError(`${path}: HTTP ${res.status}`);
+    if (!res.ok) throw new ProviderError(`${path}: HTTP ${res.status}`);
     return res.json() as Promise<Record<string, unknown>>;
   };
   try {
@@ -115,10 +106,6 @@ const TRIMMED_NOTE = "\n\n(Earlier turns were trimmed to fit your context. Use l
 
 type ImageBlock = { type: "image"; source: { type: "base64"; data: string }; width?: number; height?: number };
 
-function blocks(m: BetaMessageParam): BetaContentBlockParam[] {
-  return typeof m.content === "string" ? [{ type: "text", text: m.content }] : ((m.content ?? []) as BetaContentBlockParam[]);
-}
-
 function imageTokens(img: ImageBlock): number {
   // vision encoders spend roughly one token per 28×28 patch; unknown sizes count as a full look
   const px = img.width && img.height ? img.width * img.height : 1024 * 768;
@@ -134,7 +121,7 @@ function convert(m: BetaMessageParam, images: boolean, toolNames: Map<string, st
   if (m.role === "assistant") {
     const text: string[] = [];
     const calls: NativeMessage["tool_calls"] = [];
-    for (const b of blocks(m)) {
+    for (const b of messageBlocks(m)) {
       if (b.type === "text") text.push(b.text);
       else if (b.type === "tool_use") {
         toolNames.set(b.id, b.name);
@@ -150,7 +137,7 @@ function convert(m: BetaMessageParam, images: boolean, toolNames: Map<string, st
   }
   const userText: string[] = [];
   const userImages: string[] = [];
-  for (const b of blocks(m)) {
+  for (const b of messageBlocks(m)) {
     if (b.type === "tool_result") {
       const parts = typeof b.content === "string" ? [{ type: "text" as const, text: b.content }] : (b.content ?? []);
       const text: string[] = [];
@@ -184,7 +171,7 @@ function convert(m: BetaMessageParam, images: boolean, toolNames: Map<string, st
 }
 
 const hasImages = (m: BetaMessageParam) =>
-  blocks(m).some((b) => b.type === "image" || (b.type === "tool_result" && Array.isArray(b.content) && b.content.some((p) => p.type === "image")));
+  messageBlocks(m).some((b) => b.type === "image" || (b.type === "tool_result" && Array.isArray(b.content) && b.content.some((p) => p.type === "image")));
 
 /**
  * Build the Ollama message list for this turn. Moves `win` forward (in place) when the
@@ -221,7 +208,7 @@ export function buildMessages(
 
   const names = new Map<string, string>();
   // tool names come from the assistant messages that made the calls, even dropped ones
-  for (const m of history) if (m.role === "assistant") for (const b of blocks(m)) if (b.type === "tool_use") names.set(b.id, b.name);
+  for (const m of history) if (m.role === "assistant") for (const b of messageBlocks(m)) if (b.type === "tool_use") names.set(b.id, b.name);
   const messages: NativeMessage[] = [{ role: "system", content: system }];
   const first = convert(history[0]!, imageFloor <= 0, names).msgs;
   if (win.start > 1 && first.length) first[first.length - 1]!.content += TRIMMED_NOTE;
@@ -250,7 +237,7 @@ export interface ChatOptions {
   onThinking(delta: string): void;
   onText(delta: string): void;
   /** A complete tool call arrived (Ollama sends each one whole). */
-  onToolCall(block: { type: "tool_use"; id: string; name: string; input: unknown }): void;
+  onToolCall(block: ToolCallBlock): void;
 }
 
 let callSeq = 0;
@@ -272,7 +259,7 @@ export async function chat(o: ChatOptions): Promise<OllamaTurn> {
     });
   } catch (err) {
     if ((err as Error).name === "AbortError") throw err;
-    throw new OllamaError(`Ollama isn't reachable at ${o.url}. Is it running?`);
+    throw new ProviderError(`Ollama isn't reachable at ${o.url}. Is it running?`);
   }
   if (!res.ok || !res.body) {
     const body = await res.text().catch(() => "");
@@ -280,16 +267,14 @@ export async function chat(o: ChatOptions): Promise<OllamaTurn> {
     try {
       msg = (JSON.parse(body) as { error?: string }).error ?? body;
     } catch {}
-    throw new OllamaError(`Ollama returned HTTP ${res.status}: ${msg || res.statusText}`, res.status >= 500);
+    throw new ProviderError(`Ollama returned HTTP ${res.status}: ${msg || res.statusText}`, res.status >= 500);
   }
 
   let thinking = "";
   let text = "";
-  const calls: { type: "tool_use"; id: string; name: string; input: unknown }[] = [];
+  const calls: ToolCallBlock[] = [];
   let doneReason = "";
   const usage = { input: 0, output: 0 };
-  const decoder = new TextDecoder();
-  let buf = "";
   const handle = (line: string) => {
     if (!line.trim()) return;
     const j = JSON.parse(line) as {
@@ -300,7 +285,7 @@ export async function chat(o: ChatOptions): Promise<OllamaTurn> {
       prompt_eval_count?: number;
       eval_count?: number;
     };
-    if (j.error) throw new OllamaError(`Ollama: ${j.error}`, true);
+    if (j.error) throw new ProviderError(`Ollama: ${j.error}`, true);
     const m = j.message;
     if (m?.thinking) {
       thinking += m.thinking;
@@ -327,16 +312,8 @@ export async function chat(o: ChatOptions): Promise<OllamaTurn> {
       usage.output = j.eval_count ?? 0;
     }
   };
-  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-    buf += decoder.decode(chunk, { stream: true });
-    let i: number;
-    while ((i = buf.indexOf("\n")) >= 0) {
-      handle(buf.slice(0, i));
-      buf = buf.slice(i + 1);
-    }
-  }
-  handle(buf);
-  if (!doneReason) throw new OllamaError("The stream from Ollama ended early.", true);
+  for await (const line of streamLines(res.body)) handle(line);
+  if (!doneReason) throw new ProviderError("The stream from Ollama ended early.", true);
 
   const content: BetaContentBlockParam[] = [];
   if (thinking) content.push({ type: "thinking", thinking, signature: "" });

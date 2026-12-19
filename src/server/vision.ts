@@ -8,7 +8,7 @@
 
 import { createCanvas, type Canvas } from "@napi-rs/canvas";
 import { drawLabel, GLYPH_H, textWidth } from "../shared/digits.js";
-import { ctxOf, type Ctx2D, type Surface } from "../shared/raster.js";
+import { ctxOf, surface, type Ctx2D } from "../shared/raster.js";
 import { unionRect, type LayerName, type Rect, type Sample, type StrokeStyle } from "../shared/types.js";
 import type { Studio } from "./studio.js";
 
@@ -33,7 +33,7 @@ const TICK_STEPS = [2, 4, 8, 16, 32, 64, 128, 256, 512];
 
 export async function look(studio: Studio, opts: { grid?: boolean; layers?: LayerName[] }, format: ImageFormat): Promise<VisionImage> {
   const view = studio.view(opts.layers);
-  const ctx = ctxOf(view as unknown as Surface);
+  const ctx = ctxOf(surface(view));
   const region = { x: 0, y: 0, w: studio.width, h: studio.height };
   if (opts.grid) drawGrid(ctx, region, 1, 128);
   drawRulers(ctx, studio.width, studio.height, region, 1);
@@ -72,12 +72,12 @@ export async function preview(
   for (const s of strokes) {
     // a hard pen of the same width shows exactly where the stroke would go
     const style: StrokeStyle = { ...s.style, brush: "ink", color: GHOST, opacity: 0.9, layer: "paint" };
-    touched = unionRect(touched, studio.raster.renderStroke([ctxOf(ghost as unknown as Surface)], wet as unknown as Surface, style, s.samples));
+    touched = unionRect(touched, studio.raster.renderStroke([ctxOf(surface(ghost))], surface(wet), style, s.samples));
   }
   if (!touched) return null;
-  const ctx = ctxOf(base as unknown as Surface);
+  const ctx = ctxOf(surface(base));
   ctx.globalAlpha = 0.85;
-  ctx.drawImage(ghost as unknown as Surface, 0, 0);
+  ctx.drawImage(ghost, 0, 0);
   ctx.globalAlpha = 1;
   strokes.forEach((s, i) => {
     const p = s.samples[0];
@@ -97,9 +97,9 @@ async function renderRegion(source: Canvas, region: Rect, zoom: number, format: 
   const w = Math.max(1, Math.round(region.w * zoom));
   const h = Math.max(1, Math.round(region.h * zoom));
   const out = createCanvas(w, h);
-  const ctx = ctxOf(out as unknown as Surface);
+  const ctx = ctxOf(surface(out));
   ctx.imageSmoothingEnabled = !crisp;
-  ctx.drawImage(source as unknown as Surface, region.x, region.y, region.w, region.h, 0, 0, w, h);
+  ctx.drawImage(source, region.x, region.y, region.w, region.h, 0, 0, w, h);
   ctx.imageSmoothingEnabled = true;
   drawRulers(ctx, w, h, region, zoom);
   return { image: await encode(out, format), region, zoom };

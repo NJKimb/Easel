@@ -1,4 +1,4 @@
-// Native Google Gemini REST support for the built-in runner.
+// The Google Gemini REST client (the wire format; the runner-facing side is gemini.ts).
 //
 // Easel talks directly to the Gemini v1beta REST API with fetch and SSE streaming so there
 // are no extra dependencies and full control over Gemini 3/4 thought parts, thought
@@ -6,10 +6,11 @@
 //
 // The runner keeps one Anthropic-shaped history for every model. Because Gemini 3 and 4
 // require exact `thought` parts and `thoughtSignature` values echoed back on multi-turn
-// tool calls, the runner stores each Gemini assistant turn's raw `GeminiPart[]` in a
+// tool calls, the Gemini session stores each assistant turn's raw `GeminiPart[]` in a
 // WeakMap keyed by that message's content array.
 
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import { messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 const EXCLUDED_MODEL_PARTS = ["embedding", "imagen", "veo", "aqa", "tts", "audio", "robotics"];
@@ -40,20 +41,6 @@ export const geminiName = (id: string) => id.slice(GEMINI_PREFIX.length);
 
 export function geminiApiKey(): string | null {
   return (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim() || null;
-}
-
-export function hasGeminiCredentials(): boolean {
-  return geminiApiKey() !== null;
-}
-
-export class GeminiError extends Error {
-  /** True when asking again may well work (rate limit, server error, broken stream). */
-  constructor(
-    message: string,
-    readonly retryable = false,
-  ) {
-    super(message);
-  }
 }
 
 export interface GeminiInlineData {
@@ -114,7 +101,7 @@ export interface GeminiChatOptions {
   signal: AbortSignal;
   onThinking(delta: string): void;
   onText(delta: string): void;
-  onToolCall(block: { type: "tool_use"; id: string; name: string; input: unknown }): void;
+  onToolCall(block: ToolCallBlock): void;
 }
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -222,10 +209,6 @@ export function toGeminiTools(tools: { name: string; description: string; parame
 }
 
 // ---- history -> Gemini contents ----------------------------------------------------------
-
-function messageBlocks(m: BetaMessageParam): BetaContentBlockParam[] {
-  return typeof m.content === "string" ? [{ type: "text", text: m.content }] : ((m.content ?? []) as BetaContentBlockParam[]);
-}
 
 function appendContent(contents: GeminiContent[], role: "user" | "model", parts: GeminiPart[]): void {
   if (!parts.length) return;
@@ -414,19 +397,19 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
     });
   } catch (err) {
     if ((err as Error).name === "AbortError") throw err;
-    throw new GeminiError(`Gemini could not be reached: ${(err as Error).message}`, true);
+    throw new ProviderError(`Gemini could not be reached: ${(err as Error).message}`, true);
   }
 
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "");
     const msg = extractApiError(text, res.statusText);
     if (res.status === 401 || res.status === 403) {
-      throw new GeminiError(`Invalid or missing Gemini API key (${res.status}): ${msg}`, false);
+      throw new ProviderError(`Invalid or missing Gemini API key (${res.status}): ${msg}`, false);
     }
     if (res.status === 429 || res.status >= 500) {
-      throw new GeminiError(`Gemini returned HTTP ${res.status}: ${msg}`, true);
+      throw new ProviderError(`Gemini returned HTTP ${res.status}: ${msg}`, true);
     }
-    throw new GeminiError(`Gemini returned HTTP ${res.status}: ${msg}`, false);
+    throw new ProviderError(`Gemini returned HTTP ${res.status}: ${msg}`, false);
   }
 
   const rawParts: GeminiPart[] = [];
@@ -457,7 +440,7 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
     if (chunk.error) {
       const code = chunk.error.code ?? 0;
       const retryable = code === 429 || code >= 500;
-      throw new GeminiError(`Gemini: ${chunk.error.message ?? chunk.error.status ?? "stream error"}`, retryable);
+      throw new ProviderError(`Gemini: ${chunk.error.message ?? chunk.error.status ?? "stream error"}`, retryable);
     }
     if (chunk.usageMetadata) {
       const u = chunk.usageMetadata;
@@ -494,29 +477,15 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
     }
   };
 
-  const handleLine = (rawLine: string) => {
-    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-    if (!line.startsWith("data:")) return;
-    handleData(line.slice(5).trimStart());
-  };
-
-  const decoder = new TextDecoder();
-  let buf = "";
-  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
-    buf += decoder.decode(chunk, { stream: true });
-    let idx: number;
-    while ((idx = buf.indexOf("\n")) >= 0) {
-      handleLine(buf.slice(0, idx));
-      buf = buf.slice(idx + 1);
-    }
+  for await (const line of streamLines(res.body)) {
+    if (line.startsWith("data:")) handleData(line.slice(5).trimStart());
   }
-  if (buf) handleLine(buf);
 
   flushThinking();
   flushText();
 
   if (!finishReason) {
-    throw new GeminiError("The stream from Gemini ended early.", true);
+    throw new ProviderError("The stream from Gemini ended early.", true);
   }
 
   return {

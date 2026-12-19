@@ -26,7 +26,7 @@ export interface FillInput {
 export interface FillResult {
   mask: Uint8Array;
   /** Anti-aliased alpha (0..255): exact 255 on interior and line-adjacent pixels, feathered on exposed 1px fringes. */
-  alpha?: Uint8Array;
+  alpha: Uint8Array;
   area: number;
   bbox: Rect | null;
   /** why nothing was filled, if nothing was */
@@ -41,7 +41,7 @@ export function floodFill(input: FillInput): FillResult {
   const n = w * h;
   const sx = Math.round(input.x);
   const sy = Math.round(input.y);
-  const empty = (reason: string): FillResult => ({ mask: new Uint8Array(n), area: 0, bbox: null, reason });
+  const empty = (reason: string): FillResult => ({ mask: new Uint8Array(n), alpha: new Uint8Array(n), area: 0, bbox: null, reason });
   if (sx < 0 || sy < 0 || sx >= w || sy >= h) return empty("the point is outside the canvas");
 
   const seed = sy * w + sx;

@@ -6,7 +6,7 @@ import { createCanvas, type Canvas } from "@napi-rs/canvas";
 import { floodFill } from "../shared/fill.js";
 import { hexToRgb, rgbToHex } from "../shared/color.js";
 import type { FeedItem, FeedKind, Mode, PenState, ServerMsg, Status, TokenUsage } from "../shared/protocol.js";
-import { composite, ctxOf, Raster, strokeTargets, type Ctx2D, type Surface } from "../shared/raster.js";
+import { composite, ctxOf, Raster, strokeTargets, surface, type Ctx2D, type Surface } from "../shared/raster.js";
 import {
   LAYERS,
   type CanvasSpec,
@@ -17,6 +17,7 @@ import {
   type Rect,
   type StrokeMark,
   type StrokeStyle,
+  unionRect,
 } from "../shared/types.js";
 
 export class StoppedError extends Error {
@@ -60,7 +61,7 @@ export interface StudioLimits {
 }
 
 export class Studio {
-  readonly raster = new Raster((w, h) => createCanvas(w, h) as unknown as Surface);
+  readonly raster = new Raster((w, h) => surface(createCanvas(w, h)));
   width = 0;
   height = 0;
   paper = "#ffffff";
@@ -117,12 +118,7 @@ export class Studio {
     this.width = spec.width;
     this.height = spec.height;
     this.paper = spec.paper;
-    this.layers = {
-      paint: createCanvas(spec.width, spec.height),
-      lines: createCanvas(spec.width, spec.height),
-      highlights: createCanvas(spec.width, spec.height),
-      sketch: createCanvas(spec.width, spec.height),
-    };
+    this.layers = Object.fromEntries(LAYERS.map((l) => [l, createCanvas(spec.width, spec.height)])) as Record<LayerName, Canvas>;
     this.wet = createCanvas(spec.width, spec.height);
     this.smudgeSrc = createCanvas(spec.width, spec.height);
     this.marks = [];
@@ -224,8 +220,7 @@ export class Studio {
     const wasStopped = this.stopped;
     this.paused = false;
     this.stopped = false;
-    for (const w of this.resumeWaiters) w();
-    this.resumeWaiters.clear();
+    this.wakeWaiters();
     this.addFeed("system", wasStopped ? "Drawing allowed again." : "Resumed.");
     this.setStatus({ state: "waiting" });
   }
@@ -233,10 +228,15 @@ export class Studio {
   stop(): void {
     this.stopped = true;
     this.paused = false;
-    for (const w of this.resumeWaiters) w();
-    this.resumeWaiters.clear();
+    this.wakeWaiters();
     this.addFeed("system", "Stopped by the person watching.");
     this.setStatus({ state: "stopped" });
+  }
+
+  /** Let everything waiting in waitWhilePaused look at the state again. */
+  private wakeWaiters(): void {
+    for (const w of this.resumeWaiters) w();
+    this.resumeWaiters.clear();
   }
 
   /** Wait until not paused. Returns false if `limitMs` passed first. Throws if stopped. */
@@ -284,7 +284,7 @@ export class Studio {
   }
 
   ctx(layer: LayerName): Ctx2D {
-    return ctxOf(this.layers[layer] as unknown as Surface);
+    return ctxOf(surface(this.layers[layer]));
   }
 
   /** Where a stroke starts and ends, and how close each end comes to ink already on its layer. */
@@ -344,12 +344,12 @@ export class Studio {
     const targets = strokeTargets(mark.style.layer).map((l) => this.ctx(l));
     let smudgeSource: Surface | undefined;
     if (mark.style.brush === "smudge" && mark.style.layer !== "all") {
-      const sctx = ctxOf(this.smudgeSrc as unknown as Surface);
+      smudgeSource = surface(this.smudgeSrc);
+      const sctx = ctxOf(smudgeSource);
       sctx.clearRect(0, 0, this.width, this.height);
-      sctx.drawImage(this.layers[mark.style.layer] as unknown as Surface, 0, 0);
-      smudgeSource = this.smudgeSrc as unknown as Surface;
+      sctx.drawImage(this.layers[mark.style.layer], 0, 0);
     }
-    return this.raster.renderStroke(targets, this.wet as unknown as Surface, mark.style, mark.samples, smudgeSource);
+    return this.raster.renderStroke(targets, surface(this.wet), mark.style, mark.samples, smudgeSource);
   }
 
   fill(args: Omit<FillMark, "kind" | "id">): { mark: FillMark | null; area: number; rect: Rect | null; reason?: string } {
@@ -365,15 +365,14 @@ export class Studio {
 
   private applyFill(mark: FillMark): { area: number; rect: Rect | null; reason?: string } {
     const { width: w, height: h } = this;
-    const view = createCanvas(w, h);
-    composite(ctxOf(view as unknown as Surface), w, h, this.paper, this.layers as unknown as Record<LayerName, Surface>, ["paint", "lines"]);
-    const reference = ctxOf(view as unknown as Surface).getImageData(0, 0, w, h).data;
+    const reference = ctxOf(surface(this.view(["paint", "lines"]))).getImageData(0, 0, w, h).data;
     const lines = this.ctx("lines").getImageData(0, 0, w, h).data;
     const r = floodFill({ width: w, height: h, reference, lines, x: mark.x, y: mark.y, tolerance: mark.tolerance, gapClose: mark.gapClose });
     if (!r.area || !r.bbox) return { area: 0, rect: null, reason: r.reason ?? "nothing to fill there" };
     const box = r.bbox;
     const tmp = createCanvas(box.w, box.h);
-    const tctx = ctxOf(tmp as unknown as Surface);
+    const tctx = ctxOf(surface(tmp));
+    const alpha = r.alpha;
     if (mark.gradient) {
       const rawCtx = tmp.getContext("2d");
       let grad: CanvasGradient;
@@ -397,7 +396,7 @@ export class Studio {
       for (let y = 0; y < box.h; y++) {
         for (let x = 0; x < box.w; x++) {
           const idx = (box.y + y) * w + box.x + x;
-          img.data[(y * box.w + x) * 4 + 3] = r.alpha ? r.alpha[idx] : (r.mask[idx] ? 255 : 0);
+          img.data[(y * box.w + x) * 4 + 3] = alpha[idx]!;
         }
       }
       tctx.putImageData(img, 0, 0);
@@ -407,7 +406,7 @@ export class Studio {
       for (let y = 0; y < box.h; y++) {
         for (let x = 0; x < box.w; x++) {
           const idx = (box.y + y) * w + box.x + x;
-          const a = r.alpha ? r.alpha[idx] : (r.mask[idx] ? 255 : 0);
+          const a = alpha[idx]!;
           if (!a) continue;
           const o = (y * box.w + x) * 4;
           img.data[o] = cr;
@@ -422,7 +421,7 @@ export class Studio {
     ctx.save();
     ctx.globalAlpha = mark.opacity ?? 1;
     ctx.globalCompositeOperation = "source-over";
-    ctx.drawImage(tmp as unknown as Surface, box.x, box.y);
+    ctx.drawImage(tmp, box.x, box.y);
     ctx.restore();
     return { area: r.area, rect: box };
   }
@@ -504,12 +503,12 @@ export class Studio {
   /** The visible picture (paper + layers), optionally only some layers. */
   view(only?: readonly LayerName[]): Canvas {
     const c = createCanvas(this.width, this.height);
-    composite(ctxOf(c as unknown as Surface), this.width, this.height, this.paper, this.layers as unknown as Record<LayerName, Surface>, only);
+    composite(ctxOf(surface(c)), this.width, this.height, this.paper, this.layers as Record<LayerName, object> as Record<LayerName, Surface>, only);
     return c;
   }
 
   sampleColor(x: number, y: number): string {
-    const ctx = ctxOf(this.view() as unknown as Surface);
+    const ctx = ctxOf(surface(this.view()));
     const d = ctx.getImageData(Math.round(x), Math.round(y), 1, 1).data;
     return rgbToHex(d[0], d[1], d[2]);
   }
@@ -525,17 +524,7 @@ export class Studio {
 
   markBounds(marks: Mark[]): Rect | null {
     let out: Rect | null = null;
-    for (const m of marks) {
-      const r = this.bounds.get(m.id) ?? (m.kind === "clear" ? { x: 0, y: 0, w: this.width, h: this.height } : null);
-      if (!r) continue;
-      if (!out) out = { ...r };
-      else {
-        const x = Math.min(out.x, r.x);
-        const y = Math.min(out.y, r.y);
-        out = { x, y, w: Math.max(out.x + out.w, r.x + r.w) - x, h: Math.max(out.y + out.h, r.y + r.h) - y };
-      }
-    }
+    for (const m of marks) out = unionRect(out, this.bounds.get(m.id) ?? (m.kind === "clear" ? { x: 0, y: 0, w: this.width, h: this.height } : null));
     return out;
   }
-
 }

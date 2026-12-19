@@ -7,12 +7,10 @@
 // ink queued and only draws what is left. If the turn fails (refusal, error, abort), the
 // strokes are taken back.
 
-import { strokeSamples } from "../shared/motion.js";
-import { hash3 } from "../shared/rng.js";
 import type { PenDriver, QueuedStroke } from "./pen.js";
 import type { Studio } from "./studio.js";
 import type { LiveInkClaim } from "./tools.js";
-import { planStroke, resolveStyle, strokeSchema, type DrawInput } from "./validate.js";
+import { drawNote, planGesture, resolveStyle, strokeSchema, strokeSeed, type DrawInput } from "./validate.js";
 
 interface Pending extends LiveInkClaim {
   noted: boolean;
@@ -91,7 +89,7 @@ export class LiveInk {
     }
     let claim = this.claims.get(cur.id);
     if (!claim) {
-      const r = resolveStyle({ tool: input.tool, color: input.color, size: input.size, opacity: input.opacity, layer: input.layer, blend: input.blend });
+      const r = resolveStyle({ ...input, tool: input.tool });
       if (!r.ok) {
         cur.live = false;
         return;
@@ -112,8 +110,8 @@ export class LiveInk {
       }
       const raw = parsed.data;
       const id = st.allocId();
-      const seed = hash3(id, 0x5eed);
-      const p = planStroke(raw, i, st.width, st.height, seed);
+      const seed = strokeSeed(id);
+      const p = planGesture(raw, i, st.width, st.height, seed);
       if (!p.ok) {
         cur.live = false; // the draw tool will report the problem
         return;
@@ -121,10 +119,9 @@ export class LiveInk {
       if (!claim.noted) {
         claim.noted = true;
         st.setStatus({ state: "drawing" });
-        const n = typeof input.note === "string" && input.note.trim() ? input.note.trim() + "  " : "";
-        st.addFeed("note", `${n}(${claim.style.brush} · ${claim.style.size}px · live)`);
+        st.addFeed("note", drawNote(typeof input.note === "string" ? input.note : undefined, claim.style, "live"));
       }
-      const q: QueuedStroke = this.pen.stroke({ ...claim.style, seed }, strokeSamples(p.stroke.waypoints, p.stroke.pace, seed, p.stroke.taper), id);
+      const q: QueuedStroke = this.pen.stroke({ ...claim.style, seed }, p.samples, id);
       q.done.catch(() => undefined);
       claim.inputs.push(JSON.stringify(raw));
       claim.queued.push(q);

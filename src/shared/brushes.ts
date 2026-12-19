@@ -1,12 +1,14 @@
 // Brush presets. Each brush is a recipe for stamping dabs along the pen's path.
 
-import type { BlendMode, BrushName, StrokeTarget } from "./types.js";
+import { BRUSHES, type BlendMode, type BrushName, type StrokeTarget } from "./types.js";
 
 export type BrushTip = "round" | "bristle" | "charcoal" | "rake" | "smudge";
 
 export interface BrushPreset {
   name: BrushName;
-  /** one line the model reads in the tool description */
+  /** a short line for the artist's briefing */
+  brief: string;
+  /** one line the model reads in the draw tool's description */
   blurb: string;
   defaultSize: number;
   defaultOpacity: number;
@@ -30,6 +32,7 @@ export interface BrushPreset {
 export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   pencil: {
     name: "pencil",
+    brief: "grainy graphite for sketching and construction lines.",
     blurb: "graphite; light, grainy, pressure-sensitive. For sketching and construction lines.",
     defaultSize: 3,
     defaultOpacity: 0.85,
@@ -43,6 +46,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   ink: {
     name: "ink",
+    brief: "crisp, tapered pen for dark accents and intentional outlines.",
     blurb: "crisp ink pen; line width swells with pressure and tapers at the ends. For outlines.",
     defaultSize: 4,
     defaultOpacity: 1,
@@ -56,6 +60,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   marker: {
     name: "marker",
+    brief: "translucent, overlapping passes darken (multiply) for flat color and washes.",
     blurb: "felt marker; even, translucent, and overlapping passes darken (multiply). For flat color and shading.",
     defaultSize: 14,
     defaultOpacity: 0.6,
@@ -69,6 +74,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   brush: {
     name: "brush",
+    brief: "soft round paint brush with feathered edges for skies, form modeling, and painterly blending.",
     blurb: "soft round paint brush; feathered edges, builds up color. For painting, skies, blending.",
     defaultSize: 26,
     defaultOpacity: 0.8,
@@ -83,6 +89,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   charcoal: {
     name: "charcoal",
+    brief: "rich, toothy grain that darkens with pressure for tonal shading and textured drawing.",
     blurb: "compressed charcoal; rich toothy grain, darkens with pressure. For tonal shading and textured drawing.",
     defaultSize: 10,
     defaultOpacity: 0.85,
@@ -97,6 +104,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   pastel: {
     name: "pastel",
+    brief: "soft dry chalk/bristle stroke for foliage, clouds, fur, and atmospheric texture.",
     blurb: "soft dry pastel/chalk; broken textured stroke for foliage, clouds, fur, and atmospheric highlights.",
     defaultSize: 18,
     defaultOpacity: 0.75,
@@ -111,6 +119,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   rake: {
     name: "rake",
+    brief: "multi-bristle brush that lays parallel strands along the stroke direction for hair, grass, fur, and visible brushwork.",
     blurb: "multi-bristle rake brush; lays parallel hair/grass/brush-track strands along the stroke direction.",
     defaultSize: 16,
     defaultOpacity: 0.8,
@@ -125,6 +134,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   smudge: {
     name: "smudge",
+    brief: "blends and softens existing paint along the stroke path without adding new color.",
     blurb: "blends and softens existing paint along the stroke path without adding new color.",
     defaultSize: 24,
     defaultOpacity: 0.65,
@@ -139,6 +149,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   },
   eraser: {
     name: "eraser",
+    brief: "removes marks.",
     blurb: "removes marks. Erases every layer unless you name one.",
     defaultSize: 18,
     defaultOpacity: 1,
@@ -151,6 +162,16 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
     composite: "destination-out",
   },
 };
+
+/** Which layer each tool draws on unless told otherwise, e.g. "pencil→sketch, ink→lines, …, eraser→all layers". */
+export function defaultLayerSummary(): string {
+  const groups = new Map<StrokeTarget, BrushName[]>();
+  for (const b of BRUSHES) {
+    const layer = BRUSH_PRESETS[b].defaultLayer;
+    groups.set(layer, [...(groups.get(layer) ?? []), b]);
+  }
+  return [...groups].map(([layer, brushes]) => `${brushes.join("/")}→${layer === "all" ? "all layers" : layer}`).join(", ");
+}
 
 export const MIN_SIZE = 1;
 export const MAX_SIZE = 240;

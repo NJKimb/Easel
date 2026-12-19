@@ -2,10 +2,23 @@
 
 import { z } from "zod";
 import { parseColor } from "../shared/color.js";
-import { BRUSH_PRESETS, MAX_SIZE, MIN_SIZE } from "../shared/brushes.js";
-import { arcWaypoints, ellipseWaypoints, type Waypoint } from "../shared/motion.js";
+import { BRUSH_PRESETS, defaultLayerSummary, MAX_SIZE, MIN_SIZE } from "../shared/brushes.js";
+import { arcWaypoints, ellipseWaypoints, strokeSamples, type Waypoint } from "../shared/motion.js";
+import { hash3 } from "../shared/rng.js";
 import { flattenPath } from "../shared/svgpath.js";
-import { BRUSHES, LAYERS, type BlendMode, type BrushName, type LayerName, type Pace, type StrokeTarget, type TaperMode } from "../shared/types.js";
+import {
+  BLEND_OPTIONS,
+  BRUSHES,
+  LAYERS,
+  type BlendMode,
+  type BlendOption,
+  type BrushName,
+  type LayerName,
+  type Pace,
+  type Sample,
+  type StrokeTarget,
+  type TaperMode,
+} from "../shared/types.js";
 
 export const LIMITS = {
   strokesPerCall: 16,
@@ -17,6 +30,9 @@ export const LIMITS = {
 
 const num = z.number().finite();
 const layerEnum = z.enum(LAYERS as [LayerName, ...LayerName[]]);
+const TARGETS: readonly StrokeTarget[] = [...LAYERS, "all"];
+const targetEnum = z.enum(TARGETS as [StrokeTarget, ...StrokeTarget[]]);
+const blendEnum = z.enum(Object.keys(BLEND_OPTIONS) as [BlendOption, ...BlendOption[]]);
 
 const point = z
   .array(num, { error: "each point is itself a list [x, y], so points looks like [[120, 340], [400, 300]]" })
@@ -78,8 +94,8 @@ export const drawSchema = z.object({
   color: z.string().optional().describe("#rrggbb, #rgb, or a palette name; default black"),
   size: num.min(MIN_SIZE).max(MAX_SIZE).optional().describe("nib diameter in px; each tool has a sensible default"),
   opacity: num.min(0.05).max(1).optional(),
-  blend: z.enum(["normal", "multiply", "screen", "lighter", "clip"]).optional().describe("how strokes combine with the target layer: normal (tool default), multiply (shadows), screen/lighter (glow), clip (source-atop: paint only inside existing marks on that layer)"),
-  layer: z.enum(["paint", "lines", "highlights", "sketch", "all"]).optional().describe("defaults by tool: pencil→sketch, ink→lines, marker/brush→paint, eraser→all"),
+  blend: blendEnum.optional().describe("how strokes combine with the target layer: normal (tool default), multiply (shadows), screen/lighter (glow), clip (source-atop: paint only inside existing marks on that layer)"),
+  layer: targetEnum.optional().describe(`defaults by tool: ${defaultLayerSummary()}`),
   note: z.string().max(240).optional().describe("a few words for the person watching, e.g. 'outlining the roof'"),
   strokes: z.array(strokeSchema).min(1).max(LIMITS.strokesPerCall).describe(`1–${LIMITS.strokesPerCall} strokes, drawn in order. Put this field last.`),
 });
@@ -104,7 +120,6 @@ export const fillSchema = z.object({
   gap_close: num.min(0).max(8).optional().describe("ignore gaps in ink outlines up to about twice this many px wide; default 2"),
   note: z.string().max(240).optional(),
 });
-export type FillInput = z.infer<typeof fillSchema>;
 
 export const lookSchema = z.object({
   grid: z.boolean().optional().describe("overlay faint guide lines every 128 px"),
@@ -123,7 +138,7 @@ export const measureSchema = z.object({
     .object({ x: num, y: num, width: num.positive(), height: num.positive() })
     .optional()
     .describe("the area to measure, in canvas px; default the whole canvas"),
-  layer: z.enum(["paint", "lines", "highlights", "sketch", "all"]).optional().describe("whose marks to measure; default all layers"),
+  layer: targetEnum.optional().describe("whose marks to measure; default all layers"),
   row: num.optional().describe("also list where the horizontal line at this y crosses marks"),
   column: num.optional().describe("also list where the vertical line at this x crosses marks"),
 });
@@ -167,31 +182,30 @@ export interface PlannedStroke {
   taper: TaperMode;
 }
 
-export interface DrawPlan {
+/** A draw call's brush settings with the tool's defaults applied: a StrokeStyle without its seed. */
+export interface DrawStyle {
   brush: BrushName;
   color: string;
   size: number;
   opacity: number;
   layer: StrokeTarget;
   blend?: BlendMode;
-  strokes: PlannedStroke[];
 }
 
+export const badColor = (label: string, value: string) => `${label} "${value}" is not #rrggbb, #rgb or a palette name`;
+
 /** Resolve brush settings, applying the tool's defaults. */
-export function resolveStyle(input: Pick<DrawInput, "tool" | "color" | "size" | "opacity" | "layer" | "blend">): { ok: true; style: Omit<DrawPlan, "strokes"> } | { ok: false; error: string } {
+export function resolveStyle(input: Pick<DrawInput, "tool" | "color" | "size" | "opacity" | "layer" | "blend">): { ok: true; style: DrawStyle } | { ok: false; error: string } {
   const preset = BRUSH_PRESETS[input.tool];
   let color = "#1b1b1f";
   if (input.color !== undefined) {
     const c = parseColor(input.color);
-    if (!c) return { ok: false, error: `color "${input.color}" is not #rrggbb, #rgb or a palette name` };
+    if (!c) return { ok: false, error: badColor("color", input.color) };
     color = c;
   }
-  const layer = (input.layer ?? preset.defaultLayer) as StrokeTarget;
+  const layer = input.layer ?? preset.defaultLayer;
   if (layer === "all" && input.tool !== "eraser") return { ok: false, error: `layer "all" is only for the eraser` };
-  let blend: BlendMode | undefined;
-  if (input.blend && input.blend !== "normal") {
-    blend = input.blend === "clip" ? "source-atop" : input.blend;
-  }
+  const blend = input.blend ? BLEND_OPTIONS[input.blend] : null;
   return {
     ok: true,
     style: {
@@ -246,6 +260,30 @@ export function planStroke(
     waypoints = arcWaypoints(a, seed);
   }
   return { ok: true, stroke: { waypoints, pace: (s.pace ?? "normal") as Pace, taper: (s.taper ?? "both") as TaperMode } };
+}
+
+/** The seed for the hand's wobble in a drawn stroke. Live ink and the draw tool must agree on it. */
+export const strokeSeed = (markId: number) => hash3(markId, 0x5eed);
+/** The seed for the nth stroke of a preview. */
+export const previewSeed = (index: number) => hash3(index + 1, 0x9e77);
+
+/** Check one stroke and simulate the hand moving through it. */
+export function planGesture(
+  s: DrawInput["strokes"][number],
+  index: number,
+  width: number,
+  height: number,
+  seed: number,
+): { ok: true; samples: Sample[] } | { ok: false; error: string } {
+  const p = planStroke(s, index, width, height, seed);
+  if (!p.ok) return p;
+  return { ok: true, samples: strokeSamples(p.stroke.waypoints, p.stroke.pace, seed, p.stroke.taper) };
+}
+
+/** The line the person watching sees when strokes start, e.g. "roof line  (ink · 4px · 3 strokes)". */
+export function drawNote(note: string | undefined, style: DrawStyle, detail: string): string {
+  const what = `${style.brush} · ${style.size}px · ${detail}`;
+  return note?.trim() ? `${note.trim()}  (${what})` : what;
 }
 
 /** JSON Schema for a zod schema, for tool definitions sent to the API. */

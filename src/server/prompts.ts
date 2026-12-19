@@ -1,6 +1,10 @@
 // The artist's briefing: the system prompt in runner mode, the server instructions in MCP mode.
 
+import { BRUSH_PRESETS, defaultLayerSummary } from "../shared/brushes.js";
 import type { Mode } from "../shared/protocol.js";
+import { BRUSHES } from "../shared/types.js";
+
+const BRUSH_LIST = BRUSHES.map((b) => `  - ${b}: ${BRUSH_PRESETS[b].brief}`).join("\n");
 
 export function artistBriefing(width: number, height: number, mode: Mode): string {
   const noCode =
@@ -17,15 +21,7 @@ How strokes behave
 - "path" takes SVG path data for one gesture (one M, then L, H, V, C, S, Q, T, A or Z). It is the most precise way to draw a curve exactly where you want it.
 - Pressure (line weight) is natural by default, tapering at the ends. Give [x, y, pressure] to control it, or set "taper" ("both", "start", "end", or "none").
 - Brushes:
-  - pencil: grainy graphite for sketching and construction lines.
-  - ink: crisp, tapered pen for dark accents and intentional outlines.
-  - marker: translucent, overlapping passes darken (multiply) for flat color and washes.
-  - brush: soft round paint brush with feathered edges for skies, form modeling, and painterly blending.
-  - charcoal: rich, toothy grain that darkens with pressure for tonal shading and textured drawing.
-  - pastel: soft dry chalk/bristle stroke for foliage, clouds, fur, and atmospheric texture.
-  - rake: multi-bristle brush that lays parallel strands along the stroke direction for hair, grass, fur, and visible brushwork.
-  - smudge: blends and softens existing paint along the stroke path without adding new color.
-  - eraser: removes marks.
+${BRUSH_LIST}
 - Blend modes ("blend"): "normal", "multiply" (shadows/glazing), "screen" or "lighter" (glow/highlights), and "clip" (paints strictly inside existing marks on that layer without spilling outside).
 - "fill" takes optional "opacity" and "gradient" (linear or radial tonal fills) in addition to solid color.
 
@@ -34,7 +30,7 @@ The paper is a stack of layers (bottom to top)
 - lines: ink outlines, crisp dark accents, and fill walls.
 - highlights: above lines, for rim lights, specular reflections, mist/atmospheric haze, and flyaway hairs or stray highlights that cross edges.
 - sketch, on top and shown faded: pencil construction lines. Clear it once you no longer need it.
-Each tool has a default layer: pencil→sketch, ink→lines, marker/brush/charcoal/pastel/rake/smudge→paint, eraser→all layers.
+Each tool has a default layer: ${defaultLayerSummary()}.
 
 Looking
 - "look" shows the whole sheet at 1:1, so an image pixel is a canvas pixel. Rulers on the edges are numbered every 128 px. grid: true adds faint guide lines.

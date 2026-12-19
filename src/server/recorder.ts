@@ -6,22 +6,10 @@
 
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { CanvasSpec } from "../shared/types.js";
+import type { SessionMeta } from "../shared/protocol.js";
 import type { Studio, StudioEvent } from "./studio.js";
 
-export interface SessionMeta {
-  id: string;
-  mode: string;
-  prompt: string | null;
-  model: string | null;
-  effort: string | null;
-  canvas: CanvasSpec;
-  startedAt: string;
-  finishedAt: string | null;
-  title: string | null;
-  statement: string | null;
-  marks: number;
-}
+export type { SessionMeta };
 
 export class Recorder {
   private meta: SessionMeta | null = null;

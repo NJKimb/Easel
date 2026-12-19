@@ -5,9 +5,10 @@
 // brush's opacity and blend mode. Because the whole stroke dries at once, a translucent
 // stroke stays even where its own dabs overlap.
 
-import { BRUSH_PRESETS, dabAlpha, dabRadius, type BrushPreset } from "./brushes.js";
+import { BRUSH_PRESETS, dabAlpha, dabRadius, type BrushPreset, type BrushTip } from "./brushes.js";
 import { hashUnit } from "./rng.js";
-import { LAYERS, SKETCH_OPACITY, type LayerName, type Rect, type Sample, type StrokeStyle } from "./types.js";
+import { hexToRgb } from "./color.js";
+import { clampRect, LAYERS, SKETCH_OPACITY, type LayerName, type Rect, type Sample, type StrokeStyle } from "./types.js";
 
 /** The subset of CanvasRenderingContext2D the engine uses. Both canvas backends satisfy it. */
 export interface Ctx2D {
@@ -50,6 +51,14 @@ export type SurfaceFactory = (width: number, height: number) => Surface;
 
 export function ctxOf(s: Surface): Ctx2D {
   return s.getContext("2d") as Ctx2D;
+}
+
+/**
+ * View a backend canvas (@napi-rs/canvas or HTMLCanvasElement) as a Surface. Their own
+ * getContext signatures are too specific for TypeScript to see that they fit.
+ */
+export function surface(canvas: object): Surface {
+  return canvas as Surface;
 }
 
 const SPRITE_RADIUS = 64;
@@ -192,7 +201,7 @@ export class Raster {
     ctx.restore();
   }
 
-  /** Dry a wet stroke onto a layer, then clear it from the wet buffer. */
+  /** Dry a wet stroke onto a layer. The caller clears the wet buffer once every target has it. */
   dry(layer: Ctx2D, wet: Surface, style: StrokeStyle, rect: Rect): void {
     const preset = BRUSH_PRESETS[style.brush];
     layer.save();
@@ -214,7 +223,7 @@ export class Raster {
     const pen = new StrokeRenderer(this, wctx, style, undefined, smudgeSource);
     const rect = pen.add(samples);
     if (!rect) return null;
-    const clipped = clipToSurface(rect, wet);
+    const clipped = clampRect(rect, wet.width, wet.height);
     if (!clipped) return null;
     this.applyGrain(wctx, clipped, BRUSH_PRESETS[style.brush].grain);
     for (const t of targets) this.dry(t, wet, style, clipped);
@@ -223,12 +232,22 @@ export class Raster {
   }
 }
 
+/** One dab to stamp: where, how big, how opaque, and which dab of the stroke it is (for repeatable texture). */
+interface Dab {
+  x: number;
+  y: number;
+  r: number;
+  a: number;
+  idx: number;
+  seed: number;
+  color: string;
+}
+
 /** Stamps dabs for one stroke, incrementally: feed it samples as the pen moves. */
 export class StrokeRenderer {
   private readonly preset: BrushPreset;
   private last: Sample | null = null;
   private toNext = 0;
-  private bounds: { x0: number; y0: number; x1: number; y1: number } | null = null;
   private dirX = 1;
   private dirY = 0;
   private hasMoved = false;
@@ -304,130 +323,42 @@ export class StrokeRenderer {
       this.last = s;
     }
     if (x0 === Infinity) return null;
-    const rect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-    const b = this.bounds;
-    this.bounds = b
-      ? { x0: Math.min(b.x0, x0), y0: Math.min(b.y0, y0), x1: Math.max(b.x1, x1), y1: Math.max(b.y1, y1) }
-      : { x0, y0, x1, y1 };
-    return rect;
-  }
-
-  /** Everything this stroke has touched so far. */
-  totalRect(): Rect | null {
-    const b = this.bounds;
-    return b ? { x: b.x0, y: b.y0, w: b.x1 - b.x0, h: b.y1 - b.y0 } : null;
+    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
   }
 
   private spacing(p: number): number {
     return Math.max(0.35, 2 * dabRadius(this.preset, this.style.size, p) * this.preset.spacing);
   }
 
+  /** Stamp one dab of this brush's tip. Returns how far it reaches from (x, y), or -1 if it stamped nothing. */
   private stamp(x: number, y: number, p: number): number {
-    const r = dabRadius(this.preset, this.style.size, p);
-    const a = dabAlpha(this.preset, p);
-    const idx = this.dabIndex++;
-    const seed = this.style.seed;
+    const dab: Dab = {
+      x,
+      y,
+      r: dabRadius(this.preset, this.style.size, p),
+      a: dabAlpha(this.preset, p),
+      idx: this.dabIndex++,
+      seed: this.style.seed,
+      // eraser strokes are drawn in black on the wet buffer; only their alpha matters
+      color: this.colorOverride ?? (this.style.brush === "eraser" ? "#000000" : this.style.color),
+    };
+    const extent = this.tips[this.preset.tip ?? "round"](dab);
+    this.wet.globalAlpha = 1;
+    return extent;
+  }
+
+  /** How each tip lays down a dab. A new tip is one more entry here (and in BrushTip). */
+  private readonly tips: Record<BrushTip, (d: Dab) => number> = {
+    round: (d) => this.roundDab(d),
+    bristle: (d) => this.bristleDab(d),
+    charcoal: (d) => this.charcoalDab(d),
+    rake: (d) => this.rakeDab(d),
+    smudge: (d) => this.smudgeDab(d),
+  };
+
+  /** A single soft or hard round dab. */
+  private roundDab({ x, y, r, a, color }: Dab): number {
     const ctx = this.wet;
-    // eraser strokes are drawn in black on the wet buffer; only their alpha matters
-    const color = this.colorOverride ?? (this.style.brush === "eraser" ? "#000000" : this.style.color);
-    const tip = this.preset.tip ?? "round";
-
-    if (tip === "smudge") {
-      if (!this.smudgeSource || !this.hasMoved) return -1;
-      const src = this.smudgeSource;
-      const diam = r * 2;
-      const cx = x - this.dirX * 0.45 * r;
-      const cy = y - this.dirY * 0.45 * r;
-      const sx = cx - r;
-      const sy = cy - r;
-      const sx0 = Math.max(0, sx);
-      const sy0 = Math.max(0, sy);
-      const sx1 = Math.min(src.width, sx + diam);
-      const sy1 = Math.min(src.height, sy + diam);
-      if (sx1 <= sx0 || sy1 <= sy0) return -1;
-      const px = Math.max(2, Math.ceil(diam));
-      const scratch = this.raster.smudgeBuffer(px);
-      const sctx = ctxOf(scratch);
-      const scale = px / diam;
-      sctx.save();
-      sctx.globalAlpha = 1;
-      sctx.globalCompositeOperation = "source-over";
-      sctx.clearRect(0, 0, px, px);
-      sctx.imageSmoothingEnabled = true;
-      sctx.drawImage(src, sx0, sy0, sx1 - sx0, sy1 - sy0, (sx0 - sx) * scale, (sy0 - sy) * scale, (sx1 - sx0) * scale, (sy1 - sy0) * scale);
-      sctx.globalCompositeOperation = "destination-in";
-      sctx.drawImage(this.raster.sprite("#000000", this.preset.hardness), 0, 0, px, px);
-      sctx.restore();
-      ctx.globalAlpha = a;
-      ctx.drawImage(scratch, 0, 0, px, px, x - r, y - r, diam, diam);
-      ctx.globalAlpha = 1;
-      return r;
-    }
-
-    if (tip === "bristle") {
-      const sprite = this.raster.sprite(color, this.preset.hardness);
-      const nx = -this.dirY;
-      const ny = this.dirX;
-      const count = 5;
-      let maxExtent = r;
-      for (let i = 0; i < count; i++) {
-        const frac = (i / (count - 1)) * 2 - 1;
-        const jn = (hashUnit(seed, idx, i * 3 + 1) - 0.5) * 0.42 * r;
-        const jt = (hashUnit(seed, idx, i * 3 + 2) - 0.5) * 0.48 * r;
-        const across = frac * 0.65 * r + jn;
-        const ox = x + this.dirX * jt + nx * across;
-        const oy = y + this.dirY * jt + ny * across;
-        const sr = Math.max(0.5, r * (0.34 + 0.24 * hashUnit(seed, idx, i * 3 + 3)));
-        ctx.globalAlpha = Math.min(1, a * (0.55 + 0.75 * hashUnit(seed, idx, i * 5 + 7)));
-        ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
-        maxExtent = Math.max(maxExtent, Math.hypot(ox - x, oy - y) + sr);
-      }
-      ctx.globalAlpha = 1;
-      return maxExtent;
-    }
-
-    if (tip === "charcoal") {
-      const sprite = this.raster.sprite(color, 0.75);
-      const count = 5 + Math.floor(hashUnit(seed, idx, 99) * 3);
-      let maxExtent = r;
-      for (let i = 0; i < count; i++) {
-        const ang = hashUnit(seed, idx, i * 4 + 1) * Math.PI * 2;
-        const dist = Math.sqrt(hashUnit(seed, idx, i * 4 + 2)) * r * 0.78;
-        const ox = x + Math.cos(ang) * dist;
-        const oy = y + Math.sin(ang) * dist;
-        const sr = Math.max(0.45, r * (0.24 + 0.34 * hashUnit(seed, idx, i * 4 + 3)));
-        ctx.globalAlpha = Math.min(1, a * (0.45 + 0.85 * hashUnit(seed, idx, i * 4 + 4)));
-        ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
-        maxExtent = Math.max(maxExtent, dist + sr);
-      }
-      ctx.globalAlpha = 1;
-      return maxExtent;
-    }
-
-    if (tip === "rake") {
-      const sprite = this.raster.sprite(color, this.preset.hardness);
-      const nx = -this.dirY;
-      const ny = this.dirX;
-      const count = 5;
-      let maxExtent = r;
-      for (let i = 0; i < count; i++) {
-        const frac = (i / (count - 1)) * 2 - 1;
-        // Per-bristle width/alpha hashed by (seed, i) so strands stay coherent along the stroke.
-        const widthFactor = 0.78 + 0.44 * hashUnit(seed, i, 17);
-        const alphaFactor = 0.65 + 0.55 * hashUnit(seed, i, 29);
-        const drift = (hashUnit(seed, idx, i * 2 + 1) - 0.5) * 0.08 * r;
-        const across = frac * 0.85 * r + drift;
-        const ox = x + nx * across;
-        const oy = y + ny * across;
-        const sr = Math.max(0.4, r * 0.2 * widthFactor);
-        ctx.globalAlpha = Math.min(1, a * alphaFactor);
-        ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
-        maxExtent = Math.max(maxExtent, Math.abs(across) + sr);
-      }
-      ctx.globalAlpha = 1;
-      return maxExtent;
-    }
-
     ctx.globalAlpha = a;
     if (this.preset.hardness >= 0.95) {
       ctx.fillStyle = color;
@@ -437,7 +368,106 @@ export class StrokeRenderer {
     } else {
       ctx.drawImage(this.raster.sprite(color, this.preset.hardness), x - r, y - r, r * 2, r * 2);
     }
-    ctx.globalAlpha = 1;
+    return r;
+  }
+
+  /** Five jittered sub-dabs spread across the stroke, like loose bristles. */
+  private bristleDab({ x, y, r, a, idx, seed, color }: Dab): number {
+    const ctx = this.wet;
+    const sprite = this.raster.sprite(color, this.preset.hardness);
+    const nx = -this.dirY;
+    const ny = this.dirX;
+    const count = 5;
+    let maxExtent = r;
+    for (let i = 0; i < count; i++) {
+      const frac = (i / (count - 1)) * 2 - 1;
+      const jn = (hashUnit(seed, idx, i * 3 + 1) - 0.5) * 0.42 * r;
+      const jt = (hashUnit(seed, idx, i * 3 + 2) - 0.5) * 0.48 * r;
+      const across = frac * 0.65 * r + jn;
+      const ox = x + this.dirX * jt + nx * across;
+      const oy = y + this.dirY * jt + ny * across;
+      const sr = Math.max(0.5, r * (0.34 + 0.24 * hashUnit(seed, idx, i * 3 + 3)));
+      ctx.globalAlpha = Math.min(1, a * (0.55 + 0.75 * hashUnit(seed, idx, i * 5 + 7)));
+      ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
+      maxExtent = Math.max(maxExtent, Math.hypot(ox - x, oy - y) + sr);
+    }
+    return maxExtent;
+  }
+
+  /** A random cluster of small grainy specks. */
+  private charcoalDab({ x, y, r, a, idx, seed, color }: Dab): number {
+    const ctx = this.wet;
+    const sprite = this.raster.sprite(color, 0.75);
+    const count = 5 + Math.floor(hashUnit(seed, idx, 99) * 3);
+    let maxExtent = r;
+    for (let i = 0; i < count; i++) {
+      const ang = hashUnit(seed, idx, i * 4 + 1) * Math.PI * 2;
+      const dist = Math.sqrt(hashUnit(seed, idx, i * 4 + 2)) * r * 0.78;
+      const ox = x + Math.cos(ang) * dist;
+      const oy = y + Math.sin(ang) * dist;
+      const sr = Math.max(0.45, r * (0.24 + 0.34 * hashUnit(seed, idx, i * 4 + 3)));
+      ctx.globalAlpha = Math.min(1, a * (0.45 + 0.85 * hashUnit(seed, idx, i * 4 + 4)));
+      ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
+      maxExtent = Math.max(maxExtent, dist + sr);
+    }
+    return maxExtent;
+  }
+
+  /** Five evenly spaced strands across the stroke, each keeping its width and tone along it. */
+  private rakeDab({ x, y, r, a, idx, seed, color }: Dab): number {
+    const ctx = this.wet;
+    const sprite = this.raster.sprite(color, this.preset.hardness);
+    const nx = -this.dirY;
+    const ny = this.dirX;
+    const count = 5;
+    let maxExtent = r;
+    for (let i = 0; i < count; i++) {
+      const frac = (i / (count - 1)) * 2 - 1;
+      // Per-bristle width/alpha hashed by (seed, i) so strands stay coherent along the stroke.
+      const widthFactor = 0.78 + 0.44 * hashUnit(seed, i, 17);
+      const alphaFactor = 0.65 + 0.55 * hashUnit(seed, i, 29);
+      const drift = (hashUnit(seed, idx, i * 2 + 1) - 0.5) * 0.08 * r;
+      const across = frac * 0.85 * r + drift;
+      const ox = x + nx * across;
+      const oy = y + ny * across;
+      const sr = Math.max(0.4, r * 0.2 * widthFactor);
+      ctx.globalAlpha = Math.min(1, a * alphaFactor);
+      ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
+      maxExtent = Math.max(maxExtent, Math.abs(across) + sr);
+    }
+    return maxExtent;
+  }
+
+  /** Picks up paint from just behind the pen (from the layer as it was) and lays it down here. */
+  private smudgeDab({ x, y, r, a }: Dab): number {
+    if (!this.smudgeSource || !this.hasMoved) return -1;
+    const ctx = this.wet;
+    const src = this.smudgeSource;
+    const diam = r * 2;
+    const cx = x - this.dirX * 0.45 * r;
+    const cy = y - this.dirY * 0.45 * r;
+    const sx = cx - r;
+    const sy = cy - r;
+    const sx0 = Math.max(0, sx);
+    const sy0 = Math.max(0, sy);
+    const sx1 = Math.min(src.width, sx + diam);
+    const sy1 = Math.min(src.height, sy + diam);
+    if (sx1 <= sx0 || sy1 <= sy0) return -1;
+    const px = Math.max(2, Math.ceil(diam));
+    const scratch = this.raster.smudgeBuffer(px);
+    const sctx = ctxOf(scratch);
+    const scale = px / diam;
+    sctx.save();
+    sctx.globalAlpha = 1;
+    sctx.globalCompositeOperation = "source-over";
+    sctx.clearRect(0, 0, px, px);
+    sctx.imageSmoothingEnabled = true;
+    sctx.drawImage(src, sx0, sy0, sx1 - sx0, sy1 - sy0, (sx0 - sx) * scale, (sy0 - sy) * scale, (sx1 - sx0) * scale, (sy1 - sy0) * scale);
+    sctx.globalCompositeOperation = "destination-in";
+    sctx.drawImage(this.raster.sprite("#000000", this.preset.hardness), 0, 0, px, px);
+    sctx.restore();
+    ctx.globalAlpha = a;
+    ctx.drawImage(scratch, 0, 0, px, px, x - r, y - r, diam, diam);
     return r;
   }
 }
@@ -472,16 +502,7 @@ export function composite(
   ctx.restore();
 }
 
-export function clipToSurface(r: Rect, s: { width: number; height: number }): Rect | null {
-  const x0 = Math.max(0, Math.floor(r.x));
-  const y0 = Math.max(0, Math.floor(r.y));
-  const x1 = Math.min(s.width, Math.ceil(r.x + r.w));
-  const y1 = Math.min(s.height, Math.ceil(r.y + r.h));
-  if (x1 <= x0 || y1 <= y0) return null;
-  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
-}
-
 function hexToRgbString(hex: string): string {
-  const n = parseInt(hex.slice(1), 16);
-  return `${(n >> 16) & 255},${(n >> 8) & 255},${n & 255}`;
+  const { r, g, b } = hexToRgb(hex);
+  return `${r},${g},${b}`;
 }

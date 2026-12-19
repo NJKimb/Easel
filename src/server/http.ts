@@ -136,7 +136,11 @@ function isClientMsg(m: unknown): m is ClientMsg {
   const o = m as Record<string, unknown>;
   switch (o.type) {
     case "start":
-      return typeof o.prompt === "string" && o.prompt.length <= 4000;
+      return (
+        typeof o.prompt === "string" &&
+        o.prompt.length <= 4000 &&
+        (["model", "effort", "canvas", "paper"] as const).every((k) => o[k] === undefined || (typeof o[k] === "string" && (o[k] as string).length <= 200))
+      );
     case "nudge":
       return typeof o.text === "string";
     case "control":

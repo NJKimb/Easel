@@ -3,16 +3,16 @@
 import type { z } from "zod";
 import { BRUSH_PRESETS } from "../shared/brushes.js";
 import { nearestName, parseColor, PALETTE } from "../shared/color.js";
-import { strokeSamples } from "../shared/motion.js";
-import { hash3 } from "../shared/rng.js";
 import type { Mode } from "../shared/protocol.js";
-import { BRUSHES, unionRect, type FillMark, type Rect, type Sample, type StrokeStyle, type StrokeTarget } from "../shared/types.js";
+import { BRUSHES, clamp, unionRect, type FillMark, type Rect, type Sample, type StrokeStyle, type StrokeTarget } from "../shared/types.js";
 import { measure } from "./measure.js";
 import type { PenDriver, QueuedStroke } from "./pen.js";
 import { PROBE_REACH, StoppedError, type StrokeEnds, type Studio } from "./studio.js";
 import {
+  badColor,
   clearLayerSchema,
   describeIssues,
+  drawNote,
   drawSchema,
   fillSchema,
   finishSchema,
@@ -20,15 +20,16 @@ import {
   lookCloserSchema,
   lookSchema,
   measureSchema,
-  planStroke,
+  planGesture,
+  previewSeed,
   resolveStyle,
   sampleColorSchema,
   setPaperSchema,
+  strokeSeed,
   undoSchema,
   type DrawInput,
-  type DrawPlan,
+  type DrawStyle,
   type MeasureInput,
-  type PlannedStroke,
 } from "./validate.js";
 import { closer, describeRegion, glimpse, look, preview, type ImageFormat, type RegionView, type VisionImage } from "./vision.js";
 
@@ -42,7 +43,7 @@ export interface ToolResult {
 
 /** Strokes that live ink already put on the pen while the model was still writing the call. */
 export interface LiveInkClaim {
-  style: Omit<DrawPlan, "strokes">;
+  style: DrawStyle;
   /** JSON of each stroke input that was queued, in order */
   inputs: string[];
   queued: QueuedStroke[];
@@ -55,8 +56,6 @@ export interface ToolEnv {
   imageFormat: ImageFormat;
   glimpses: boolean;
   claimLiveInk?: (callId: string) => LiveInkClaim | null;
-  /** called the first time a tool result is produced (MCP mode uses it to share the viewer URL) */
-  firstResultNote?: () => string | null;
   /** review the drawing once before it is signed */
   critique?: boolean;
   /** a reviewer with fresh eyes; returns its notes, or null if none is available */
@@ -74,6 +73,8 @@ interface ToolDef {
   title: string;
   description: string;
   schema: z.ZodObject;
+  /** it changes the paper (in MCP mode, using it after finish starts a fresh sheet) */
+  marking?: true;
   /** marks it adds to the canvas count against the budget */
   marks?: (input: any) => number;
   run(input: any, env: ToolEnv, callId?: string): Promise<ToolResult>;
@@ -97,6 +98,7 @@ Colors: #rrggbb, or one of: ${Object.keys(PALETTE).join(", ")}.
 Write "strokes" last.
 Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and hill", "strokes": [{"points": [[300, 300], [500, 150], [700, 300]]}, {"ellipse": {"cx": 850, "cy": 140, "rx": 60, "ry": 60}}, {"path": "M 40 620 C 200 520, 380 520, 560 620"}]}`,
     schema: drawSchema,
+    marking: true,
     marks: (input: DrawInput) => input.strokes?.length ?? 0,
     run: runDraw,
   },
@@ -106,6 +108,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     description:
       "Tap the bucket at (x, y): floods the connected area of similar color, bounded by the ink on the lines layer, with flat color or an optional two-color gradient (linear or radial). Supports optional opacity (0.05–1). The color tucks under the outlines and small gaps in them are bridged. Paints on the paint layer by default.",
     schema: fillSchema,
+    marking: true,
     marks: () => 1,
     run: runFill,
   },
@@ -198,6 +201,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     title: "Undo",
     description: "Take back your most recent marks (each stroke, fill or clear counts as one). Default 1, at most 10 per call.",
     schema: undoSchema,
+    marking: true,
     run: async (input: z.infer<typeof undoSchema>, env) => {
       const st = env.studio;
       await env.pen.idle();
@@ -215,6 +219,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     title: "Clear a layer",
     description: 'Wipe one layer clean, e.g. clear "sketch" to remove construction lines after inking. Can be undone.',
     schema: clearLayerSchema,
+    marking: true,
     marks: () => 1,
     run: async (input: z.infer<typeof clearLayerSchema>, env) => {
       await env.pen.idle();
@@ -228,9 +233,10 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     title: "Choose paper",
     description: "Set the paper color under all layers (default warm white).",
     schema: setPaperSchema,
+    marking: true,
     run: async (input: z.infer<typeof setPaperSchema>, env) => {
       const c = parseColor(input.color);
-      if (!c) return fail(`color "${input.color}" is not #rrggbb, #rgb or a palette name`);
+      if (!c) return fail(badColor("color", input.color));
       env.studio.setPaper(c);
       env.studio.addFeed("system", `Switched to ${c} paper.`);
       return { content: [text(`The paper is now ${c}.`)] };
@@ -309,8 +315,6 @@ function reportRejected(env: ToolEnv, name: string, why: string, input: unknown)
 function withFooter(result: ToolResult, env: ToolEnv): ToolResult {
   const st = env.studio;
   const lines: string[] = [];
-  const first = env.firstResultNote?.();
-  if (first) lines.push(first);
   const turns = env.mode === "runner" ? `, turn ${st.status.turn} of ${st.limits.maxTurns}` : "";
   lines.push(`[budget: ${st.marks.length} of ${st.limits.maxMarks} marks used${turns}]`);
   const nudges = st.takeNudges();
@@ -322,7 +326,7 @@ function withFooter(result: ToolResult, env: ToolEnv): ToolResult {
 
 async function runDraw(input: DrawInput, env: ToolEnv, callId?: string): Promise<ToolResult> {
   const st = env.studio;
-  const resolved = resolveStyle({ tool: input.tool, color: input.color, size: input.size, opacity: input.opacity, layer: input.layer, blend: input.blend });
+  const resolved = resolveStyle(input);
   if (!resolved.ok) return fail(resolved.error);
   const style = resolved.style;
 
@@ -342,26 +346,26 @@ async function runDraw(input: DrawInput, env: ToolEnv, callId?: string): Promise
   }
 
   // check every remaining stroke before drawing any of them
-  const planned: { id: number; seed: number; stroke: PlannedStroke }[] = [];
+  const planned: { id: number; seed: number; samples: Sample[] }[] = [];
   for (let i = reused.length; i < input.strokes.length; i++) {
     const id = st.allocId();
-    const seed = hash3(id, 0x5eed);
-    const p = planStroke(input.strokes[i], i, st.width, st.height, seed);
+    const seed = strokeSeed(id);
+    const p = planGesture(input.strokes[i], i, st.width, st.height, seed);
     if (!p.ok) {
       if (!reused.length) return fail(p.error);
       await Promise.allSettled(reused.map((q) => q.done));
       return fail(`Strokes 1–${reused.length} were drawn as you wrote them, but the rest were not: ${p.error}`);
     }
-    planned.push({ id, seed, stroke: p.stroke });
+    planned.push({ id, seed, samples: p.samples });
   }
 
   st.setStatus({ state: "drawing" });
-  if (!reused.length) st.addFeed("note", noteText(input, style));
-  const queued = [...reused];
-  for (const p of planned) {
-    const full: StrokeStyle = { ...style, seed: p.seed };
-    queued.push(env.pen.stroke(full, strokeSamples(p.stroke.waypoints, p.stroke.pace, p.seed, p.stroke.taper), p.id));
+  if (!reused.length) {
+    const n = input.strokes.length;
+    st.addFeed("note", drawNote(input.note, style, `${n} stroke${n > 1 ? "s" : ""}`));
   }
+  const queued = [...reused];
+  for (const p of planned) queued.push(env.pen.stroke({ ...style, seed: p.seed }, p.samples, p.id));
   const results = await Promise.all(queued.map((q) => q.done));
 
   let area: Rect | null = null;
@@ -385,12 +389,6 @@ async function runDraw(input: DrawInput, env: ToolEnv, callId?: string): Promise
   }
   if (area) await addGlimpse(out, env, area);
   return { content: out };
-}
-
-function noteText(input: DrawInput, style: Omit<DrawPlan, "strokes">): string {
-  const n = input.strokes.length;
-  const what = `${style.brush} · ${style.size}px · ${n} stroke${n > 1 ? "s" : ""}`;
-  return input.note?.trim() ? `${input.note.trim()}  (${what})` : what;
 }
 
 /** Where strokes start and end, and which ends stopped just short of other ink. */
@@ -429,16 +427,16 @@ function describeEnds(ends: (StrokeEnds | null)[], size: number, layer: StrokeTa
 
 async function runPreview(input: DrawInput, env: ToolEnv): Promise<ToolResult> {
   const st = env.studio;
-  const resolved = resolveStyle({ tool: input.tool, color: input.color, size: input.size, opacity: input.opacity, layer: input.layer, blend: input.blend });
+  const resolved = resolveStyle(input);
   if (!resolved.ok) return fail(resolved.error);
   const style = resolved.style;
   await env.pen.idle();
   const strokes: { style: StrokeStyle; samples: Sample[] }[] = [];
   for (let i = 0; i < input.strokes.length; i++) {
-    const seed = hash3(i + 1, 0x9e77);
-    const p = planStroke(input.strokes[i], i, st.width, st.height, seed);
+    const seed = previewSeed(i);
+    const p = planGesture(input.strokes[i], i, st.width, st.height, seed);
     if (!p.ok) return fail(p.error);
-    strokes.push({ style: { ...style, seed }, samples: strokeSamples(p.stroke.waypoints, p.stroke.pace, seed, p.stroke.taper) });
+    strokes.push({ style: { ...style, seed }, samples: p.samples });
   }
   st.setStatus({ state: "looking" });
   const v = await preview(st, strokes, env.imageFormat);
@@ -513,11 +511,11 @@ async function reviewBeforeSigning(title: string, statement: string | null, env:
 async function runFill(input: z.infer<typeof fillSchema>, env: ToolEnv): Promise<ToolResult> {
   const st = env.studio;
   const color = parseColor(input.color);
-  if (!color) return fail(`color "${input.color}" is not #rrggbb, #rgb or a palette name`);
+  if (!color) return fail(badColor("color", input.color));
   let gradient: FillMark["gradient"];
   if (input.gradient) {
     const toColor = parseColor(input.gradient.to_color);
-    if (!toColor) return fail(`gradient to_color "${input.gradient.to_color}" is not #rrggbb, #rgb or a palette name`);
+    if (!toColor) return fail(badColor("gradient to_color", input.gradient.to_color));
     gradient = {
       color: toColor,
       style: input.gradient.style ?? "linear",
@@ -560,8 +558,4 @@ async function addGlimpse(out: ToolContent[], env: ToolEnv, area: Rect): Promise
 
 function round(n: number): string {
   return n.toFixed(2).replace(/\.?0+$/, "");
-}
-
-function clamp(v: number, lo: number, hi: number): number {
-  return Math.max(lo, Math.min(hi, v));
 }
