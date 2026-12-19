@@ -12,8 +12,9 @@ import { parseArgs } from "node:util";
 import { parseColor } from "../shared/color.js";
 import type { ClientMsg, Mode } from "../shared/protocol.js";
 import { CANVAS_PRESETS, DEFAULT_PAPER } from "../shared/types.js";
+import { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI_PREFIX, isGoogleCliModel } from "./google-cli.js";
 import { startHub } from "./http.js";
-import { isMarkingTool, startMcp } from "./mcp.js";
+import { createHttpMcpHandler, isMarkingTool, startMcp } from "./mcp.js";
 import { PenDriver } from "./pen.js";
 import { Recorder } from "./recorder.js";
 import { GEMINI_EFFORTS, GEMINI_PREFIX, isGeminiModel } from "./gemini.js";
@@ -26,8 +27,8 @@ import type { ImageFormat } from "./vision.js";
 const USAGE = `Easel: LLMs draw by hand while you watch.
 
 Usage:
-  easel serve [options]   viewer + built-in runner for Claude, Gemini or Ollama models (open the URL, type a prompt)
-  easel mcp [options]     MCP server over stdio for Claude Code, Claude Desktop, etc.
+  easel serve [options]   viewer + built-in runner for Claude, Google AI Pro (CLIs), Gemini API, or Ollama models
+  easel mcp [options]     MCP server over stdio for Claude Code, Antigravity, Gemini CLI, Claude Desktop, etc.
 
 Options:
   --port <n>            viewer port (default 4777; the next free port is used if taken)
@@ -39,10 +40,13 @@ Options:
   --max-marks <n>       marks allowed per session (default 1500)
   --max-turns <n>       model turns per session, serve only (default 160)
   --model <id>          default model, serve only (default ${DEFAULT_MODEL});
-                        a Gemini model is written ${GEMINI_PREFIX}<name>, e.g. ${GEMINI_PREFIX}gemini-4-hydrogen
+                        Google AI Pro (no API key): ${ANTIGRAVITY_PREFIX}auto or ${GEMINI_CLI_PREFIX}auto
+                        a Gemini API model is written ${GEMINI_PREFIX}<name>, e.g. ${GEMINI_PREFIX}gemini-4-hydrogen
                         an Ollama model is written ${OLLAMA_PREFIX}<name>, e.g. ${OLLAMA_PREFIX}qwen3-vl:8b
   --effort <level>      default effort, serve only: ${EFFORTS.join(", ")} (default ${DEFAULT_EFFORT});
-                        for Gemini models: ${GEMINI_EFFORTS.join(", ")} (thinking);
+                        for Antigravity CLI: ${ANTIGRAVITY_EFFORTS.join(", ")};
+                        for Gemini CLI: ${GEMINI_CLI_EFFORTS.join(", ")};
+                        for Gemini API models: ${GEMINI_EFFORTS.join(", ")} (thinking);
                         for Ollama models: ${OLLAMA_EFFORTS.join(" or ")} (thinking)
   --ollama-url <url>    where Ollama listens (default $OLLAMA_HOST or http://127.0.0.1:11434)
   --ollama-context <n>  context size to ask Ollama for, in tokens (default 16384)
@@ -100,8 +104,8 @@ const recorder = new Recorder(studio, resolve(opt["sessions-dir"] ?? join(root, 
 const env: ToolEnv = { studio, pen, mode, imageFormat, glimpses: !opt["no-glimpse"], critique: !opt["no-critique"] };
 
 const runnerCfg = {
-  model: MODELS.includes(opt.model!) || isGeminiModel(opt.model!) || isOllamaModel(opt.model!) ? opt.model! : DEFAULT_MODEL,
-  effort: [...EFFORTS, ...GEMINI_EFFORTS, ...OLLAMA_EFFORTS].includes(opt.effort!) ? opt.effort! : DEFAULT_EFFORT,
+  model: MODELS.includes(opt.model!) || isGoogleCliModel(opt.model!) || isGeminiModel(opt.model!) || isOllamaModel(opt.model!) ? opt.model! : DEFAULT_MODEL,
+  effort: [...EFFORTS, ...ANTIGRAVITY_EFFORTS, ...GEMINI_CLI_EFFORTS, ...GEMINI_EFFORTS, ...OLLAMA_EFFORTS].includes(opt.effort!) ? opt.effort! : DEFAULT_EFFORT,
   maxTurns,
   liveInk: !opt["no-live-ink"],
   ollamaUrl: ollamaUrl(opt["ollama-url"] ?? process.env.OLLAMA_HOST),
@@ -113,6 +117,19 @@ if (mode === "mcp") studio.setStatus({ model: "MCP client", maxTurns: 0 });
 const viewerDir = join(root, "dist", "viewer");
 if (!existsSync(join(viewerDir, "index.html"))) log("The viewer is not built yet. Run: npm run build:viewer");
 
+const mcpHttp =
+  mode === "runner"
+    ? createHttpMcpHandler(studio, env, pkg.version, {
+        beforeCall: () => {
+          studio.setStatus({ turn: studio.status.turn + 1 });
+          return null;
+        },
+        onFinish: () => {
+          runner?.markCliFinished();
+        },
+      })
+    : null;
+
 const hub = await startHub(studio, {
   host: opt.host!,
   port: positiveInt(opt.port, 4777),
@@ -120,8 +137,10 @@ const hub = await startHub(studio, {
   recorder,
   runnerChoices: () => (runner ? runner.choices() : null),
   beforeHello: () => (runner ? runner.refreshModels() : Promise.resolve()),
+  mcpHandler: mcpHttp?.handle,
   onClientMessage: handleClient,
 });
+if (mcpHttp) runner?.setMcpEndpoint(`${hub.url}/mcp`, mcpHttp.token);
 log(`viewer: ${hub.url}`);
 // in MCP mode the viewer opens when drawing actually starts, not whenever the client launches
 if (opt.open && mode === "runner") openBrowser(hub.url);
@@ -174,7 +193,10 @@ function handleClient(msg: ClientMsg): void {
       runner.halt();
       const size = CANVAS_PRESETS[msg.canvas ?? ""] ?? preset;
       const sheet = { ...size, paper: parseColor(msg.paper ?? "") ?? paper };
-      const model = MODELS.includes(msg.model ?? "") || isGeminiModel(msg.model ?? "") || isOllamaModel(msg.model ?? "") ? msg.model! : runnerCfg.model;
+      const model =
+        MODELS.includes(msg.model ?? "") || isGoogleCliModel(msg.model ?? "") || isGeminiModel(msg.model ?? "") || isOllamaModel(msg.model ?? "")
+          ? msg.model!
+          : runnerCfg.model;
       const effort = msg.effort ?? runnerCfg.effort; // the runner checks it against the model
       recorder.end();
       const id = Recorder.newId(prompt);
@@ -224,6 +246,7 @@ async function shutdown(): Promise<void> {
   closing = true;
   runner?.halt();
   recorder.end();
+  await mcpHttp?.close().catch(() => undefined);
   await hub.close().catch(() => undefined);
   process.exit(0);
 }

@@ -58,7 +58,7 @@ export interface PenState {
 export interface ModelChoice {
   id: string;
   label: string;
-  provider: "claude" | "gemini" | "ollama";
+  provider: "claude" | "antigravity" | "gemini-cli" | "gemini" | "ollama";
   /** Shown next to the name, e.g. "no vision: draws blind". */
   note?: string;
   /** False when the model can't call tools, so it can't draw. */
@@ -68,12 +68,14 @@ export interface ModelChoice {
 
 export interface RunnerChoices {
   models: ModelChoice[];
-  /** Claude takes an effort level; Gemini takes a thinking level; for Ollama models the control switches thinking off/on. */
-  efforts: { claude: string[]; gemini: string[]; ollama: string[] };
+  /** Claude takes an effort level; Antigravity/Gemini take a thinking level; Gemini CLI uses default; Ollama switches thinking off/on. */
+  efforts: { claude: string[]; antigravity: string[]; geminiCli: string[]; gemini: string[]; ollama: string[] };
   defaultModel: string;
   defaultEffort: string;
   credentials: boolean;
   geminiCredentials: boolean;
+  antigravity: { installed: boolean; signedIn: boolean };
+  geminiCli: { installed: boolean };
   ollama: { url: string; reachable: boolean };
 }
 

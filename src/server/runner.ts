@@ -33,6 +33,24 @@ import {
   type GeminiPart,
   type GeminiTool,
 } from "./gemini.js";
+import {
+  ANTIGRAVITY_EFFORTS,
+  ANTIGRAVITY_MODELS,
+  ANTIGRAVITY_PREFIX,
+  antigravityName,
+  discoverAntigravity,
+  discoverGeminiCli,
+  GEMINI_CLI_EFFORTS,
+  GEMINI_CLI_MODELS,
+  GEMINI_CLI_PREFIX,
+  geminiCliName,
+  isAntigravityModel,
+  isGeminiCliModel,
+  isGoogleCliModel,
+  runGoogleCli,
+  type AntigravityStatus,
+  type GeminiCliStatus,
+} from "./google-cli.js";
 import { LiveInk } from "./live-ink.js";
 import {
   buildMessages,
@@ -106,6 +124,12 @@ export class Runner {
   private geminiTools: GeminiTool[];
   private active = false;
   private ollama: OllamaStatus;
+  private antigravity: AntigravityStatus = { installed: false, signedIn: false, models: [...ANTIGRAVITY_MODELS] };
+  private geminiCli: GeminiCliStatus = { installed: false };
+  private mcpEndpoint: { url: string; token: string } | null = null;
+  private cliSessionId: string | null = null;
+  private cliFinished = false;
+  private cliStarted = false;
   private geminiModels: string[] = [...GEMINI_MODELS];
   private geminiRawParts = new WeakMap<BetaContentBlockParam[], GeminiPart[]>();
   private window: ContextWindow = { start: 1 };
@@ -141,20 +165,62 @@ export class Runner {
     this.ollama = { url: cfg.ollamaUrl, reachable: false, models: [] };
   }
 
-  /** Ask Ollama and Gemini which models are available. Cheap; called whenever a viewer connects. */
+  /** Configure the local Streamable HTTP MCP endpoint used by Google AI Pro CLI runners. */
+  setMcpEndpoint(url: string, token: string): void {
+    this.mcpEndpoint = { url, token };
+  }
+
+  /** Called by the MCP server when the CLI artist signs the piece via `finish`. */
+  markCliFinished(): void {
+    this.cliFinished = true;
+  }
+
+  /** Ask Ollama, Gemini, and local Google CLIs which models are available. Called whenever a viewer connects. */
   async refreshModels(): Promise<void> {
-    const [ollama, gemini] = await Promise.all([discoverOllama(this.cfg.ollamaUrl), discoverGemini(geminiApiKey())]);
+    const [ollama, gemini, antigravity, geminiCli] = await Promise.all([
+      discoverOllama(this.cfg.ollamaUrl),
+      discoverGemini(geminiApiKey()),
+      discoverAntigravity(),
+      discoverGeminiCli(),
+    ]);
     this.ollama = ollama;
     this.geminiModels = gemini;
+    this.antigravity = antigravity;
+    this.geminiCli = geminiCli;
   }
 
   /** The models and settings the viewer's start form offers. */
   choices(): RunnerChoices {
     const models: ModelChoice[] = MODELS.map((id) => ({ id, label: id, provider: "claude" as const }));
+    const def = this.cfg.model;
+    for (const name of this.antigravity.models) {
+      models.push({
+        id: ANTIGRAVITY_PREFIX + name,
+        label: name === "auto" ? "Auto (Google AI Pro default)" : name,
+        provider: "antigravity",
+        usable: this.antigravity.installed,
+        note: !this.antigravity.installed ? "agy CLI not installed" : !this.antigravity.signedIn ? "run agy login" : undefined,
+        thinking: true,
+      });
+    }
+    if (isAntigravityModel(def) && !models.some((m) => m.id === def)) {
+      models.push({ id: def, label: antigravityName(def), provider: "antigravity", usable: this.antigravity.installed, thinking: true });
+    }
+    for (const name of GEMINI_CLI_MODELS) {
+      models.push({
+        id: GEMINI_CLI_PREFIX + name,
+        label: name === "auto" ? "Auto (Google AI Pro default)" : name,
+        provider: "gemini-cli",
+        usable: this.geminiCli.installed,
+        note: !this.geminiCli.installed ? "gemini CLI not installed" : undefined,
+      });
+    }
+    if (isGeminiCliModel(def) && !models.some((m) => m.id === def)) {
+      models.push({ id: def, label: geminiCliName(def), provider: "gemini-cli", usable: this.geminiCli.installed });
+    }
     for (const name of this.geminiModels) {
       models.push({ id: GEMINI_PREFIX + name, label: name, provider: "gemini", thinking: true });
     }
-    const def = this.cfg.model;
     if (isGeminiModel(def) && !models.some((m) => m.id === def)) {
       models.push({ id: def, label: geminiName(def), provider: "gemini", thinking: true });
     }
@@ -167,11 +233,19 @@ export class Runner {
     }
     return {
       models,
-      efforts: { claude: EFFORTS, gemini: GEMINI_EFFORTS, ollama: OLLAMA_EFFORTS },
+      efforts: {
+        claude: EFFORTS,
+        antigravity: ANTIGRAVITY_EFFORTS,
+        geminiCli: GEMINI_CLI_EFFORTS,
+        gemini: GEMINI_EFFORTS,
+        ollama: OLLAMA_EFFORTS,
+      },
       defaultModel: def,
       defaultEffort: this.cfg.effort,
       credentials: hasCredentials(),
       geminiCredentials: hasGeminiCredentials(),
+      antigravity: { installed: this.antigravity.installed, signedIn: this.antigravity.signedIn },
+      geminiCli: { installed: this.geminiCli.installed },
       ollama: { url: this.ollama.url, reachable: this.ollama.reachable },
     };
   }
@@ -181,6 +255,7 @@ export class Runner {
    * the drawing's history, and lists what to fix. Returns null if it has nothing to say.
    */
   async critique(req: CritiqueRequest): Promise<string | null> {
+    if (isGoogleCliModel(this.model)) return null;
     const st = this.studio;
     const ask = critiqueRequest({ prompt: this.prompt, title: req.title, statement: req.statement, width: st.width, height: st.height });
     this.abort = new AbortController();
@@ -263,8 +338,10 @@ export class Runner {
     return msg.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("\n").trim() || null;
   }
 
-  /** "Claude", or the Gemini / local model's name, for messages in the studio log. */
+  /** "Claude", or the Google AI Pro / Gemini / local model's name, for messages in the studio log. */
   private get who(): string {
+    if (isAntigravityModel(this.model)) return `Antigravity (${antigravityName(this.model)})`;
+    if (isGeminiCliModel(this.model)) return `Gemini CLI (${geminiCliName(this.model)})`;
     if (isGeminiModel(this.model)) return geminiName(this.model);
     return isOllamaModel(this.model) ? ollamaName(this.model) : "Claude";
   }
@@ -272,11 +349,24 @@ export class Runner {
   /** Begin a new drawing. The studio must already be reset for it. */
   begin(prompt: string, model: string, effort: string): void {
     this.halt();
-    this.model = MODELS.includes(model) || isGeminiModel(model) || isOllamaModel(model) ? model : this.cfg.model;
-    const efforts = isGeminiModel(this.model) ? GEMINI_EFFORTS : isOllamaModel(this.model) ? OLLAMA_EFFORTS : EFFORTS;
-    this.effort = efforts.includes(effort) ? effort : efforts.includes(this.cfg.effort) ? this.cfg.effort : isOllamaModel(this.model) ? "off" : "high";
+    this.model =
+      MODELS.includes(model) || isGoogleCliModel(model) || isGeminiModel(model) || isOllamaModel(model) ? model : this.cfg.model;
+    const efforts = isAntigravityModel(this.model)
+      ? ANTIGRAVITY_EFFORTS
+      : isGeminiCliModel(this.model)
+        ? GEMINI_CLI_EFFORTS
+        : isGeminiModel(this.model)
+          ? GEMINI_EFFORTS
+          : isOllamaModel(this.model)
+            ? OLLAMA_EFFORTS
+            : EFFORTS;
+    const fallbackEffort = isGeminiCliModel(this.model) ? "default" : isOllamaModel(this.model) ? "off" : "high";
+    this.effort = efforts.includes(effort) ? effort : efforts.includes(this.cfg.effort) ? this.cfg.effort : fallbackEffort;
     this.messages = [];
     this.geminiRawParts = new WeakMap();
+    this.cliSessionId = null;
+    this.cliFinished = false;
+    this.cliStarted = false;
     this.window = { start: 1 };
     this.idleTurns = 0;
     this.prompt = prompt;
@@ -299,7 +389,7 @@ export class Runner {
 
   /** Carry on after the person pressed stop and then resume. */
   resume(): void {
-    if (this.active || !this.messages.length) return;
+    if (this.active || (!this.messages.length && !this.cliSessionId && !this.prompt)) return;
     this.active = true;
     void this.loop();
   }
@@ -312,6 +402,10 @@ export class Runner {
 
   private async loop(): Promise<void> {
     if (this.running) return;
+    if (isGoogleCliModel(this.model)) {
+      await this.runCliLoop();
+      return;
+    }
     this.running = true;
     const st = this.studio;
     try {
@@ -409,6 +503,119 @@ export class Runner {
       } else {
         console.error("[easel] runner failed:", err);
         st.addFeed("error", `The runner failed: ${(err as Error).message}`);
+        st.setStatus({ state: "error" });
+      }
+    } finally {
+      this.running = false;
+    }
+  }
+
+  private async runCliLoop(): Promise<void> {
+    this.running = true;
+    const st = this.studio;
+    const kind = isAntigravityModel(this.model) ? "antigravity" : "gemini-cli";
+    const modelName = kind === "antigravity" ? antigravityName(this.model) : geminiCliName(this.model);
+    const systemRules = `${artistBriefing(st.width, st.height, "runner")}\n\nUse ONLY the easel MCP tools. Never run shell commands, write code, or read/write files.`;
+
+    try {
+      if (!this.mcpEndpoint) {
+        st.addFeed("error", "The local MCP endpoint is not ready for CLI drawing.");
+        st.setStatus({ state: "error" });
+        return;
+      }
+
+      while (this.active) {
+        await st.waitWhilePaused();
+        const nudges = st.takeNudges();
+        let prompt: string;
+        if (!this.cliStarted) {
+          this.cliStarted = true;
+          prompt = [
+            `Please draw: ${this.prompt}`,
+            "",
+            `Your sheet is ${st.width}×${st.height} px on ${st.paper} paper, and it is blank.`,
+            "Make every mark strictly using the easel MCP tools (look, look_closer, measure, preview, draw, fill, undo, clear_layer, set_paper, finish). Do not use shell, file, or code tools. When the drawing is complete, call finish with a title.",
+            ...(nudges.length ? nudges.map((n) => `\nMessage from the person watching: ${n}`) : []),
+          ].join("\n");
+        } else if (nudges.length) {
+          prompt = nudges.map((n) => `Message from the person watching: ${n}`).join("\n");
+        } else if (this.cliSessionId && !this.cliFinished) {
+          prompt = "Continue the drawing using the easel MCP tools, and call finish when complete.";
+        } else {
+          break;
+        }
+
+        this.pending = [];
+        this.abort = new AbortController();
+        st.setStatus({ state: "thinking" });
+
+        let feedId: number | null = null;
+        let feedKind: "thinking" | "say" | null = null;
+        const write = (k: "thinking" | "say", text: string) => {
+          if (!text) return;
+          if (feedId === null || feedKind !== k) {
+            feedId = st.addFeed(k, text);
+            feedKind = k;
+          } else st.appendFeed(feedId, text);
+        };
+
+        const result = await runGoogleCli({
+          kind,
+          model: modelName,
+          effort: this.effort,
+          prompt,
+          systemRules,
+          mcpUrl: this.mcpEndpoint.url,
+          mcpToken: this.mcpEndpoint.token,
+          resumeId: this.cliSessionId,
+          signal: this.abort.signal,
+          onSessionId: (id) => {
+            this.cliSessionId = id;
+          },
+          onThinking: (d) => write("thinking", d),
+          onText: (d) => write("say", d),
+          onToolUse: (name) => {
+            feedId = null;
+            st.setStatus({ state: name.includes("look") ? "looking" : "drawing" });
+          },
+          onError: (msg) => st.addFeed("error", `${this.who}: ${msg}`),
+          onUsage: (u) => st.addTokens({ input: u.input, output: u.output, cacheRead: u.cacheRead, cacheWrite: 0 }),
+        });
+
+        if (result.sessionId) this.cliSessionId = result.sessionId;
+        if (st.stopped || !this.active) break;
+
+        if (result.exitCode !== 0) {
+          const detail = result.stderr || `exit code ${result.exitCode ?? "unknown"}`;
+          if (/sign\s*in|not signed in|login|auth/i.test(detail)) {
+            st.addFeed(
+              "error",
+              kind === "antigravity"
+                ? "Run 'agy login' in a terminal to sign in with your Google AI Pro account, then try again."
+                : "Run 'gemini' in a terminal to sign in with your Google AI Pro account, then try again.",
+            );
+          } else {
+            st.addFeed("error", `${this.who} exited with an error: ${detail}`);
+          }
+          st.setStatus({ state: "error" });
+          break;
+        }
+
+        if (this.cliFinished) {
+          st.setStatus({ state: "done" });
+          break;
+        }
+        if (st.nudges.length) continue;
+        st.addFeed("system", `${this.who} has finished its turn and is waiting. Send a message to continue.`);
+        st.setStatus({ state: "waiting" });
+        break;
+      }
+    } catch (err) {
+      if (err instanceof StoppedError || st.stopped || (err as Error).name === "AbortError") {
+        // stopped cleanly
+      } else {
+        console.error("[easel] Google CLI runner failed:", err);
+        st.addFeed("error", `The ${this.who} runner failed: ${(err as Error).message}`);
         st.setStatus({ state: "error" });
       }
     } finally {

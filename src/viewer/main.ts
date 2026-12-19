@@ -539,7 +539,9 @@ function fillModels(r: RunnerChoices): void {
   sel.replaceChildren();
   const groups: [ModelChoice["provider"], string][] = [
     ["claude", "Claude"],
-    ["gemini", "Gemini"],
+    ["antigravity", "Google AI Pro (Antigravity CLI)"],
+    ["gemini-cli", "Google AI Pro (Gemini CLI)"],
+    ["gemini", "Gemini API (API key)"],
     ["ollama", "Ollama (local)"],
   ];
   for (const [provider, label] of groups) {
@@ -559,7 +561,7 @@ function fillModels(r: RunnerChoices): void {
   modelChanged();
 }
 
-/** Effort means effort for Claude; thinking level for Gemini; thinking off/on for Ollama. */
+/** Effort means effort for Claude; thinking level for Antigravity/Gemini; default for Gemini CLI; thinking off/on for Ollama. */
 function modelChanged(): void {
   const r = choices;
   if (!r) return;
@@ -567,16 +569,38 @@ function modelChanged(): void {
   const provider = m?.provider ?? "claude";
   const local = provider === "ollama";
   const gemini = provider === "gemini";
+  const antigravity = provider === "antigravity";
+  const geminiCli = provider === "gemini-cli";
   const sel = $<HTMLSelectElement>("effort");
-  const values = local ? r.efforts.ollama : gemini ? r.efforts.gemini : r.efforts.claude;
-  const keep = values.includes(sel.value) ? sel.value : values.includes(r.defaultEffort) ? r.defaultEffort : local ? "off" : "high";
+  const values = local
+    ? r.efforts.ollama
+    : gemini
+      ? r.efforts.gemini
+      : antigravity
+        ? r.efforts.antigravity
+        : geminiCli
+          ? r.efforts.geminiCli
+          : r.efforts.claude;
+  const fallback = local ? "off" : geminiCli ? "default" : "high";
+  const keep = values.includes(sel.value) ? sel.value : values.includes(r.defaultEffort) ? r.defaultEffort : fallback;
   sel.replaceChildren(...values.map((v) => new Option(v, v)));
   sel.value = keep;
-  sel.disabled = local && !m?.thinking;
-  if (sel.disabled) sel.value = "off";
-  $("effort-label").textContent = local || gemini ? "Thinking" : "Effort";
+  sel.disabled = geminiCli || (local && !m?.thinking);
+  if (local && sel.disabled) sel.value = "off";
+  $("effort-label").textContent = local || gemini || antigravity ? "Thinking" : "Effort";
   $("cred-hint").classList.toggle("hidden", provider !== "claude" || r.credentials);
   $("gemini-cred-hint").classList.toggle("hidden", provider !== "gemini" || r.geminiCredentials);
+  const proHint = $("google-pro-hint");
+  if (antigravity && !r.antigravity.installed) {
+    proHint.innerHTML = `Antigravity CLI (<code>agy</code>) isn't installed on this machine.`;
+  } else if (antigravity && !r.antigravity.signedIn) {
+    proHint.innerHTML = `Run <code>agy login</code> in a terminal to sign in with your Google AI Pro account, then reload.`;
+  } else if (geminiCli && !r.geminiCli.installed) {
+    proHint.innerHTML = `Install with <code>npm install -g @google/gemini-cli</code>, run <code>gemini</code> once to sign in with Google AI Pro, then reload.`;
+  } else {
+    proHint.innerHTML = "";
+  }
+  proHint.classList.toggle("hidden", !proHint.innerHTML);
 }
 
 $("model").addEventListener("change", modelChanged);

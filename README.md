@@ -7,7 +7,7 @@ The model never writes a program that draws for it. It holds one tool at a time 
 ```
 npm install
 npm run build
-npm run serve          # open http://127.0.0.1:4777, pick a Claude, Gemini, or Ollama model, say what to draw
+npm run serve          # open http://127.0.0.1:4777, pick Claude, Google AI Pro (CLIs), Gemini API, or Ollama, say what to draw
 ```
 
 ## How it works
@@ -94,7 +94,34 @@ Each request:
 - uses automatic prompt caching;
 - enables Anthropic's server-side refusal fallback (`fallbacks: "default"`) on models that support it, so a refused turn can be retried on a fallback model.
 
-## Drawing with Google Gemini
+## Drawing with Google AI Pro (no API key)
+
+Google AI Pro subscriptions don't issue a Gemini API key for the raw REST endpoint, so Easel integrates with Google's official local CLIs over a local, bearer-protected Streamable HTTP MCP endpoint (`/mcp`). No private OAuth tokens are ever extracted or read.
+
+### Option A: Antigravity CLI (`agy`)
+
+1. Sign in with your Google AI Pro account:
+   ```
+   agy login
+   ```
+2. Run `npm run serve` (or pass `--model antigravity:auto`).
+3. In the viewer, pick any model under **Google AI Pro (Antigravity CLI)** and choose the **Thinking** depth (`low`–`max`).
+
+You can also run `agy` (or Antigravity App/IDE) directly in this repo — it picks up `.agents/plugins/easel/mcp_config.json` automatically.
+
+### Option B: Gemini CLI (`@google/gemini-cli`)
+
+1. Install and sign in with your Google account:
+   ```
+   npm install -g @google/gemini-cli
+   gemini          # choose "Login with Google"
+   ```
+2. Run `npm run serve` (or pass `--model gemini-cli:auto`).
+3. In the viewer, pick a model under **Google AI Pro (Gemini CLI)**.
+
+You can also run `gemini` directly in this repo — it picks up `.gemini/settings.json` automatically.
+
+## Drawing with Google Gemini (API key)
 
 The built-in runner also supports Google Gemini models directly via the Gemini REST API (streaming thoughts, `thoughtSignature` multi-turn tool calling, and multimodal tool results).
 
@@ -205,7 +232,7 @@ easel serve | mcp
   --speed <x>           pen speed multiplier, 0 = instant
   --max-marks <n>       marks per session (default 1500)
   --max-turns <n>       model turns per session, serve only (default 160)
-  --model / --effort    runner defaults (claude-opus-5-5 / high); gemini:<name> (minimal..xhigh) or ollama:<name> (off|on)
+  --model / --effort    runner defaults (claude-opus-5-5 / high); antigravity:<name> (low..max), gemini-cli:<name> (default), gemini:<name> (minimal..xhigh), or ollama:<name> (off|on)
   --ollama-url <url>    where Ollama listens (default $OLLAMA_HOST or http://127.0.0.1:11434)
   --ollama-context <n>  context size Easel asks Ollama for (default 16384)
   --image-format <f>    png | webp | jpeg for what the model sees (serve: webp, mcp: png)
@@ -250,7 +277,8 @@ src/server/
   vision.ts     look / look_closer / glimpse / preview rendering
   measure.ts    the measure tool: shapes, bounds, crossings
   tools.ts      the tools (shared by runner and MCP)
-  runner.ts     agent loop (Claude, Gemini, or Ollama); live-ink.ts streams strokes early
+  runner.ts     agent loop (Claude, Google AI Pro CLIs, Gemini API, or Ollama); live-ink.ts streams strokes early
+  google-cli.ts Antigravity CLI (`agy`) and Gemini CLI bridge for Google AI Pro plans
   gemini.ts     Google Gemini REST client (SSE streaming, thought signatures, multimodal tools)
   ollama.ts     Ollama model discovery, native chat client, context trimming
   mcp.ts        MCP stdio server
