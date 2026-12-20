@@ -19,7 +19,7 @@ npm run build
 npm run serve -- --open
 ```
 
-The viewer opens at http://127.0.0.1:4777. Pick a model, say what to draw, and press **Start drawing**.
+The viewer opens at http://127.0.0.1:4777. Pick a model, say what to draw (optionally upload, paste, drop, or link a reference image), and press **Start drawing**.
 
 ## Choose a model
 

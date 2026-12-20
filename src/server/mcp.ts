@@ -39,14 +39,29 @@ export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHoo
     // without sampling, the finish tool asks the artist to review the piece itself
     env.critic = async (req) => {
       if (!server.server.getClientCapabilities()?.sampling) return null;
+      const messages: { role: "user"; content: { type: "image"; data: string; mimeType: string } | { type: "text"; text: string } }[] = [];
+      if (req.reference) {
+        messages.push({ role: "user", content: { type: "image", data: req.reference.data, mimeType: req.reference.mediaType } });
+      }
+      messages.push({ role: "user", content: { type: "image", data: req.image.data, mimeType: req.image.mediaType } });
+      messages.push({
+        role: "user",
+        content: {
+          type: "text",
+          text: critiqueRequest({
+            title: req.title,
+            statement: req.statement,
+            width: studio.width,
+            height: studio.height,
+            hasReference: Boolean(req.reference),
+          }),
+        },
+      });
       const res = await server.server.createMessage(
         {
           systemPrompt: CRITIC_BRIEFING,
           maxTokens: 2000,
-          messages: [
-            { role: "user", content: { type: "image", data: req.image.data, mimeType: req.image.mediaType } },
-            { role: "user", content: { type: "text", text: critiqueRequest({ title: req.title, statement: req.statement, width: studio.width, height: studio.height }) } },
-          ],
+          messages,
         },
         { timeout: 180_000 },
       );

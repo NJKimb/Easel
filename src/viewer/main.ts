@@ -621,10 +621,201 @@ function setupRunnerForm(msg: Extract<ServerMsg, { type: "hello" }>): void {
   if (fresh) $<HTMLTextAreaElement>("prompt").focus();
 }
 
-$("start").addEventListener("submit", (e) => {
+// ------------------------------------------------------------------- reference image
+
+interface PendingReference {
+  id: string;
+  previewUrl: string;
+  label: string;
+  width: number;
+  height: number;
+  url?: string;
+}
+
+let pendingRef: PendingReference | null = null;
+let refBusy = false;
+
+function setRefError(msg: string | null): void {
+  const el = $("ref-error");
+  el.textContent = msg ?? "";
+  el.classList.toggle("hidden", !msg);
+}
+
+function setRefBusy(busy: boolean): void {
+  refBusy = busy;
+  $<HTMLButtonElement>("ref-load").disabled = busy;
+  $<HTMLButtonElement>("ref-upload-btn").disabled = busy;
+}
+
+function clearReference(): void {
+  pendingRef = null;
+  $<HTMLInputElement>("ref-url").value = "";
+  $<HTMLInputElement>("ref-file").value = "";
+  $<HTMLImageElement>("ref-thumb").removeAttribute("src");
+  $("ref-info").textContent = "";
+  $("ref-preview").classList.add("hidden");
+  $("ref-clear").classList.add("hidden");
+  setRefError(null);
+}
+
+function applyLoadedReference(data: PendingReference): void {
+  pendingRef = data;
+  $<HTMLImageElement>("ref-thumb").src = data.previewUrl;
+  $("ref-info").textContent = `${data.label} (${data.width}×${data.height})`;
+  $("ref-preview").classList.remove("hidden");
+  $("ref-clear").classList.remove("hidden");
+  setRefError(null);
+}
+
+async function uploadReferenceFile(file: File): Promise<boolean> {
+  if (!file.type.startsWith("image/") && !/\.(png|jpe?g|webp|gif)$/i.test(file.name)) {
+    setRefError("Please pick an image file (.png, .jpg, .webp, or .gif).");
+    return false;
+  }
+  setRefBusy(true);
+  setRefError(null);
+  try {
+    const res = await fetch("/api/reference", {
+      method: "POST",
+      headers: {
+        "Content-Type": file.type || "application/octet-stream",
+        "X-Reference-Name": encodeURIComponent(file.name || "pasted image"),
+      },
+      body: file,
+    });
+    const body = (await res.json().catch(() => ({}))) as Partial<PendingReference> & { error?: string };
+    if (!res.ok || !body.id || !body.previewUrl) {
+      setRefError(body.error ?? "Could not load that image file.");
+      return false;
+    }
+    $<HTMLInputElement>("ref-url").value = "";
+    applyLoadedReference({
+      id: body.id,
+      previewUrl: body.previewUrl,
+      label: body.label ?? (file.name || "pasted image"),
+      width: body.width ?? 0,
+      height: body.height ?? 0,
+    });
+    return true;
+  } catch (err) {
+    setRefError(`Could not upload image: ${(err as Error).message}`);
+    return false;
+  } finally {
+    setRefBusy(false);
+  }
+}
+
+async function loadReferenceUrl(rawUrl: string): Promise<boolean> {
+  const url = rawUrl.trim();
+  if (!url) return false;
+  setRefBusy(true);
+  setRefError(null);
+  try {
+    const res = await fetch("/api/reference", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url }),
+    });
+    const body = (await res.json().catch(() => ({}))) as Partial<PendingReference> & { error?: string };
+    if (!res.ok || !body.id || !body.previewUrl) {
+      setRefError(body.error ?? "Could not load that image URL.");
+      return false;
+    }
+    applyLoadedReference({
+      id: body.id,
+      previewUrl: body.previewUrl,
+      label: body.label ?? "reference image",
+      width: body.width ?? 0,
+      height: body.height ?? 0,
+      url,
+    });
+    return true;
+  } catch (err) {
+    setRefError(`Could not load URL: ${(err as Error).message}`);
+    return false;
+  } finally {
+    setRefBusy(false);
+  }
+}
+
+$("ref-upload-btn").addEventListener("click", () => $<HTMLInputElement>("ref-file").click());
+
+$("ref-file").addEventListener("change", () => {
+  const file = $<HTMLInputElement>("ref-file").files?.[0];
+  if (file) void uploadReferenceFile(file);
+});
+
+$("ref-load").addEventListener("click", () => {
+  void loadReferenceUrl($<HTMLInputElement>("ref-url").value);
+});
+
+$("ref-url").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void loadReferenceUrl($<HTMLInputElement>("ref-url").value);
+  }
+});
+
+$("ref-url").addEventListener("input", () => {
+  const current = $<HTMLInputElement>("ref-url").value.trim();
+  if (pendingRef?.url && pendingRef.url !== current) {
+    pendingRef = null;
+    $("ref-preview").classList.add("hidden");
+    $("ref-clear").classList.add("hidden");
+  }
+  setRefError(null);
+});
+
+$("ref-clear").addEventListener("click", clearReference);
+
+$("ref-thumb").addEventListener("click", () => {
+  if (pendingRef) openLightbox(pendingRef.previewUrl, pendingRef.label);
+});
+
+const refField = $("ref-field");
+refField.addEventListener("dragover", (e) => {
   e.preventDefault();
+  refField.classList.add("dragover");
+});
+refField.addEventListener("dragleave", () => refField.classList.remove("dragover"));
+refField.addEventListener("drop", (e) => {
+  e.preventDefault();
+  refField.classList.remove("dragover");
+  const file = e.dataTransfer?.files?.[0];
+  if (file) void uploadReferenceFile(file);
+});
+
+$("start").addEventListener("paste", (e) => {
+  const items = e.clipboardData?.items;
+  if (!items) return;
+  for (const item of items) {
+    if (item.kind === "file" && item.type.startsWith("image/")) {
+      const file = item.getAsFile();
+      if (file) {
+        e.preventDefault();
+        void uploadReferenceFile(file);
+        return;
+      }
+    }
+  }
+});
+
+$("start").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (refBusy) return;
+  const submitBtn = $("start").querySelector('button[type="submit"]') as HTMLButtonElement | null;
+  const rawUrl = $<HTMLInputElement>("ref-url").value.trim();
+  if (rawUrl && pendingRef?.url !== rawUrl) {
+    if (submitBtn) submitBtn.disabled = true;
+    const ok = await loadReferenceUrl(rawUrl);
+    if (submitBtn) submitBtn.disabled = false;
+    if (!ok) return;
+  }
   const prompt = $<HTMLTextAreaElement>("prompt").value.trim();
-  if (!prompt) return;
+  if (!prompt && !pendingRef?.id) {
+    $<HTMLTextAreaElement>("prompt").focus();
+    return;
+  }
   send({
     type: "start",
     prompt,
@@ -632,7 +823,9 @@ $("start").addEventListener("submit", (e) => {
     effort: $<HTMLSelectElement>("effort").value,
     canvas: $<HTMLSelectElement>("canvas").value,
     paper: $<HTMLInputElement>("paper").value,
+    ...(pendingRef ? { referenceId: pendingRef.id } : {}),
   });
+  clearReference();
   $("start").classList.add("hidden");
 });
 

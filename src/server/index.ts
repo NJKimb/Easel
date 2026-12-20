@@ -40,6 +40,7 @@ import {
   Providers,
 } from "./providers/index.js";
 import { Recorder } from "./recorder.js";
+import { ReferenceStore } from "./reference.js";
 import { Runner } from "./runner.js";
 import { Studio } from "./studio.js";
 import type { ToolEnv } from "./tools.js";
@@ -129,6 +130,7 @@ const studio = new Studio(sheet, mode, { maxMarks: positiveInt(opt["max-marks"],
 studio.setSpeed(Math.max(0, Number(opt.speed) || 0));
 const pen = new PenDriver(studio);
 const recorder = new Recorder(studio, resolve(opt["sessions-dir"] ?? join(root, "sessions")));
+const references = new ReferenceStore();
 const env: ToolEnv = { studio, pen, mode, imageFormat, glimpses: !opt["no-glimpse"], critique: !opt["no-critique"] };
 
 let runner: Runner | null = null;
@@ -167,10 +169,11 @@ const hub = await startHub(studio, {
   port: positiveInt(opt.port, 4777),
   viewerDir,
   recorder,
+  references,
   runnerChoices: () => runner?.choices() ?? null,
   beforeHello: () => runner?.refreshModels() ?? Promise.resolve(),
   mcpHandler: mcpHttp?.handle,
-  onClientMessage: viewerControls({ studio, recorder, runner, sheet }),
+  onClientMessage: viewerControls({ studio, recorder, references, runner, sheet }),
 });
 if (mcpHttp) runner?.setToolEndpoint({ url: `${hub.url}/mcp`, token: mcpHttp.token });
 log(`viewer: ${hub.url}`);

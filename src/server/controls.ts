@@ -5,19 +5,21 @@ import { parseColor } from "../shared/color.js";
 import type { ClientMsg } from "../shared/protocol.js";
 import { CANVAS_PRESETS, type CanvasSpec } from "../shared/types.js";
 import { Recorder } from "./recorder.js";
+import type { ReferenceStore } from "./reference.js";
 import type { Runner } from "./runner.js";
 import type { Studio } from "./studio.js";
 
 export interface ControlDeps {
   studio: Studio;
   recorder: Recorder;
+  references?: ReferenceStore;
   /** null in MCP mode, where the MCP client does the drawing */
   runner: Runner | null;
   /** the sheet a drawing gets unless the start form picks another */
   sheet: CanvasSpec;
 }
 
-export function viewerControls({ studio, recorder, runner, sheet }: ControlDeps): (msg: ClientMsg) => void {
+export function viewerControls({ studio, recorder, references, runner, sheet }: ControlDeps): (msg: ClientMsg) => void {
   return (msg) => {
     switch (msg.type) {
       case "start": {
@@ -25,7 +27,8 @@ export function viewerControls({ studio, recorder, runner, sheet }: ControlDeps)
           studio.addFeed("system", "This Easel is in MCP mode: the drawing is driven by your MCP client, not from here.");
           return;
         }
-        const prompt = msg.prompt.trim();
+        const ref = msg.referenceId ? references?.get(msg.referenceId) : undefined;
+        const prompt = msg.prompt.trim() || (ref ? "Draw the reference image" : "");
         if (!prompt) return;
         runner.halt();
         const size = CANVAS_PRESETS[msg.canvas ?? ""] ?? sheet;
@@ -34,9 +37,10 @@ export function viewerControls({ studio, recorder, runner, sheet }: ControlDeps)
         recorder.end();
         const id = Recorder.newId(prompt);
         studio.reset(spec, id);
+        studio.setReference(ref?.image ?? null);
         recorder.begin({ id, mode: studio.mode, prompt, model, effort, canvas: studio.spec });
-        studio.addFeed("prompt", prompt);
-        runner.begin(prompt, model, effort);
+        studio.addFeed("prompt", prompt, ref ? `data:${ref.image.mediaType};base64,${ref.image.data}` : undefined);
+        runner.begin(prompt, model, effort, ref?.image ?? null);
         return;
       }
       case "nudge":

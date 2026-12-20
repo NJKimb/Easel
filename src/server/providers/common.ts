@@ -55,6 +55,7 @@ export interface CritiqueTurnRequest {
   system: string;
   text: string;
   image: VisionImage;
+  reference?: VisionImage;
   signal: AbortSignal;
 }
 
@@ -85,6 +86,7 @@ export interface AgentRunRequest {
   message: string;
   system: string;
   tools: ToolEndpoint;
+  reference?: VisionImage;
   signal: AbortSignal;
 }
 

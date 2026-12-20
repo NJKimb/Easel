@@ -144,6 +144,13 @@ class CodexSession implements TurnSession {
     const apiKey = codexApiKey();
     if (!apiKey) return { text: null, usage: {} };
     const content: Record<string, unknown>[] = [];
+    if (req.reference) {
+      content.push({
+        type: "input_image",
+        detail: "high",
+        image_url: `data:${req.reference.mediaType};base64,${req.reference.data}`,
+      });
+    }
     content.push({
       type: "input_image",
       detail: "high",

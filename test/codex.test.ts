@@ -292,6 +292,36 @@ describe("codex Responses API helpers", () => {
     expect((bodies[1].reasoning as Record<string, unknown>).summary).toBeUndefined();
     expect(turn.stopReason).toBe("end_turn");
   });
+
+  it("includes reference image before canvas image during critique", async () => {
+    process.env.OPENAI_API_KEY = "sk-test";
+    let sentBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        sentBody = JSON.parse(String(init?.body));
+        return sseResponse([
+          { type: "response.output_text.delta", delta: "No changes needed." },
+          { type: "response.completed", response: { status: "completed", usage: { input_tokens: 10, output_tokens: 3 } } },
+        ]);
+      }),
+    );
+
+    const provider = new CodexProvider();
+    const session = provider.open("codex:gpt-5.4", "high");
+    if (session.kind !== "turns") throw new Error("expected turn session");
+    const res = await session.critique({
+      system: "critic",
+      text: "compare",
+      reference: { data: "REFDATA", mediaType: "image/jpeg", width: 100, height: 100 },
+      image: { data: "CANVASDATA", mediaType: "image/png", width: 100, height: 100 },
+      signal: new AbortController().signal,
+    });
+    expect(res.text).toBe("No changes needed.");
+    const msg = (sentBody!.input as { content: { type: string; image_url?: string }[] }[])[0];
+    expect(msg.content[0].image_url).toBe("data:image/jpeg;base64,REFDATA");
+    expect(msg.content[1].image_url).toBe("data:image/png;base64,CANVASDATA");
+  });
 });
 
 describe("codex CLI helpers", () => {
@@ -347,9 +377,14 @@ describe("codex CLI helpers", () => {
   });
 
   it("builds shell-safe codex exec and resume args and rejects unsafe inputs", () => {
-    const execArgs = buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "gpt-6-luna", effort: "high" });
+    const execArgs = buildCodexExecArgs({
+      mcpUrl: "http://127.0.0.1:4777/mcp",
+      model: "gpt-6-luna",
+      effort: "high",
+      refFile: "reference.jpg",
+    });
     expect(execArgs[0]).toBe("exec");
-    expect(execArgs[execArgs.length - 1]).toBe("-");
+    expect(execArgs.slice(-3)).toEqual(["-i", "reference.jpg", "-"]);
     expect(execArgs).toContain("--ignore-user-config");
     expect(execArgs).toContain("mcp_servers.easel.url=http://127.0.0.1:4777/mcp");
     expect(execArgs).toContain("mcp_servers.easel.default_tools_approval_mode=approve");
@@ -375,5 +410,6 @@ describe("codex CLI helpers", () => {
     expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp & calc", model: "auto", effort: "high" })).toThrow();
     expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "bad model", effort: "high" })).toThrow();
     expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "auto", effort: "high", resumeId: "a;b" })).toThrow();
+    expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "auto", effort: "high", refFile: "../secret.png" })).toThrow();
   });
 });

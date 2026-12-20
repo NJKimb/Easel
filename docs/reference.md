@@ -10,6 +10,7 @@ These are the tools the model draws with, in the built-in runner and over MCP al
 | `fill` | Bucket fill at (x, y), bounded by the ink outlines, with `opacity`, an optional linear or radial `gradient`, `tolerance` and `gap_close` |
 | `look` | The whole sheet at 1:1 with edge rulers; optional `grid`, or only some `layers` |
 | `look_closer` | A magnified region, rulers in canvas coordinates |
+| `look_reference` | View the reference image attached to this drawing, if one was provided |
 | `measure` | Exact bounds, shapes (size, center, color) and row/column crossings of the marks in a region |
 | `preview` | Strokes as a numbered ghost on a copy of the canvas, without drawing them |
 | `sample_color` | Eyedropper |

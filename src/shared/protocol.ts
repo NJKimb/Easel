@@ -137,7 +137,7 @@ export type ServerMsg =
   | { type: "finished"; title: string; statement: string | null };
 
 export type ClientMsg =
-  | { type: "start"; prompt: string; model?: string; effort?: string; canvas?: string; paper?: string }
+  | { type: "start"; prompt: string; model?: string; effort?: string; canvas?: string; paper?: string; referenceId?: string }
   | { type: "nudge"; text: string }
   | { type: "control"; action: "pause" | "resume" | "stop" }
   | { type: "speed"; speed: number };

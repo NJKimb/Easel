@@ -24,6 +24,7 @@ import { ProviderError, type AgentEvents, type Turn, type TurnEvents } from "./p
 import type { AgentSession, Providers, ProviderSession, ToolEndpoint, TurnSession } from "./providers/index.js";
 import { StoppedError, type Studio } from "./studio.js";
 import { runTool, type CritiqueRequest, type ToolEnv, type ToolResult } from "./tools.js";
+import type { VisionImage } from "./vision.js";
 
 const MAX_STREAM_RETRIES = 2;
 
@@ -45,6 +46,7 @@ export class Runner {
   /** turns in a row that the session sent the artist back to the paper */
   private idleTurns = 0;
   private prompt = "";
+  private reference: VisionImage | null = null;
   private session: ProviderSession | null = null;
   /** where agent backends reach Easel's tools */
   private toolEndpoint: ToolEndpoint | null = null;
@@ -94,11 +96,20 @@ export class Runner {
     // agents review their own work: the finish tool asks them to look once more
     if (this.session?.kind !== "turns") return null;
     const st = this.studio;
+    const reference = req.reference ?? this.reference ?? undefined;
     this.abort = new AbortController();
     const res = await this.session.critique({
       system: CRITIC_BRIEFING,
-      text: critiqueRequest({ prompt: this.prompt, title: req.title, statement: req.statement, width: st.width, height: st.height }),
+      text: critiqueRequest({
+        prompt: this.prompt,
+        title: req.title,
+        statement: req.statement,
+        width: st.width,
+        height: st.height,
+        hasReference: Boolean(reference),
+      }),
       image: req.image,
+      reference,
       signal: this.abort.signal,
     });
     st.addTokens(res.usage);
@@ -112,7 +123,7 @@ export class Runner {
   }
 
   /** Begin a new drawing. The studio must already be reset for it. */
-  begin(prompt: string, model?: string, effort?: string): void {
+  begin(prompt: string, model?: string, effort?: string, reference?: VisionImage | null): void {
     this.halt();
     ({ model: this.model, effort: this.effort } = this.resolve(model, effort));
     this.session = this.providers.for(this.model)!.open(this.model, this.effort);
@@ -121,12 +132,26 @@ export class Runner {
     this.agentStarted = false;
     this.agentFinished = false;
     this.prompt = prompt;
-    this.pending = [
-      {
-        type: "text",
-        text: `Please draw: ${prompt}\n\nYour sheet is ${this.studio.width}×${this.studio.height} px on ${this.studio.paper} paper, and it is blank.`,
-      },
-    ];
+    this.reference = reference ?? null;
+    this.studio.setReference(this.reference);
+    this.pending = [];
+    if (this.reference) {
+      this.pending.push({
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: this.reference.mediaType as "image/png" | "image/webp" | "image/jpeg",
+          data: this.reference.data,
+        },
+      });
+    }
+    const refNote = this.reference
+      ? `\n\nA reference image (${this.reference.width}×${this.reference.height} px) is attached above. You can view it again anytime with look_reference.`
+      : "";
+    this.pending.push({
+      type: "text",
+      text: `Please draw: ${prompt}${refNote}\n\nYour sheet is ${this.studio.width}×${this.studio.height} px on ${this.studio.paper} paper, and it is blank.`,
+    });
     this.active = true;
     this.studio.setStatus({ model: this.model, state: "thinking" });
     void this.loop();
@@ -278,13 +303,19 @@ export class Runner {
         await st.waitWhilePaused();
         const nudges = st.takeNudges().map((n) => `Message from the person watching: ${n}`);
         let message: string;
+        let runReference: VisionImage | undefined;
         if (!this.agentStarted) {
           this.agentStarted = true;
+          runReference = this.reference ?? undefined;
+          const refNote = this.reference
+            ? `A reference image (${this.reference.width}×${this.reference.height} px) has been provided. Call look_reference (or inspect the attached image) before you begin drawing, and refer back to it as needed.`
+            : "";
           message = [
             `Please draw: ${this.prompt}`,
+            ...(refNote ? ["", refNote] : []),
             "",
             `Your sheet is ${st.width}×${st.height} px on ${st.paper} paper, and it is blank.`,
-            "Make every mark strictly using the easel MCP tools (look, look_closer, measure, preview, draw, fill, undo, clear_layer, set_paper, finish). Do not use shell, file, or code tools. When the drawing is complete, call finish with a title.",
+            "Make every mark strictly using the easel MCP tools (look, look_closer, look_reference, measure, preview, draw, fill, undo, clear_layer, set_paper, finish). Do not use shell, file, or code tools. When the drawing is complete, call finish with a title.",
             ...nudges.map((n) => `\n${n}`),
           ].join("\n");
         } else if (nudges.length) {
@@ -295,7 +326,7 @@ export class Runner {
 
         this.abort = new AbortController();
         st.setStatus({ state: "thinking" });
-        const outcome = await session.run({ message, system, tools: this.toolEndpoint, signal: this.abort.signal }, this.agentEvents());
+        const outcome = await session.run({ message, system, tools: this.toolEndpoint, reference: runReference, signal: this.abort.signal }, this.agentEvents());
         if (st.stopped || !this.active) break;
         if (outcome.error) {
           st.addFeed("error", outcome.error);

@@ -126,6 +126,8 @@ export const lookSchema = z.object({
   layers: z.array(layerEnum).min(1).optional().describe("show only these layers (on the paper)"),
 });
 
+export const lookReferenceSchema = z.object({});
+
 export const lookCloserSchema = z.object({
   x: num,
   y: num,

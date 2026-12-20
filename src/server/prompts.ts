@@ -37,6 +37,7 @@ Each tool has a default layer: ${defaultLayerSummary()}.
 Looking
 - "look" shows the whole sheet at 1:1, so an image pixel is a canvas pixel. Rulers on the edges are numbered every 128 px. grid: true adds faint guide lines.
 - "look_closer" magnifies a region so you can check details.
+- "look_reference" shows the attached reference image whenever one was provided for the drawing.
 - After each draw, fill and undo you also get a small glimpse of the area you touched.
 Step back and look often, especially before you start, after blocking in shapes, and before you finish.
 
@@ -73,11 +74,15 @@ List the most important problems, most important first, at most six. For each, s
 Be concrete, e.g. "the left ear, around (410, 180), is half the size of the right one: redraw it about 60 px tall". Don't praise, don't restate the request, and don't propose a different picture. If nothing important is wrong, say "No changes needed."`;
 
 /** What the reviewer is told about the piece. */
-export function critiqueRequest(o: { prompt?: string; title: string; statement: string | null; width: number; height: number }): string {
+export function critiqueRequest(o: { prompt?: string; title: string; statement: string | null; width: number; height: number; hasReference?: boolean }): string {
   const lines: string[] = [];
   if (o.prompt) lines.push(`What the artist was asked to draw: ${o.prompt}`);
   lines.push(`The title the artist chose: ${o.title}`);
   if (o.statement) lines.push(`The artist's statement: ${o.statement}`);
-  lines.push(`The image is the whole ${o.width}×${o.height} px canvas at 1:1.`);
+  if (o.hasReference) {
+    lines.push("The first image is the reference image the artist is working from. The second image is the whole canvas at 1:1. Compare likeness, proportions, colors, and lighting against the reference.");
+  } else {
+    lines.push(`The image is the whole ${o.width}×${o.height} px canvas at 1:1.`);
+  }
   return lines.join("\n");
 }

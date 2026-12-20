@@ -18,6 +18,7 @@ import {
   finishSchema,
   LIMITS,
   lookCloserSchema,
+  lookReferenceSchema,
   lookSchema,
   measureSchema,
   planGesture,
@@ -66,6 +67,7 @@ export interface CritiqueRequest {
   title: string;
   statement: string | null;
   image: VisionImage;
+  reference?: VisionImage;
 }
 
 interface ToolDef {
@@ -150,6 +152,22 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
             `Region ${describeRegion(v)}. Canvas x = ${r.x} + image_x / ${round(v.zoom)}, canvas y = ${r.y} + image_y / ${round(v.zoom)}. Ruler numbers are canvas coordinates.`,
           ),
           image(v.image),
+        ],
+      };
+    },
+  },
+  {
+    name: "look_reference",
+    title: "Look at reference image",
+    description: "View the reference image attached to this drawing, if one was provided.",
+    schema: lookReferenceSchema,
+    run: async (_input: z.infer<typeof lookReferenceSchema>, env) => {
+      const ref = env.studio.reference;
+      if (!ref) return { content: [text("No reference image was provided for this drawing.")] };
+      return {
+        content: [
+          text(`Reference image (${ref.width}×${ref.height} px).`),
+          image(ref),
         ],
       };
     },
@@ -478,7 +496,7 @@ async function reviewBeforeSigning(title: string, statement: string | null, env:
   let notes: string | null = null;
   if (env.critic) {
     st.addFeed("system", "Asking a reviewer to look before the piece is signed…");
-    notes = await env.critic({ title, statement, image: img }).catch((err: unknown) => {
+    notes = await env.critic({ title, statement, image: img, reference: st.reference ?? undefined }).catch((err: unknown) => {
       if (err instanceof StoppedError) throw err;
       if (st.stopped) throw new StoppedError();
       console.error("[easel] review failed:", err);

@@ -137,7 +137,16 @@ class GeminiSession implements TurnSession {
       apiKey,
       model: this.model,
       system: req.system,
-      contents: [{ role: "user", parts: [{ inlineData: { mimeType: req.image.mediaType, data: req.image.data } }, { text: req.text }] }],
+      contents: [
+        {
+          role: "user",
+          parts: [
+            ...(req.reference ? [{ inlineData: { mimeType: req.reference.mediaType, data: req.reference.data } }] : []),
+            { inlineData: { mimeType: req.image.mediaType, data: req.image.data } },
+            { text: req.text },
+          ],
+        },
+      ],
       tools: [],
       thinkingLevel: this.thinkingLevel === "xhigh" ? "high" : this.thinkingLevel,
       maxOutputTokens: CRITIQUE_MAX_TOKENS,

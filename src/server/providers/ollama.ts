@@ -156,7 +156,7 @@ class OllamaSession implements TurnSession {
       model: this.model,
       messages: [
         { role: "system", content: req.system },
-        { role: "user", content: req.text, images: [req.image.data] },
+        { role: "user", content: req.text, images: [...(req.reference ? [req.reference.data] : []), req.image.data] },
       ],
       tools: [],
       think: canThink ? false : undefined,

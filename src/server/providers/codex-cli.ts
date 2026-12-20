@@ -100,6 +100,7 @@ class CodexCliSession implements AgentSession {
       mcpUrl: req.tools.url,
       mcpToken: req.tools.token,
       resumeId: this.sessionId,
+      reference: this.sessionId ? undefined : req.reference,
       signal: req.signal,
       onSessionId: (id) => {
         this.sessionId = id;

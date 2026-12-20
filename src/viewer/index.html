@@ -54,7 +54,24 @@
         </div>
         <form id="start" class="card start hidden" autocomplete="off">
           <label for="prompt">What should the artist draw?</label>
-          <textarea id="prompt" rows="3" placeholder="A lighthouse on a cliff at sunset" required></textarea>
+          <textarea id="prompt" rows="3" placeholder="A lighthouse on a cliff at sunset"></textarea>
+          <div class="ref-field" id="ref-field">
+            <div class="ref-head">
+              <label for="ref-url">Reference image (optional)</label>
+              <button id="ref-clear" type="button" class="link hidden">Remove</button>
+            </div>
+            <div class="ref-controls">
+              <input id="ref-url" type="url" placeholder="Paste an image URL or drop/paste an image…" />
+              <button id="ref-load" type="button" class="ref-btn">Load</button>
+              <button id="ref-upload-btn" type="button" class="ref-btn">Upload</button>
+              <input id="ref-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+            </div>
+            <div id="ref-preview" class="ref-preview hidden">
+              <img id="ref-thumb" class="ref-thumb" alt="Reference image preview" />
+              <span id="ref-info"></span>
+            </div>
+            <p id="ref-error" class="hint hidden"></p>
+          </div>
           <div class="row">
             <label>Model<select id="model"></select></label>
             <label><span id="effort-label">Effort</span><select id="effort"></select></label>

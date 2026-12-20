@@ -142,6 +142,9 @@ class ClaudeSession implements TurnSession {
             {
               role: "user",
               content: [
+                ...(req.reference
+                  ? [{ type: "image" as const, source: { type: "base64" as const, media_type: req.reference.mediaType as ImageMediaType, data: req.reference.data } }]
+                  : []),
                 { type: "image", source: { type: "base64", media_type: req.image.mediaType as ImageMediaType, data: req.image.data } },
                 { type: "text", text: req.text },
               ],

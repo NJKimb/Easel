@@ -19,6 +19,7 @@ import {
   type StrokeStyle,
   unionRect,
 } from "../shared/types.js";
+import type { VisionImage } from "./vision.js";
 
 export class StoppedError extends Error {
   constructor() {
@@ -72,6 +73,8 @@ export class Studio {
   marks: Mark[] = [];
   /** whether this drawing has had its review before signing */
   reviewed = false;
+  /** optional reference image supplied when starting the drawing */
+  reference: VisionImage | null = null;
   readonly bounds = new Map<number, Rect>();
   private checkpoints: Checkpoint[] = [];
   private nextId = 1;
@@ -124,6 +127,7 @@ export class Studio {
     this.smudgeSrc = createCanvas(spec.width, spec.height);
     this.marks = [];
     this.reviewed = false;
+    this.reference = null;
     this.bounds.clear();
     this.checkpoints = [];
     this.nextId = 1;
@@ -453,6 +457,10 @@ export class Studio {
   setPaper(color: string): void {
     this.paper = color;
     this.emit({ type: "paper", color });
+  }
+
+  setReference(reference: VisionImage | null): void {
+    this.reference = reference;
   }
 
   private pushMark(mark: Mark): void {

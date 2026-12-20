@@ -12,6 +12,7 @@ import { execFile, spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { VisionImage } from "../vision.js";
 
 export const CODEX_CLI_PREFIX = "codex-cli:";
 export const CODEX_CLI_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
@@ -61,6 +62,7 @@ export interface CodexCliRunOptions {
   mcpUrl: string;
   mcpToken: string;
   resumeId?: string | null;
+  reference?: VisionImage;
   signal: AbortSignal;
   onSessionId(id: string): void;
   onThinking(delta: string): void;
@@ -73,6 +75,7 @@ export interface CodexCliRunOptions {
 const MODEL_RE = /^[a-zA-Z0-9._:-]+$/;
 const RESUME_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const MCP_URL_RE = /^https?:\/\/[a-zA-Z0-9.:_-]+(\/[a-zA-Z0-9._~/-]*)?$/;
+const REF_FILE_RE = /^reference\.(png|jpg|webp)$/;
 const STDERR_CAP = 4096;
 
 // ------------------------------------------------------------------ discovery
@@ -243,6 +246,7 @@ export function buildCodexExecArgs(opts: {
   model: string;
   effort: string;
   resumeId?: string | null;
+  refFile?: string | null;
 }): string[] {
   if (!MCP_URL_RE.test(opts.mcpUrl)) {
     throw new Error(`Invalid MCP URL for Codex CLI: ${opts.mcpUrl}`);
@@ -255,6 +259,9 @@ export function buildCodexExecArgs(opts: {
   }
   if (opts.resumeId && !RESUME_ID_RE.test(opts.resumeId)) {
     throw new Error(`Invalid Codex CLI resume ID: ${opts.resumeId}`);
+  }
+  if (opts.refFile && !REF_FILE_RE.test(opts.refFile)) {
+    throw new Error(`Invalid Codex CLI reference filename: ${opts.refFile}`);
   }
 
   const shared = [
@@ -292,7 +299,13 @@ export function buildCodexExecArgs(opts: {
   if (opts.resumeId) {
     return ["exec", "resume", ...shared, opts.resumeId, "-"];
   }
-  return ["exec", ...shared, "-"];
+  return ["exec", ...shared, ...(opts.refFile ? ["-i", opts.refFile] : []), "-"];
+}
+
+function refExtension(mediaType: string): "png" | "webp" | "jpg" {
+  if (mediaType === "image/png") return "png";
+  if (mediaType === "image/webp") return "webp";
+  return "jpg";
 }
 
 function killChildTree(pid: number | undefined, fallback: () => void): void {
@@ -321,12 +334,18 @@ export async function runCodexCli(
 
   try {
     writeFileSync(join(dir, "AGENTS.md"), opts.systemRules);
+    let refFile: string | null = null;
+    if (opts.reference && !opts.resumeId) {
+      refFile = `reference.${refExtension(opts.reference.mediaType)}`;
+      writeFileSync(join(dir, refFile), Buffer.from(opts.reference.data, "base64"));
+    }
 
     const args = buildCodexExecArgs({
       mcpUrl: opts.mcpUrl,
       model: opts.model,
       effort: opts.effort,
       resumeId: opts.resumeId,
+      refFile,
     });
     const env: NodeJS.ProcessEnv = { ...process.env, EASEL_MCP_TOKEN: opts.mcpToken };
     if (!env.OPENAI_API_KEY?.trim()) delete env.OPENAI_API_KEY;

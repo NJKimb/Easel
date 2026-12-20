@@ -9,6 +9,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import type { ClientMsg, FeedItem, RunnerChoices, ServerMsg } from "../shared/protocol.js";
 import { LAYERS, type LayerName } from "../shared/types.js";
 import type { Recorder } from "./recorder.js";
+import { fetchReferenceUrl, MAX_REF_BYTES, normalizeReferenceImage, type ReferenceStore } from "./reference.js";
 import type { Studio } from "./studio.js";
 
 export interface HubOptions {
@@ -16,6 +17,7 @@ export interface HubOptions {
   port: number;
   viewerDir: string;
   recorder: Recorder;
+  references?: ReferenceStore;
   runnerChoices: () => RunnerChoices | null;
   /** Called before a viewer gets its hello, e.g. to look for new Ollama models. */
   beforeHello?: () => Promise<void>;
@@ -45,12 +47,13 @@ const MIME: Record<string, string> = {
 const HELLO_IMAGES = 24;
 
 export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
-  const server = createServer((req, res) => handleHttp(req, res, studio, opts));
+  let allowedOrigins = new Set<string>();
+  const server = createServer((req, res) => handleHttp(req, res, studio, opts, allowedOrigins));
   const port = await listen(server, opts.host, opts.port);
   const url = `http://${opts.host === "0.0.0.0" ? "127.0.0.1" : opts.host}:${port}`;
   studio.viewerUrl = url;
 
-  const allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://${opts.host}:${port}`]);
+  allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://${opts.host}:${port}`]);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   server.on("upgrade", (req, socket, head) => {
     const origin = req.headers.origin;
@@ -111,12 +114,14 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
 function hello(studio: Studio, runner: RunnerChoices | null): ServerMsg {
   const layers = {} as Record<LayerName, string | null>;
   for (const l of LAYERS) layers[l] = studio.marks.length ? studio.layerDataUrl(l) : null;
-  const withImages = new Set(
-    studio.feed
-      .filter((f) => f.image)
-      .slice(-HELLO_IMAGES)
-      .map((f) => f.id),
-  );
+  const recentLookIds = studio.feed
+    .filter((f) => f.image && f.kind !== "prompt")
+    .slice(-HELLO_IMAGES)
+    .map((f) => f.id);
+  const promptImageIds = studio.feed
+    .filter((f) => f.image && f.kind === "prompt")
+    .map((f) => f.id);
+  const withImages = new Set([...promptImageIds, ...recentLookIds]);
   const feed: FeedItem[] = studio.feed.map((f) => (f.image && !withImages.has(f.id) ? { ...f, image: undefined } : f));
   return {
     type: "hello",
@@ -141,7 +146,8 @@ function isClientMsg(m: unknown): m is ClientMsg {
       return (
         typeof o.prompt === "string" &&
         o.prompt.length <= 4000 &&
-        (["model", "effort", "canvas", "paper"] as const).every((k) => o[k] === undefined || (typeof o[k] === "string" && (o[k] as string).length <= 200))
+        (["model", "effort", "canvas", "paper"] as const).every((k) => o[k] === undefined || (typeof o[k] === "string" && (o[k] as string).length <= 200)) &&
+        (o.referenceId === undefined || (typeof o.referenceId === "string" && o.referenceId.length <= 100 && /^[a-f0-9]+$/i.test(o.referenceId)))
       );
     case "nudge":
       return typeof o.text === "string";
@@ -154,7 +160,13 @@ function isClientMsg(m: unknown): m is ClientMsg {
   }
 }
 
-function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: HubOptions): void {
+function handleHttp(
+  req: IncomingMessage,
+  res: ServerResponse,
+  studio: Studio,
+  opts: HubOptions,
+  allowedOrigins: Set<string>,
+): void {
   const url = new URL(req.url ?? "/", "http://local");
   const path = decodeURIComponent(url.pathname);
   if (path === "/mcp" && opts.mcpHandler) {
@@ -164,7 +176,23 @@ function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, o
     });
     return;
   }
+  if (path === "/api/reference" && req.method === "POST") {
+    const origin = req.headers.origin;
+    if (origin && !allowedOrigins.has(origin)) return reply(res, 403, "forbidden");
+    if (!opts.references) return replyJson(res, 404, { error: "reference images are not enabled" });
+    void handleReferenceUpload(req, res, opts.references);
+    return;
+  }
   if (req.method !== "GET" && req.method !== "HEAD") return reply(res, 405, "method not allowed");
+
+  const refMatch = /^\/api\/reference\/([a-f0-9]+)$/i.exec(path);
+  if (refMatch) {
+    const ref = opts.references?.get(refMatch[1]);
+    if (!ref) return reply(res, 404, "not found");
+    const buf = Buffer.from(ref.image.data, "base64");
+    res.writeHead(200, { "content-type": ref.image.mediaType, "content-length": buf.byteLength, "cache-control": "no-store" });
+    return void res.end(buf);
+  }
 
   if (path === "/api/canvas.png") {
     const png = studio.view().encodeSync("png");
@@ -203,6 +231,82 @@ function reply(res: ServerResponse, code: number, text: string): void {
   res.end(text);
 }
 
+function replyJson(res: ServerResponse, code: number, body: unknown): void {
+  res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let done = false;
+    req.on("data", (chunk: Buffer) => {
+      if (done) return;
+      total += chunk.byteLength;
+      if (total > maxBytes) {
+        done = true;
+        req.resume();
+        reject(new Error(`The reference image is too large (max ${Math.round(maxBytes / (1024 * 1024))} MB).`));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      if (done) return;
+      done = true;
+      resolve(Buffer.concat(chunks, total));
+    });
+    req.on("error", (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    });
+  });
+}
+
+async function handleReferenceUpload(req: IncomingMessage, res: ServerResponse, store: ReferenceStore): Promise<void> {
+  try {
+    const buf = await readRequestBody(req, MAX_REF_BYTES);
+    const contentType = String(req.headers["content-type"] ?? "").toLowerCase();
+    let entry;
+    if (contentType.includes("application/json")) {
+      let body: { url?: unknown };
+      try {
+        body = JSON.parse(buf.toString("utf8")) as { url?: unknown };
+      } catch {
+        return replyJson(res, 400, { error: "Invalid JSON request body." });
+      }
+      if (typeof body?.url !== "string" || !body.url.trim()) {
+        return replyJson(res, 400, { error: "Please provide an image URL." });
+      }
+      entry = await fetchReferenceUrl(body.url);
+    } else {
+      const rawName = Array.isArray(req.headers["x-reference-name"]) ? req.headers["x-reference-name"][0] : req.headers["x-reference-name"];
+      let label = "uploaded image";
+      if (rawName) {
+        try {
+          label = decodeURIComponent(rawName);
+        } catch {
+          label = rawName;
+        }
+      }
+      entry = await normalizeReferenceImage(buf, label);
+    }
+    const stored = store.put(entry);
+    replyJson(res, 200, {
+      id: stored.id,
+      previewUrl: `/api/reference/${stored.id}`,
+      width: stored.image.width,
+      height: stored.image.height,
+      mediaType: stored.image.mediaType,
+      label: stored.label,
+    });
+  } catch (err) {
+    replyJson(res, 400, { error: (err as Error).message || "Could not load reference image." });
+  }
+}
+
 /** Listen on `port`, or the next free port above it. */
 function listen(server: Server, host: string, port: number): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -215,7 +319,8 @@ function listen(server: Server, host: string, port: number): Promise<number> {
       };
       const onListening = () => {
         server.off("error", onError);
-        resolve(p);
+        const addr = server.address();
+        resolve(typeof addr === "object" && addr ? addr.port : p);
       };
       server.once("error", onError);
       server.once("listening", onListening);
