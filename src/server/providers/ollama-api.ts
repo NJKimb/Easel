@@ -156,9 +156,13 @@ function convert(m: BetaMessageParam, images: boolean, toolNames: Map<string, st
       tokens += textTokens(msg.content) + 8;
       out.push(msg);
     } else if (b.type === "text") userText.push(b.text);
-    else if (b.type === "image" && b.source.type === "base64" && images) {
-      userImages.push(b.source.data);
-      tokens += imageTokens(b as unknown as ImageBlock);
+    else if (b.type === "image" && b.source.type === "base64") {
+      if (images) {
+        userImages.push(b.source.data);
+        tokens += imageTokens(b as unknown as ImageBlock);
+      } else {
+        userText.push("(This image is no longer shown; call look_reference if you need to see it again.)");
+      }
     }
   }
   if (userText.length || userImages.length) {

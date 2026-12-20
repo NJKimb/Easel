@@ -2,6 +2,7 @@
 // the same pen samples, as they stream in; shows the pen moving; and keeps the studio log.
 
 import { BRUSH_PRESETS } from "../shared/brushes.js";
+import { chooseEffort } from "../shared/effort.js";
 import type { ClientMsg, FeedItem, PenState, ProviderInfo, RunnerChoices, ServerMsg, SessionMeta, Status } from "../shared/protocol.js";
 import { SPEEDS } from "../shared/protocol.js";
 import { ctxOf, Raster, StrokeRenderer, strokeTargets, surface, type Ctx2D, type Surface } from "../shared/raster.js";
@@ -396,18 +397,28 @@ let status: Status | null = null;
 let speed = 1;
 let replaying: Replay | null = null;
 let sawHello = false;
+let socketReady = false;
+let pendingStartId: string | null = null;
+let startSeq = 0;
 
 function send(msg: ClientMsg): void {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
 }
 
 function connect(): void {
+  socketReady = false;
   ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
   ws.onmessage = (ev) => {
     if (replaying) return;
     handle(JSON.parse(ev.data) as ServerMsg);
   };
   ws.onclose = () => {
+    socketReady = false;
+    if (starting || pendingStartId) {
+      pendingStartId = null;
+      starting = false;
+      syncSubmitButton();
+    }
     if (!replaying) setStatusText("Disconnected — retrying…", "error");
     setTimeout(connect, 1200);
   };
@@ -417,6 +428,7 @@ function handle(msg: ServerMsg): void {
   switch (msg.type) {
     case "hello":
       sawHello = true;
+      socketReady = true;
       mode = msg.mode;
       $("mode").textContent = msg.mode === "mcp" ? "MCP" : "Built-in runner";
       stage.setup(msg.canvas);
@@ -459,6 +471,23 @@ function handle(msg: ServerMsg): void {
       break;
     case "feed":
       feed.add(msg.item);
+      break;
+    case "start_reply":
+      if (!pendingStartId || (msg.requestId && msg.requestId !== pendingStartId)) break;
+      pendingStartId = null;
+      starting = false;
+      syncSubmitButton();
+      if (msg.ok) {
+        clearReference();
+        $("start").classList.add("hidden");
+      } else {
+        setRefError(msg.error ?? "Could not start drawing.");
+        if (/reference/i.test(msg.error ?? "")) {
+          pendingRef = null;
+          $("ref-preview").classList.add("hidden");
+          $("ref-clear").classList.add("hidden");
+        }
+      }
       break;
     case "feed_append":
       feed.append(msg.id, msg.text);
@@ -582,9 +611,9 @@ function modelChanged(): void {
   if (!provider) return;
   const sel = $<HTMLSelectElement>("effort");
   const values = m?.efforts ?? provider.efforts;
-  const keep = values.includes(sel.value) ? sel.value : values.includes(r.defaultEffort) ? r.defaultEffort : provider.defaultEffort;
+  const keep = chooseEffort(values, provider.defaultEffort, sel.value || undefined, r.defaultEffort);
   sel.replaceChildren(...values.map((v) => new Option(v, v)));
-  sel.value = values.includes(keep) ? keep : (values[0] ?? "");
+  sel.value = keep;
   sel.disabled = values.length <= 1;
   $("effort-label").textContent = provider.effortLabel;
   showSetupHints(r, provider.id);
@@ -634,6 +663,14 @@ interface PendingReference {
 
 let pendingRef: PendingReference | null = null;
 let refBusy = false;
+let starting = false;
+
+function syncSubmitButton(): void {
+  const btn = $("start").querySelector('button[type="submit"]') as HTMLButtonElement | null;
+  if (!btn) return;
+  btn.disabled = refBusy || starting;
+  btn.textContent = refBusy ? "Loading reference…" : starting ? "Starting…" : "Start drawing";
+}
 
 function setRefError(msg: string | null): void {
   const el = $("ref-error");
@@ -645,6 +682,7 @@ function setRefBusy(busy: boolean): void {
   refBusy = busy;
   $<HTMLButtonElement>("ref-load").disabled = busy;
   $<HTMLButtonElement>("ref-upload-btn").disabled = busy;
+  syncSubmitButton();
 }
 
 function clearReference(): void {
@@ -741,8 +779,10 @@ async function loadReferenceUrl(rawUrl: string): Promise<boolean> {
 $("ref-upload-btn").addEventListener("click", () => $<HTMLInputElement>("ref-file").click());
 
 $("ref-file").addEventListener("change", () => {
-  const file = $<HTMLInputElement>("ref-file").files?.[0];
-  if (file) void uploadReferenceFile(file);
+  const input = $<HTMLInputElement>("ref-file");
+  const file = input.files?.[0];
+  input.value = "";
+  if (file && !refBusy) void uploadReferenceFile(file);
 });
 
 $("ref-load").addEventListener("click", () => {
@@ -781,11 +821,26 @@ refField.addEventListener("dragleave", () => refField.classList.remove("dragover
 refField.addEventListener("drop", (e) => {
   e.preventDefault();
   refField.classList.remove("dragover");
+  if (refBusy) return;
   const file = e.dataTransfer?.files?.[0];
-  if (file) void uploadReferenceFile(file);
+  if (file) {
+    void uploadReferenceFile(file);
+    return;
+  }
+  const rawLink = (e.dataTransfer?.getData("text/uri-list") || e.dataTransfer?.getData("text/plain") || "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find((l) => l && !l.startsWith("#"));
+  if (rawLink && /^https?:\/\//i.test(rawLink)) {
+    $<HTMLInputElement>("ref-url").value = rawLink;
+    void loadReferenceUrl(rawLink);
+  } else {
+    setRefError("Drop an image file or image link.");
+  }
 });
 
 $("start").addEventListener("paste", (e) => {
+  if (refBusy) return;
   const items = e.clipboardData?.items;
   if (!items) return;
   for (const item of items) {
@@ -802,13 +857,14 @@ $("start").addEventListener("paste", (e) => {
 
 $("start").addEventListener("submit", async (e) => {
   e.preventDefault();
-  if (refBusy) return;
-  const submitBtn = $("start").querySelector('button[type="submit"]') as HTMLButtonElement | null;
+  if (refBusy || starting) return;
+  if (replaying) {
+    setRefError("Exit replay mode before starting a new drawing.");
+    return;
+  }
   const rawUrl = $<HTMLInputElement>("ref-url").value.trim();
   if (rawUrl && pendingRef?.url !== rawUrl) {
-    if (submitBtn) submitBtn.disabled = true;
     const ok = await loadReferenceUrl(rawUrl);
-    if (submitBtn) submitBtn.disabled = false;
     if (!ok) return;
   }
   const prompt = $<HTMLTextAreaElement>("prompt").value.trim();
@@ -816,8 +872,18 @@ $("start").addEventListener("submit", async (e) => {
     $<HTMLTextAreaElement>("prompt").focus();
     return;
   }
+  if (!ws || ws.readyState !== WebSocket.OPEN || !socketReady) {
+    setRefError("Connecting to the Easel server… wait a moment and try again.");
+    return;
+  }
+  const requestId = `s${++startSeq}`;
+  pendingStartId = requestId;
+  starting = true;
+  syncSubmitButton();
+  setRefError(null);
   send({
     type: "start",
+    requestId,
     prompt,
     model: $<HTMLSelectElement>("model").value,
     effort: $<HTMLSelectElement>("effort").value,
@@ -825,8 +891,6 @@ $("start").addEventListener("submit", async (e) => {
     paper: $<HTMLInputElement>("paper").value,
     ...(pendingRef ? { referenceId: pendingRef.id } : {}),
   });
-  clearReference();
-  $("start").classList.add("hidden");
 });
 
 $("new-btn").addEventListener("click", () => {

@@ -23,9 +23,13 @@ const EXCLUDED_MODEL_PARTS = [
   "sora",
   "computer-use",
   "diarize",
+  "chat",
+  "deep-research",
 ];
 const INCLUDED_MODEL_RE = /^(?:gpt-6|gpt-5|gpt-4\.1|gpt-4o|o3|o4|codex)/i;
-const DEFAULT_MAX_OUTPUT_TOKENS = 16384;
+const DEFAULT_GPT4O_MAX_OUTPUT_TOKENS = 16384;
+const DEFAULT_MAX_OUTPUT_TOKENS = 32768;
+const DEFAULT_REASONING_MAX_OUTPUT_TOKENS = 65536;
 
 export const CODEX_PREFIX = "codex:";
 export const CODEX_EFFORTS = ["low", "medium", "high", "xhigh"];
@@ -53,20 +57,24 @@ export function codexBaseUrl(): string {
 }
 
 export function isReasoningModel(model: string): boolean {
+  if (/(?:^|-)chat(?:-|$)/i.test(model)) return false;
   return /^(?:gpt-5|gpt-6|o1|o3|o4|codex)/i.test(model) || model.toLowerCase().includes("codex");
 }
 
 export function codexModelEfforts(model: string): string[] {
   if (!isReasoningModel(model)) return ["default"];
   const lower = model.toLowerCase();
+  if (/^(?:gpt-5-pro|o1-pro)(?:-|$)/.test(lower)) return ["high"];
+  if (/^(?:gpt-5\.[2-9]|gpt-6).*?(?:^|-)pro(?:-|$)/.test(lower)) return ["medium", "high", "xhigh"];
+  if (/^o3-pro(?:-|$)/.test(lower)) return ["low", "medium", "high"];
+  if (lower.startsWith("gpt-5.1-codex-max")) return ["low", "medium", "high", "xhigh"];
   if (
     lower.startsWith("gpt-6") ||
     lower.startsWith("gpt-5.2") ||
     lower.startsWith("gpt-5.3") ||
     lower.startsWith("gpt-5.4") ||
     lower.startsWith("gpt-5.5") ||
-    lower.startsWith("gpt-5.6") ||
-    lower.includes("codex")
+    lower.startsWith("gpt-5.6")
   ) {
     return ["low", "medium", "high", "xhigh"];
   }
@@ -270,13 +278,33 @@ export function buildCodexInput(
   return input;
 }
 
-function extractApiError(body: string, fallback: string): string {
+function extractApiErrorDetails(body: string, fallback: string): { message: string; code: string } {
   try {
-    const parsed = JSON.parse(body) as { error?: { message?: string }; message?: string };
-    return parsed.error?.message || parsed.message || body || fallback;
+    const parsed = JSON.parse(body) as { error?: { message?: string; code?: string }; message?: string; code?: string };
+    return {
+      message: parsed.error?.message || parsed.message || body || fallback,
+      code: parsed.error?.code || parsed.code || "",
+    };
   } catch {
-    return body || fallback;
+    return { message: body || fallback, code: "" };
   }
+}
+
+/** Parse an HTTP Retry-After header (seconds or HTTP date) into ms, clamped to 500–30000 ms. */
+export function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const ms = Math.round(Number(trimmed) * 1000);
+    return Number.isFinite(ms) ? Math.min(30_000, Math.max(500, ms)) : undefined;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const delta = dateMs - Date.now();
+    return Math.min(30_000, Math.max(500, delta));
+  }
+  return undefined;
 }
 
 interface ResponsesApiResponse {
@@ -295,13 +323,18 @@ let callSeq = 0;
 export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
   const baseUrl = (opts.baseUrl ?? codexBaseUrl()).replace(/\/+$/, "");
   const reasoning = isReasoningModel(opts.model);
+  const defaultMax = reasoning
+    ? DEFAULT_REASONING_MAX_OUTPUT_TOKENS
+    : /^gpt-4o/i.test(opts.model)
+      ? DEFAULT_GPT4O_MAX_OUTPUT_TOKENS
+      : DEFAULT_MAX_OUTPUT_TOKENS;
   const body: Record<string, unknown> = {
     model: opts.model,
     instructions: opts.system,
     input: opts.input,
     stream: true,
     store: false,
-    max_output_tokens: opts.maxOutputTokens ?? DEFAULT_MAX_OUTPUT_TOKENS,
+    max_output_tokens: opts.maxOutputTokens ?? defaultMax,
   };
   if (opts.tools.length) body.tools = opts.tools;
   if (reasoning) {
@@ -330,12 +363,18 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
 
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "");
-    const msg = extractApiError(text, res.statusText);
+    const { message: msg, code } = extractApiErrorDetails(text, res.statusText);
     if (res.status === 401 || res.status === 403) {
       throw new ProviderError(`Invalid or missing OpenAI API key (${res.status}): ${msg}`, false);
     }
-    if (res.status === 429 || res.status >= 500) {
-      throw new ProviderError(`OpenAI returned HTTP ${res.status}: ${msg}`, true);
+    if (res.status === 429) {
+      if (code === "insufficient_quota" || /insufficient_quota|exceeded your current quota/i.test(msg)) {
+        throw new ProviderError(`OpenAI quota exceeded (429): ${msg}`, false);
+      }
+      throw new ProviderError(`OpenAI returned HTTP 429: ${msg}`, true, parseRetryAfterMs(res.headers.get("retry-after")));
+    }
+    if (res.status >= 500) {
+      throw new ProviderError(`OpenAI returned HTTP ${res.status}: ${msg}`, true, parseRetryAfterMs(res.headers.get("retry-after")));
     }
     throw new ProviderError(`OpenAI returned HTTP ${res.status}: ${msg}`, false);
   }
@@ -417,11 +456,13 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
         flushThinking();
         const parts = Array.isArray(item.content) ? item.content : [];
         let extractedText = "";
+        let extractedRefusal = "";
         for (const p of parts) {
           if (!isRecord(p)) continue;
           if (p.type === "output_text" && typeof p.text === "string") extractedText += p.text;
-          else if (p.type === "refusal" && typeof p.refusal === "string") refusalText += p.refusal;
+          else if (p.type === "refusal" && typeof p.refusal === "string") extractedRefusal += p.refusal;
         }
+        if (!refusalText && extractedRefusal) refusalText = extractedRefusal;
         const finalText = pendingText || extractedText;
         if (!pendingText && extractedText) opts.onText(extractedText);
         if (finalText.trim()) {
@@ -429,6 +470,7 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
           rawItems.push({
             type: "message",
             role: "assistant",
+            ...(typeof item.phase === "string" ? { phase: item.phase } : {}),
             content: [{ type: "output_text", text: finalText }],
           });
         }

@@ -5,10 +5,15 @@
 // them under a single base model lets the viewer show clean names like "Gemini Neon"
 // while the Effort/Thinking selector chooses the underlying variant.
 
-export const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+import { isOrderedEffort, nearestEffort } from "../../shared/effort.js";
+
+export { isOrderedEffort, nearestEffort };
+
+export const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 const EFFORT_SET = new Set<string>(EFFORT_ORDER);
-const EFFORT_SUFFIX_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max|ultra)$/i;
+const EFFORT_SUFFIX_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
+const CLAUDE_RE = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(.+))?$/i;
 const ORCHESTRATOR_RE = /^(?:gemini-(?:[0-9.]+-)?)?(?:pro-)?orchestrator(?:-(.+))?$/i;
 const ELEMENT_RE =
   /^gemini-(?:(?:\d+(?:\.\d+)*)-)?(?:(?:pro|flash|ultra)-)?(hydrogen|helium|lithium|beryllium|boron|carbon|nitrogen|oxygen|fluorine|neon|sodium|magnesium|aluminum|silicon|phosphorus|sulfur|chlorine|argon|potassium|calcium|krypton|xenon|radon)(?:-(.+))?$/i;
@@ -84,6 +89,15 @@ export function formatGeminiLabel(modelId: string): string {
     }
     const head = tier.length ? `Gemini ${version} ${tier.join(" ")}` : `Gemini ${version}`;
     return qual.length ? `${head} (${formatQualifier(qual)})` : head;
+  }
+
+  const claude = CLAUDE_RE.exec(modelId);
+  if (claude) {
+    const version = claude[3] ? `${claude[2]}.${claude[3]}` : claude[2];
+    const head = `Claude ${titleWord(claude[1])} ${version}`;
+    const rest = claude[4];
+    if (!rest) return head;
+    return `${head} (${formatQualifier(rest.split("-").filter(Boolean))})`;
   }
 
   return modelId;
@@ -162,7 +176,7 @@ export function resolveGeminiVariant(
   if (group.variants[effort]) return { model: group.variants[effort], effort };
   if (group.hasBase) return { model: group.id, effort };
   if (group.efforts?.length) {
-    const picked = group.efforts.includes("high") ? "high" : group.efforts.includes("medium") ? "medium" : group.efforts[0];
+    const picked = nearestEffort(group.efforts, effort);
     return { model: group.variants[picked], effort: picked };
   }
   return { model: requestedModel, effort };

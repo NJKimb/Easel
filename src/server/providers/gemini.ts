@@ -14,7 +14,7 @@ import {
   type TurnEvents,
   type TurnRequest,
 } from "./common.js";
-import { formatGeminiLabel, groupGeminiModels, resolveGeminiVariant, type GeminiModelGroup } from "./gemini-models.js";
+import { formatGeminiLabel, groupGeminiModels, resolveGeminiVariant, splitEffortVariant, type GeminiModelGroup } from "./gemini-models.js";
 import {
   buildGeminiContents,
   chatGemini,
@@ -47,6 +47,14 @@ export class GeminiProvider implements Provider {
 
   owns(model: string): boolean {
     return isGeminiModel(model);
+  }
+
+  normalize(model: string, effort?: string): { model: string; effort?: string } {
+    const { base, effort: suffixed } = splitEffortVariant(geminiName(model));
+    if (suffixed && this.groups().some((g) => g.id === base)) {
+      return { model: GEMINI_PREFIX + base, effort: effort ?? suffixed };
+    }
+    return { model, effort };
   }
 
   effortsFor(model: string): readonly string[] | undefined {

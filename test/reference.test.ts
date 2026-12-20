@@ -1,18 +1,28 @@
 import { createCanvas } from "@napi-rs/canvas";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import WebSocket from "ws";
+import { viewerControls } from "../src/server/controls.js";
 import { startHub } from "../src/server/http.js";
 import { PenDriver } from "../src/server/pen.js";
 import { Recorder } from "../src/server/recorder.js";
 import {
   assertSafePublicUrl,
+  fetchReferenceUrl,
+  httpGetPinned,
   isPrivateIp,
+  MAX_REF_BYTES,
   MAX_REF_EDGE,
   normalizeReferenceImage,
+  readImageHeaderDimensions,
   ReferenceStore,
 } from "../src/server/reference.js";
+import type { Runner } from "../src/server/runner.js";
 import { Studio } from "../src/server/studio.js";
 import { runTool, type ToolEnv } from "../src/server/tools.js";
 
@@ -52,6 +62,14 @@ describe("reference image helpers", () => {
       "ff02::1",
       "::ffff:127.0.0.1",
       "::ffff:192.168.0.1",
+      "64:ff9b::7f00:1",
+      "::7f00:1",
+      "2002:7f00:1::",
+      "fec0::1",
+      "198.18.0.1",
+      "192.0.0.1",
+      "192.88.99.1",
+      "2001::1",
     ]) {
       expect(isPrivateIp(ip), ip).toBe(true);
     }
@@ -87,6 +105,134 @@ describe("reference image helpers", () => {
 
     await expect(normalizeReferenceImage(Buffer.alloc(0), "empty.png")).rejects.toThrow(/empty/i);
     await expect(normalizeReferenceImage(Buffer.from("not an image"), "bad.png")).rejects.toThrow(/image/i);
+
+    // Pre-decode header check rejects decompression bombs before calling loadImage
+    const bombPng = Buffer.alloc(32);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bombPng, 0);
+    bombPng.writeUInt32BE(13, 8);
+    bombPng.write("IHDR", 12, "ascii");
+    bombPng.writeUInt32BE(30_000, 16);
+    bombPng.writeUInt32BE(30_000, 20);
+    expect(readImageHeaderDimensions(bombPng)).toEqual({ width: 30_000, height: 30_000 });
+    await expect(normalizeReferenceImage(bombPng, "bomb.png")).rejects.toThrow(/dimensions/i);
+
+    // 64 MP smartphone photo (9248×6936 = 64.1M px) is allowed by MAX_PIXELS
+    const phone64Mp = Buffer.alloc(32);
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(phone64Mp, 0);
+    phone64Mp.writeUInt32BE(13, 8);
+    phone64Mp.write("IHDR", 12, "ascii");
+    phone64Mp.writeUInt32BE(9248, 16);
+    phone64Mp.writeUInt32BE(6936, 20);
+    expect(readImageHeaderDimensions(phone64Mp)).toEqual({ width: 9248, height: 6936 });
+  });
+
+  it("httpGetPinned pins lookup to validated addresses and preserves the Host header", async () => {
+    let seenHost = "";
+    const server = createServer((req, res) => {
+      seenHost = req.headers.host ?? "";
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("pinned-ok");
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    closes.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as AddressInfo).port;
+
+    const res = await httpGetPinned(
+      {
+        url: new URL(`http://fake-host.example:${port}/img.png`),
+        addresses: [{ address: "127.0.0.1", family: 4 }],
+      },
+      AbortSignal.timeout(5000),
+    );
+    const chunks: Buffer[] = [];
+    for await (const c of res.body) chunks.push(Buffer.from(c));
+    expect(res.status).toBe(200);
+    expect(seenHost).toBe(`fake-host.example:${port}`);
+    expect(Buffer.concat(chunks).toString("utf8")).toBe("pinned-ok");
+  });
+
+  it("fetchReferenceUrl blocks private redirects, HTML pages, oversized streams, and timeouts", async () => {
+    const pngBytes = makePngBuffer(64, 48, 1);
+    const makeRes = (status: number, headers: Record<string, string>, body: Buffer) => ({
+      status,
+      headers,
+      body: Readable.from([body]),
+      destroy: () => {},
+    });
+
+    const ok = await fetchReferenceUrl("https://93.184.216.34/pic.png", 5000, async () =>
+      makeRes(200, { "content-type": "image/png" }, pngBytes),
+    );
+    expect(ok.image.width).toBe(64);
+    expect(ok.label).toBe("pic.png");
+
+    await expect(
+      fetchReferenceUrl("https://93.184.216.34/redir", 5000, async () =>
+        makeRes(302, { location: "http://127.0.0.1/secret.png" }, Buffer.alloc(0)),
+      ),
+    ).rejects.toThrow(/local|private/i);
+
+    await expect(
+      fetchReferenceUrl("https://93.184.216.34/page", 5000, async () =>
+        makeRes(200, { "content-type": "text/html; charset=utf-8" }, Buffer.from("<html></html>")),
+      ),
+    ).rejects.toThrow(/web page/i);
+
+    await expect(
+      fetchReferenceUrl("https://93.184.216.34/huge.png", 5000, async () => ({
+        status: 200,
+        headers: { "content-type": "image/png" },
+        body: Readable.from([Buffer.alloc(MAX_REF_BYTES + 1)]),
+        destroy: () => {},
+      })),
+    ).rejects.toThrow(/too large/i);
+
+    await expect(
+      fetchReferenceUrl("https://93.184.216.34/slow.png", 30, async (_target, signal) => {
+        await new Promise((_, reject) => {
+          signal.addEventListener("abort", () => reject(new Error("timed out")), { once: true });
+        });
+        throw new Error("unreachable");
+      }),
+    ).rejects.toThrow(/timed out/i);
+  });
+
+  it("viewerControls rejects expired reference IDs and defaults prompt when only a reference is sent", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easel-ref-ctrl-"));
+    temps.push(dir);
+    const studio = new Studio({ width: 300, height: 200, paper: "#fbf8f1" }, "runner", { maxMarks: 50, maxTurns: 10 });
+    const recorder = new Recorder(studio, dir);
+    const references = new ReferenceStore();
+    const beginCalls: { prompt: string; hasRef: boolean }[] = [];
+    const fakeRunner = {
+      halt: () => {},
+      resolve: (m?: string, e?: string) => ({ model: m ?? "claude-opus-5-5", effort: e ?? "high" }),
+      begin: (prompt: string, _m?: string, _e?: string, ref?: unknown) => {
+        beginCalls.push({ prompt, hasRef: Boolean(ref) });
+      },
+      nudge: () => {},
+      resume: () => {},
+    } as unknown as Runner;
+
+    const handle = viewerControls({
+      studio,
+      recorder,
+      references,
+      runner: fakeRunner,
+      sheet: { width: 300, height: 200, paper: "#fbf8f1" },
+    });
+
+    // Expired reference ID reports an error without starting
+    handle({ type: "start", prompt: "a cat", referenceId: "deadbeef" });
+    expect(beginCalls).toHaveLength(0);
+    expect(studio.feed.some((f) => f.kind === "error" && /expired/i.test(f.text))).toBe(true);
+
+    // Valid reference with empty prompt defaults prompt and attaches image to feed
+    const stored = references.put(await normalizeReferenceImage(makePngBuffer(32, 32, 1), "sketch.png"));
+    handle({ type: "start", prompt: "   ", referenceId: stored.id });
+    expect(beginCalls).toEqual([{ prompt: "Draw the reference image", hasRef: true }]);
+    expect(studio.feed.some((f) => f.kind === "prompt" && f.text === "Draw the reference image" && Boolean(f.image))).toBe(true);
+    recorder.end();
   });
 
   it("evicts the oldest entry when ReferenceStore reaches capacity", () => {
@@ -166,29 +312,80 @@ describe("reference image helpers", () => {
     expect(fetchedBack.status).toBe(200);
     expect(fetchedBack.headers.get("content-type")).toBe("image/jpeg");
 
-    // Mocked public URL fetch (using public IP literal to skip real DNS)
-    const pngBytes = makePngBuffer(64, 48, 1);
-    const realFetch = globalThis.fetch;
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-        const target = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (target === "https://93.184.216.34/pic.png") {
-          return new Response(new Uint8Array(pngBytes), { status: 200, headers: { "content-type": "image/png" } });
-        }
-        return realFetch(input, init);
-      }),
-    );
-
-    const urlRes = await fetch(`${hub.url}/api/reference`, {
+    // Private URL rejected through HTTP endpoint
+    const badUrl = await fetch(`${hub.url}/api/reference`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: "https://93.184.216.34/pic.png" }),
+      body: JSON.stringify({ url: "http://127.0.0.1/secret.png" }),
     });
-    expect(urlRes.status).toBe(200);
-    const urlBody = (await urlRes.json()) as { width: number; height: number; label: string };
-    expect(urlBody.width).toBe(64);
-    expect(urlBody.height).toBe(48);
-    expect(urlBody.label).toBe("pic.png");
+    expect(badUrl.status).toBe(400);
+  });
+
+  it("sends explicit start_reply messages over WebSocket for valid, expired-ref, and oversized prompts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easel-ws-start-"));
+    temps.push(dir);
+    const viewerDir = mkdtempSync(join(tmpdir(), "easel-ws-viewer-"));
+    temps.push(viewerDir);
+    const studio = new Studio({ width: 300, height: 200, paper: "#fbf8f1" }, "runner", { maxMarks: 50, maxTurns: 10 });
+    const recorder = new Recorder(studio, dir);
+    const references = new ReferenceStore();
+    const fakeRunner = {
+      halt: () => {},
+      resolve: (m?: string, e?: string) => ({ model: m ?? "claude-opus-5-5", effort: e ?? "high" }),
+      begin: () => {},
+      nudge: () => {},
+      resume: () => {},
+    } as unknown as Runner;
+
+    const hub = await startHub(studio, {
+      host: "127.0.0.1",
+      port: 0,
+      viewerDir,
+      recorder,
+      references,
+      runnerChoices: () => null,
+      onClientMessage: viewerControls({
+        studio,
+        recorder,
+        references,
+        runner: fakeRunner,
+        sheet: { width: 300, height: 200, paper: "#fbf8f1" },
+      }),
+    });
+    closes.push(() => hub.close());
+
+    const ws = new WebSocket(`${hub.url.replace("http://", "ws://")}/ws`);
+    closes.push(async () => {
+      ws.close();
+    });
+    const replies: { type: string; requestId?: string; ok?: boolean; error?: string }[] = [];
+    await new Promise<void>((resolve) => {
+      ws.on("message", (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (msg.type === "hello") resolve();
+        if (msg.type === "start_reply") replies.push(msg);
+      });
+    });
+
+    const sendAndWait = async (payload: Record<string, unknown>, count: number) => {
+      ws.send(JSON.stringify(payload));
+      await new Promise<void>((resolve) => {
+        const check = () => (replies.length >= count ? resolve() : setTimeout(check, 10));
+        check();
+      });
+      return replies[count - 1];
+    };
+
+    const tooLong = await sendAndWait({ type: "start", requestId: "r1", prompt: "a".repeat(4001) }, 1);
+    expect(tooLong).toEqual({ type: "start_reply", requestId: "r1", ok: false, error: "Prompt is too long (maximum 4,000 characters)." });
+
+    const expired = await sendAndWait({ type: "start", requestId: "r2", prompt: "cat", referenceId: "deadbeef" }, 2);
+    expect(expired.ok).toBe(false);
+    expect(expired.requestId).toBe("r2");
+    expect(expired.error).toMatch(/expired/i);
+
+    const ok = await sendAndWait({ type: "start", requestId: "r3", prompt: "cat" }, 3);
+    expect(ok).toEqual({ type: "start_reply", requestId: "r3", ok: true });
+    recorder.end();
   });
 });

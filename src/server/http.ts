@@ -23,7 +23,7 @@ export interface HubOptions {
   beforeHello?: () => Promise<void>;
   /** Optional local-only Streamable HTTP MCP handler mounted at /mcp. */
   mcpHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
-  onClientMessage: (msg: ClientMsg) => void;
+  onClientMessage: (msg: ClientMsg) => { ok: boolean; error?: string } | void;
 }
 
 export interface Hub {
@@ -74,13 +74,28 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     // listen first: a message sent while the model list is refreshed must not be lost
     let closed = false;
     ws.on("message", (raw) => {
-      let msg: ClientMsg;
+      let parsed: unknown;
       try {
-        msg = JSON.parse(String(raw));
+        parsed = JSON.parse(String(raw));
       } catch {
         return;
       }
-      if (isClientMsg(msg)) opts.onClientMessage(msg);
+      if (isClientMsg(parsed)) {
+        const res = opts.onClientMessage(parsed);
+        if (parsed.type === "start" && res) {
+          send(ws, { type: "start_reply", requestId: parsed.requestId, ...res });
+        }
+        return;
+      }
+      if (parsed && typeof parsed === "object" && (parsed as Record<string, unknown>).type === "start") {
+        const o = parsed as Record<string, unknown>;
+        const requestId = isValidRequestId(o.requestId) ? o.requestId : undefined;
+        const error =
+          typeof o.prompt === "string" && o.prompt.length > 4000
+            ? "Prompt is too long (maximum 4,000 characters)."
+            : "Invalid start request.";
+        send(ws, { type: "start_reply", requestId, ok: false, error });
+      }
     });
     ws.on("close", () => {
       closed = true;
@@ -138,6 +153,9 @@ function hello(studio: Studio, runner: RunnerChoices | null): ServerMsg {
   };
 }
 
+const isValidRequestId = (v: unknown): v is string =>
+  typeof v === "string" && v.length <= 64 && /^[a-zA-Z0-9_-]+$/.test(v);
+
 function isClientMsg(m: unknown): m is ClientMsg {
   if (!m || typeof m !== "object") return false;
   const o = m as Record<string, unknown>;
@@ -146,6 +164,7 @@ function isClientMsg(m: unknown): m is ClientMsg {
       return (
         typeof o.prompt === "string" &&
         o.prompt.length <= 4000 &&
+        (o.requestId === undefined || isValidRequestId(o.requestId)) &&
         (["model", "effort", "canvas", "paper"] as const).every((k) => o[k] === undefined || (typeof o[k] === "string" && (o[k] as string).length <= 200)) &&
         (o.referenceId === undefined || (typeof o.referenceId === "string" && o.referenceId.length <= 100 && /^[a-f0-9]+$/i.test(o.referenceId)))
       );

@@ -7,6 +7,7 @@
 
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import type { ModelChoice, ProviderId, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
+import { chooseEffort } from "../../shared/effort.js";
 import { TOOLS } from "../tools.js";
 import { jsonSchema } from "../validate.js";
 import type { VisionImage } from "../vision.js";
@@ -124,6 +125,8 @@ export interface Provider {
   readonly defaultEffort: string;
   /** Whether a model id belongs to this provider. */
   owns(model: string): boolean;
+  /** Normalize a legacy or effort-suffixed model ID into its canonical base model and effort. */
+  normalize?(model: string, effort?: string): { model: string; effort?: string };
   /** Effort levels for a specific model, when they differ from the provider's list. */
   effortsFor?(model: string): readonly string[] | undefined;
   /** Look for newly available models. Cheap; called whenever a viewer connects. */
@@ -141,6 +144,8 @@ export class ProviderError extends Error {
     message: string,
     /** True when asking again may well work (rate limit, server error, broken stream). */
     readonly retryable = false,
+    /** Optional delay requested by the server (e.g. HTTP Retry-After) before retrying. */
+    readonly retryAfterMs?: number,
   ) {
     super(message);
   }
@@ -179,9 +184,7 @@ export async function* streamLines(body: ReadableStream<Uint8Array>): AsyncGener
 
 const trimCr = (line: string) => (line.endsWith("\r") ? line.slice(0, -1) : line);
 
-/** Pick `wanted` if this provider takes it, else `fallback` if it does, else the provider's default. */
+/** Pick `wanted` (or nearest lower ordered effort) if compatible, else `fallback`, else the provider's default. */
 export function pickEffort(p: Pick<Provider, "efforts" | "defaultEffort">, wanted: string | undefined, fallback?: string): string {
-  if (wanted && p.efforts.includes(wanted)) return wanted;
-  if (fallback && p.efforts.includes(fallback)) return fallback;
-  return p.defaultEffort;
+  return chooseEffort(p.efforts, p.defaultEffort, wanted, fallback);
 }

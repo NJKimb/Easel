@@ -134,10 +134,11 @@ export type ServerMsg =
   | { type: "feed_append"; id: number; text: string }
   | { type: "status"; status: Status }
   | { type: "speed"; speed: number }
-  | { type: "finished"; title: string; statement: string | null };
+  | { type: "finished"; title: string; statement: string | null }
+  | { type: "start_reply"; requestId?: string; ok: boolean; error?: string };
 
 export type ClientMsg =
-  | { type: "start"; prompt: string; model?: string; effort?: string; canvas?: string; paper?: string; referenceId?: string }
+  | { type: "start"; requestId?: string; prompt: string; model?: string; effort?: string; canvas?: string; paper?: string; referenceId?: string }
   | { type: "nudge"; text: string }
   | { type: "control"; action: "pause" | "resume" | "stop" }
   | { type: "speed"; speed: number };

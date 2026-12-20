@@ -53,6 +53,8 @@ export class Runner {
   /** agent sessions: whether the agent has been given the request, and whether it signed the piece */
   private agentStarted = false;
   private agentFinished = false;
+  /** turn sessions: whether the artist already called finish successfully */
+  private turnFinished = false;
   model: string;
   effort: string;
 
@@ -118,8 +120,7 @@ export class Runner {
 
   /** The model and effort a drawing asking for these would get. */
   resolve(model?: string, effort?: string): { model: string; effort: string } {
-    const m = this.providers.resolveModel(model, this.cfg.model);
-    return { model: m, effort: this.providers.resolveEffort(m, effort, this.cfg.effort) };
+    return this.providers.normalize(model, effort, this.cfg.model, this.cfg.effort);
   }
 
   /** Begin a new drawing. The studio must already be reset for it. */
@@ -131,6 +132,7 @@ export class Runner {
     this.idleTurns = 0;
     this.agentStarted = false;
     this.agentFinished = false;
+    this.turnFinished = false;
     this.prompt = prompt;
     this.reference = reference ?? null;
     this.studio.setReference(this.reference);
@@ -224,7 +226,7 @@ export class Runner {
         }
 
         const toolUses = message.content.filter((b) => b.type === "tool_use");
-        const canAutoContinue = this.idleTurns < session.autoContinue;
+        const canAutoContinue = !this.turnFinished && this.idleTurns < session.autoContinue;
         if (message.stopReason === "max_tokens" && !toolUses.length && canAutoContinue) {
           // a local model ran away (usually a tool call that never closed): drop it and ask again
           this.idleTurns++;
@@ -273,6 +275,7 @@ export class Runner {
           this.pending.push({ type: "text", text: "You have used your turns for this session. Finish the piece now and call finish." });
         }
         if (finished) {
+          this.turnFinished = true;
           st.setStatus({ state: "done" });
           break; // the results stay pending, so a later nudge continues the conversation
         }
@@ -383,7 +386,10 @@ export class Runner {
           st.setStatus({ state: "error" });
           return null;
         }
+        const delayMs = err instanceof ProviderError && err.retryAfterMs ? err.retryAfterMs : 1000 * (attempt + 1);
         st.addFeed("system", `That reply failed (${(err as Error).message}); asking again.`);
+        await sleepAbortable(delayMs, signal);
+        if (st.stopped || !this.active || signal.aborted) return null;
       }
     }
   }
@@ -453,6 +459,21 @@ export class Runner {
   private showToolUse(name: string): void {
     this.studio.setStatus({ state: name.includes("look") ? "looking" : "drawing" });
   }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 function toResultBlock(id: string, r: ToolResult): BetaToolResultBlockParam {

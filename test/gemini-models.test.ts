@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { chooseEffort } from "../src/shared/effort.js";
 import { GeminiProvider } from "../src/server/providers/gemini.js";
 import {
   formatGeminiLabel,
@@ -39,7 +40,8 @@ describe("gemini model naming and effort grouping", () => {
     expect(formatGeminiLabel("gemini-3.8-flash")).toBe("Gemini 3.8 Flash");
     expect(formatGeminiLabel("gemini-3.1-pro-preview")).toBe("Gemini 3.1 Pro (Preview)");
     expect(formatGeminiLabel("gemini-2.5-pro-preview-06-05")).toBe("Gemini 2.5 Pro (Preview 06-05)");
-    expect(formatGeminiLabel("claude-sonnet-5-5")).toBe("claude-sonnet-5-5");
+    expect(formatGeminiLabel("claude-sonnet-5-5")).toBe("Claude Sonnet 5.5");
+    expect(formatGeminiLabel("custom-model-1")).toBe("custom-model-1");
   });
 
   it("groups effort variants, keeps auto first, and disambiguates label collisions", () => {
@@ -108,6 +110,21 @@ describe("gemini model naming and effort grouping", () => {
     });
   });
 
+  it("keeps ultra as a tier, formats Claude labels, and picks nearest lower effort", () => {
+    expect(splitEffortVariant("gemini-4-ultra")).toEqual({ base: "gemini-4-ultra", effort: null });
+    expect(formatGeminiLabel("gemini-4-ultra")).toBe("Gemini 4 Ultra");
+    expect(formatGeminiLabel("claude-opus-5-5")).toBe("Claude Opus 5.5");
+    expect(formatGeminiLabel("claude-sonnet-5-5")).toBe("Claude Sonnet 5.5");
+    expect(formatGeminiLabel("claude-fable-5-2")).toBe("Claude Fable 5.2");
+    expect(formatGeminiLabel("claude-haiku-5-5")).toBe("Claude Haiku 5.5");
+
+    const groups = groupGeminiModels(["gemini-4-argon-low", "gemini-4-argon-medium"]);
+    expect(resolveGeminiVariant(groups, "gemini-4-argon", "xhigh")).toEqual({
+      model: "gemini-4-argon-medium",
+      effort: "medium",
+    });
+  });
+
   it("exposes grouped clean models in AntigravityProvider, GeminiProvider, and Providers.resolveEffort", async () => {
     const agy = new AntigravityProvider();
     (agy as unknown as { status: { installed: boolean; signedIn: boolean; models: string[] } }).status = {
@@ -146,7 +163,31 @@ describe("gemini model naming and effort grouping", () => {
       signedIn: true,
       models: ["gemini-4-argon-low", "gemini-4-argon-medium"],
     };
-    expect(providers.resolveEffort("antigravity:gemini-4-argon", "xhigh", "high")).toBe("low");
+    expect(providers.resolveEffort("antigravity:gemini-4-argon", "xhigh", "high")).toBe("medium");
     expect(providers.resolveEffort("antigravity:gemini-4-argon", "medium", "high")).toBe("medium");
+
+    // H4: suffixed default model is normalized to base model + effort so viewer keeps it selected
+    (innerAgy as unknown as { status: { installed: boolean; signedIn: boolean; models: string[] } }).status = {
+      installed: true,
+      signedIn: true,
+      models: ["gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-neon-xhigh"],
+    };
+    expect(providers.normalize("antigravity:gemini-4-neon-xhigh", undefined, "claude-opus-5-5", "high")).toEqual({
+      model: "antigravity:gemini-4-neon",
+      effort: "xhigh",
+    });
+    const choices = providers.choices("antigravity:gemini-4-neon-xhigh", "high");
+    expect(choices.defaultModel).toBe("antigravity:gemini-4-neon");
+    expect(choices.defaultEffort).toBe("high");
+    expect(choices.models.some((m) => m.id === choices.defaultModel)).toBe(true);
+
+    // N4: undiscovered suffixed model is left untouched instead of stripping suffix
+    expect(providers.normalize("antigravity:gemini-9-xenon-high", undefined, "claude-opus-5-5", "high")).toEqual({
+      model: "antigravity:gemini-9-xenon-high",
+      effort: "high",
+    });
+
+    // N7: viewer and server share chooseEffort (picks nearest lower ordered effort)
+    expect(chooseEffort(["low", "medium"], "low", "high", "high")).toBe("medium");
   });
 });

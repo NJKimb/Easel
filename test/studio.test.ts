@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { PenDriver } from "../src/server/pen.js";
+import { Providers } from "../src/server/providers/index.js";
+import { Runner } from "../src/server/runner.js";
 import { Studio } from "../src/server/studio.js";
 import { runTool, TOOLS, type ToolEnv, type ToolResult } from "../src/server/tools.js";
 import { jsonSchema } from "../src/server/validate.js";
@@ -144,5 +146,55 @@ describe("studio + tools", () => {
       expect(js.type).toBe("object");
     }
     expect(createCanvas).toBeTypeOf("function");
+  });
+
+  it("does not auto-continue with 'Keep drawing' after a piece is finished", async () => {
+    const { studio, pen, env } = setup();
+    env.critique = false;
+    const turnCalls: string[] = [];
+    const fakeSession = {
+      kind: "turns" as const,
+      who: "Fake",
+      autoContinue: 1,
+      turn: async (req: { messages: { role: string; content: unknown }[] }) => {
+        const idx = turnCalls.length;
+        turnCalls.push(JSON.stringify(req.messages));
+        if (idx === 0) {
+          return {
+            content: [{ type: "tool_use" as const, id: "f1", name: "finish", input: { title: "Done" } }],
+            stopReason: "tool_use",
+            usage: {},
+          };
+        }
+        return {
+          content: [{ type: "text" as const, text: "Glad you like it!" }],
+          stopReason: "end_turn",
+          usage: {},
+        };
+      },
+      critique: async () => ({ text: null, usage: {} }),
+    };
+    const providers = {
+      resolveModel: () => "fake",
+      resolveEffort: () => "high",
+      normalize: () => ({ model: "fake", effort: "high" }),
+      for: () => ({ open: () => fakeSession }),
+    } as unknown as Providers;
+    const runner = new Runner(studio, pen, env, providers, { model: "fake", effort: "high", maxTurns: 10, liveInk: false });
+    runner.begin("draw a dot");
+    await new Promise<void>((resolve) => {
+      const check = () => (studio.status.state === "done" ? resolve() : setTimeout(check, 10));
+      check();
+    });
+    expect(turnCalls).toHaveLength(1);
+    runner.nudge("looks great!");
+    await new Promise<void>((resolve) => {
+      const check = () => (turnCalls.length >= 2 && studio.status.state === "waiting" ? resolve() : setTimeout(check, 10));
+      check();
+    });
+    // Wait briefly to confirm no extra auto-continue turn fires
+    await new Promise((r) => setTimeout(r, 50));
+    expect(turnCalls).toHaveLength(2);
+    expect(turnCalls.every((m) => !m.includes("Keep drawing"))).toBe(true);
   });
 });

@@ -76,6 +76,7 @@ If the finished call turns out different from what streamed in, or the turn fail
 - **Only Easel's tools.**
   - Claude, Gemini API and Ollama models get no tools but Easel's: no code, no shell.
   - The Google AI Pro CLIs are agents with tools of their own. Gemini CLI runs with its shell, file and web tools turned off. Antigravity's own tools stay on; its rules tell it to use only Easel's.
+  - Codex CLI runs in a read-only sandbox with shell, file, app, browser, and image-generation features disabled. Because current Codex models call MCP tools through a JS `exec` runner (`code_mode_only`), Easel adds a rule instructing it to make one hand-crafted Easel call per `exec` without loops or generated coordinates (prompt-enforced only).
 - **Gesture limits.** At most 16 strokes per `draw`, 48 waypoints per stroke, coordinates on the paper, and a mark budget per session.
 - **Real time.** The pen runs on a real clock, and `draw` returns only after the strokes have played, so flooding the canvas gains nothing.
 - **A read-only viewer.** The browser can only send viewer controls, never marks. The viewer binds to 127.0.0.1 and refuses other origins.

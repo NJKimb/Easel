@@ -34,12 +34,12 @@ Good to know:
    npm install -g @openai/codex
    codex login
    ```
-   (It also accepts `OPENAI_API_KEY`.)
+   (It also accepts `CODEX_API_KEY`; `OPENAI_API_KEY` is used only by **Codex / OpenAI API** below.)
 2. In the viewer, pick a model under **Codex (CLI)**. **Effort** sets the reasoning effort (`low` to `max`, depending on the model).
 
 To make it the default: `npm run serve -- --model codex-cli:auto`.
 
-How it works: Easel runs `codex exec --json` in an empty temporary folder with `--ignore-user-config`, disabling shell/app/browser/image-generation tools and connecting only to Easel's local bearer-protected MCP endpoint (`/mcp`).
+How it works: Easel runs `codex exec --json` in an empty temporary folder with `--ignore-user-config`, disabling shell/app/browser/image-generation tools and connecting only to Easel's local bearer-protected MCP endpoint (`/mcp`). Because current Codex models reach MCP tools through a JS `exec` runner (`code_mode_only`), Easel instructs the model to make one hand-crafted Easel call per `exec` without loops or generated coordinates.
 
 ## Codex / OpenAI API
 

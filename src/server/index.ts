@@ -107,7 +107,7 @@ const { values: opt } = parseArgs({
     "max-marks": { type: "string", default: "1500" },
     "max-turns": { type: "string", default: "160" },
     model: { type: "string", default: DEFAULT_MODEL },
-    effort: { type: "string", default: DEFAULT_EFFORT },
+    effort: { type: "string" },
     "ollama-url": { type: "string" },
     "ollama-context": { type: "string", default: "16384" },
     "image-format": { type: "string" },
@@ -140,10 +140,10 @@ if (mode === "runner") {
   const providers = new Providers({
     ollama: { url: ollamaUrl(opt["ollama-url"] ?? process.env.OLLAMA_HOST), context: Math.max(4096, positiveInt(opt["ollama-context"], 16384)) },
   });
-  const model = providers.resolveModel(opt.model, DEFAULT_MODEL);
+  const initial = providers.normalize(opt.model, opt.effort, DEFAULT_MODEL, DEFAULT_EFFORT);
   runner = new Runner(studio, pen, env, providers, {
-    model,
-    effort: providers.resolveEffort(model, opt.effort),
+    model: initial.model,
+    effort: initial.effort,
     maxTurns,
     liveInk: !opt["no-live-ink"],
   });

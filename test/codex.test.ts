@@ -1,6 +1,10 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexProvider } from "../src/server/providers/codex.js";
+import { CodexCliProvider } from "../src/server/providers/codex-cli.js";
 import {
   buildCodexInput,
   chatCodex,
@@ -10,9 +14,11 @@ import {
   discoverCodex,
   isCodexModel,
   isReasoningModel,
+  parseRetryAfterMs,
   toCodexTools,
   type CodexInputItem,
 } from "../src/server/providers/codex-api.js";
+import * as codexCliApi from "../src/server/providers/codex-cli-api.js";
 import {
   buildCodexExecArgs,
   CODEX_CLI_FALLBACK_MODELS,
@@ -20,6 +26,7 @@ import {
   isCodexCliModel,
   parseCodexModelsJson,
   parseCodexStreamLine,
+  runCodexCli,
 } from "../src/server/providers/codex-cli-api.js";
 
 function sseResponse(events: Record<string, unknown>[], status = 200): Response {
@@ -51,9 +58,17 @@ describe("codex Responses API helpers", () => {
     expect(isReasoningModel("gpt-6-astra")).toBe(true);
     expect(isReasoningModel("o3")).toBe(true);
     expect(isReasoningModel("gpt-4.1")).toBe(false);
+    expect(isReasoningModel("gpt-5-chat-latest")).toBe(false);
 
     expect(codexModelEfforts("gpt-5.4")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(codexModelEfforts("gpt-5.3-codex")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(codexModelEfforts("gpt-5-codex")).toEqual(["low", "medium", "high"]);
+    expect(codexModelEfforts("gpt-5.1-codex")).toEqual(["low", "medium", "high"]);
+    expect(codexModelEfforts("gpt-5.1-codex-max")).toEqual(["low", "medium", "high", "xhigh"]);
+    expect(codexModelEfforts("gpt-5-pro")).toEqual(["high"]);
+    expect(codexModelEfforts("gpt-5.2-pro")).toEqual(["medium", "high", "xhigh"]);
+    expect(codexModelEfforts("o3-pro")).toEqual(["low", "medium", "high"]);
+    expect(codexModelEfforts("gpt-5-chat-latest")).toEqual(["default"]);
     expect(codexModelEfforts("o3")).toEqual(["low", "medium", "high"]);
     expect(codexModelEfforts("gpt-4.1")).toEqual(["default"]);
   });
@@ -322,6 +337,155 @@ describe("codex Responses API helpers", () => {
     expect(msg.content[0].image_url).toBe("data:image/jpeg;base64,REFDATA");
     expect(msg.content[1].image_url).toBe("data:image/png;base64,CANVASDATA");
   });
+
+  it("handles non-doubled refusals, preserves assistant phase, classifies 429s, and sets higher output limits", async () => {
+    let sentBody: Record<string, unknown> | null = null;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        sentBody = JSON.parse(String(init?.body));
+        return sseResponse([
+          { type: "response.refusal.delta", delta: "I can't help." },
+          {
+            type: "response.output_item.done",
+            item: {
+              type: "message",
+              phase: "commentary",
+              content: [
+                { type: "output_text", text: "Note" },
+                { type: "refusal", refusal: "I can't help." },
+              ],
+            },
+          },
+          { type: "response.completed", response: { status: "completed" } },
+        ]);
+      }),
+    );
+
+    const turn = await chatCodex({
+      apiKey: "sk-test",
+      model: "gpt-5.4",
+      system: "sys",
+      input: [],
+      tools: [],
+      signal: new AbortController().signal,
+      onThinking: () => {},
+      onText: () => {},
+      onBlockStart: () => {},
+      onBlockDone: () => {},
+    });
+    expect(sentBody!.max_output_tokens).toBe(65536);
+    expect(turn.stopReason).toBe("refusal");
+    expect(turn.explanation).toBe("I can't help.");
+    expect(turn.rawItems[0]).toMatchObject({ type: "message", phase: "commentary" });
+
+    // insufficient_quota 429 is non-retryable
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ error: { code: "insufficient_quota", message: "Quota exceeded" } }), { status: 429 }),
+      ),
+    );
+    await expect(
+      chatCodex({
+        apiKey: "sk-test",
+        model: "gpt-5.4",
+        system: "sys",
+        input: [],
+        tools: [],
+        signal: new AbortController().signal,
+        onThinking: () => {},
+        onText: () => {},
+        onBlockStart: () => {},
+        onBlockDone: () => {},
+      }),
+    ).rejects.toMatchObject({ retryable: false });
+
+    // Transient 429 passes Retry-After ms
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Slow down" } }), {
+          status: 429,
+          headers: { "retry-after": "3" },
+        }),
+      ),
+    );
+    await expect(
+      chatCodex({
+        apiKey: "sk-test",
+        model: "gpt-5.4",
+        system: "sys",
+        input: [],
+        tools: [],
+        signal: new AbortController().signal,
+        onThinking: () => {},
+        onText: () => {},
+        onBlockStart: () => {},
+        onBlockDone: () => {},
+      }),
+    ).rejects.toMatchObject({ retryable: true, retryAfterMs: 3000 });
+
+    expect(parseRetryAfterMs("0")).toBe(500);
+    expect(parseRetryAfterMs("999")).toBe(30_000);
+
+    const session = new CodexProvider().open("codex:gpt-5.4", "high");
+    expect(session.kind).toBe("turns");
+    if (session.kind === "turns") expect(session.autoContinue).toBe(1);
+  });
+
+  it("uses high effort for gpt-5-pro critiques and caps gpt-4o output tokens at 16384", async () => {
+    process.env.OPENAI_API_KEY = "sk-test";
+    const bodies: Record<string, unknown>[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return sseResponse([
+          { type: "response.output_text.delta", delta: "Ok" },
+          { type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 2 } } },
+        ]);
+      }),
+    );
+
+    const proSession = new CodexProvider().open("codex:gpt-5-pro", "high");
+    if (proSession.kind !== "turns") throw new Error("expected turns");
+    await proSession.critique({
+      system: "critic",
+      text: "check",
+      image: { data: "IMG", mediaType: "image/png", width: 10, height: 10 },
+      signal: new AbortController().signal,
+    });
+    expect((bodies[0].reasoning as Record<string, unknown>).effort).toBe("high");
+
+    await chatCodex({
+      apiKey: "sk-test",
+      model: "gpt-4o",
+      system: "sys",
+      input: [],
+      tools: [],
+      signal: new AbortController().signal,
+      onThinking: () => {},
+      onText: () => {},
+      onBlockStart: () => {},
+      onBlockDone: () => {},
+    });
+    expect(bodies[1].max_output_tokens).toBe(16384);
+
+    await chatCodex({
+      apiKey: "sk-test",
+      model: "gpt-4.1",
+      system: "sys",
+      input: [],
+      tools: [],
+      signal: new AbortController().signal,
+      onThinking: () => {},
+      onText: () => {},
+      onBlockStart: () => {},
+      onBlockDone: () => {},
+    });
+    expect(bodies[2].max_output_tokens).toBe(32768);
+  });
 });
 
 describe("codex CLI helpers", () => {
@@ -366,8 +530,9 @@ describe("codex CLI helpers", () => {
       error: "bad tool",
     });
     expect(parseCodexStreamLine('{"type":"turn.failed","error":{"message":"rate limited"}}')).toEqual({
-      error: "rate limited",
+      terminalError: "rate limited",
     });
+    expect(parseCodexStreamLine('{"type":"error","message":"Reconnecting... 2/5"}')).toBeNull();
     expect(
       parseCodexStreamLine('{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":300,"output_tokens":75}}'),
     ).toEqual({
@@ -384,7 +549,9 @@ describe("codex CLI helpers", () => {
       refFile: "reference.jpg",
     });
     expect(execArgs[0]).toBe("exec");
-    expect(execArgs.slice(-3)).toEqual(["-i", "reference.jpg", "-"]);
+    expect(execArgs[1]).toBe("--image=reference.jpg");
+    expect(execArgs[execArgs.length - 1]).toBe("-");
+    expect(execArgs).toContain("mcp_servers.easel.tool_timeout_sec=86400");
     expect(execArgs).toContain("--ignore-user-config");
     expect(execArgs).toContain("mcp_servers.easel.url=http://127.0.0.1:4777/mcp");
     expect(execArgs).toContain("mcp_servers.easel.default_tools_approval_mode=approve");
@@ -411,5 +578,144 @@ describe("codex CLI helpers", () => {
     expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "bad model", effort: "high" })).toThrow();
     expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "auto", effort: "high", resumeId: "a;b" })).toThrow();
     expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "auto", effort: "high", refFile: "../secret.png" })).toThrow();
+  });
+
+  it("runs runCodexCli with a stub process: prefers lastError, suppresses reconnect/duplicate noise, survives early stdin EOF, and aborts cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easel-codex-stub-"));
+    try {
+      const failStub = join(dir, "fail-stub.mjs");
+      writeFileSync(
+        failStub,
+        [
+          'process.stderr.write("Reading prompt from stdin...\\n");',
+          'console.log(JSON.stringify({ type: "thread.started", thread_id: "thr-stub" }));',
+          'console.log(JSON.stringify({ type: "error", message: "Reconnecting... 1/5" }));',
+          'console.log(JSON.stringify({ type: "error", message: "Upstream failed" }));',
+          'console.log(JSON.stringify({ type: "turn.failed", error: { message: "Upstream failed" } }));',
+          "process.exit(1);",
+        ].join("\n"),
+      );
+      const errors: string[] = [];
+      const res = await runCodexCli({
+        model: "auto",
+        effort: "default",
+        prompt: "x".repeat(70_000),
+        systemRules: "rules",
+        mcpUrl: "http://127.0.0.1:4777/mcp",
+        mcpToken: "tok",
+        command: process.execPath,
+        commandArgsPrefix: [failStub],
+        useShell: false,
+        signal: new AbortController().signal,
+        onSessionId: () => {},
+        onThinking: () => {},
+        onText: () => {},
+        onToolUse: () => {},
+        onError: (m) => errors.push(m),
+        onUsage: () => {},
+      });
+      expect(res.exitCode).toBe(1);
+      expect(res.sessionId).toBe("thr-stub");
+      expect(res.stderr).toBe("Upstream failed");
+      expect(errors).toEqual([]);
+
+      // N5: non-fatal item error must NOT mask stderr when there is no terminalError
+      const itemErrStub = join(dir, "item-err-stub.mjs");
+      writeFileSync(
+        itemErrStub,
+        [
+          'console.log(JSON.stringify({ type: "item.completed", item: { type: "error", message: "Model metadata not found" } }));',
+          'process.stderr.write("Fatal panic\\n");',
+          "process.exit(1);",
+        ].join("\n"),
+      );
+      const itemErrRes = await runCodexCli({
+        model: "auto",
+        effort: "default",
+        prompt: "hi",
+        systemRules: "rules",
+        mcpUrl: "http://127.0.0.1:4777/mcp",
+        mcpToken: "tok",
+        command: process.execPath,
+        commandArgsPrefix: [itemErrStub],
+        useShell: false,
+        signal: new AbortController().signal,
+        onSessionId: () => {},
+        onThinking: () => {},
+        onText: () => {},
+        onToolUse: () => {},
+        onError: () => {},
+        onUsage: () => {},
+      });
+      expect(itemErrRes.stderr).toBe("Fatal panic");
+
+      // Abort test
+      const hangStub = join(dir, "hang-stub.mjs");
+      writeFileSync(hangStub, "setTimeout(() => {}, 10_000);\n");
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(), 50);
+      await expect(
+        runCodexCli({
+          model: "auto",
+          effort: "default",
+          prompt: "hi",
+          systemRules: "rules",
+          mcpUrl: "http://127.0.0.1:4777/mcp",
+          mcpToken: "tok",
+          command: process.execPath,
+          commandArgsPrefix: [hangStub],
+          useShell: false,
+          signal: ac.signal,
+          onSessionId: () => {},
+          onThinking: () => {},
+          onText: () => {},
+          onToolUse: () => {},
+          onError: () => {},
+          onUsage: () => {},
+        }),
+      ).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("subtracts cumulative usage across resumed CodexCliSession runs", async () => {
+    const spy = vi.spyOn(codexCliApi, "runCodexCli");
+    try {
+      spy.mockImplementationOnce(async (opts) => {
+        opts.onSessionId("thr-1");
+        opts.onUsage({ input: 100, cacheRead: 20, output: 10 });
+        return { exitCode: 0, stderr: "", sessionId: "thr-1" };
+      });
+      spy.mockImplementationOnce(async (opts) => {
+        opts.onUsage({ input: 180, cacheRead: 50, output: 25 });
+        return { exitCode: 0, stderr: "", sessionId: "thr-1" };
+      });
+
+      const session = new CodexCliProvider().open("codex-cli:auto", "high");
+      const usages: { input?: number; cacheRead?: number; output?: number }[] = [];
+      const events = {
+        thinking: () => {},
+        text: () => {},
+        toolUse: () => {},
+        error: () => {},
+        usage: (u: { input?: number; cacheRead?: number; output?: number }) => usages.push(u),
+      };
+      const req = {
+        message: "draw",
+        system: "sys",
+        tools: { url: "http://127.0.0.1:4777/mcp", token: "tok" },
+        signal: new AbortController().signal,
+      };
+      await session.run(req, events);
+      await session.run(req, events);
+      expect(usages).toEqual([
+        { input: 100, cacheRead: 20, output: 10 },
+        { input: 80, cacheRead: 30, output: 15 },
+      ]);
+      expect(spy.mock.calls[0][0].systemRules).toContain("one Easel tool call per exec invocation");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

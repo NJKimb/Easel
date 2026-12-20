@@ -2,6 +2,7 @@
 
 import type { BetaContentBlockParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import type { ModelChoice, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
+import { nearestEffort } from "../../shared/effort.js";
 import {
   buildCodexInput,
   chatCodex,
@@ -33,7 +34,7 @@ import {
 
 export { CODEX_EFFORTS, CODEX_PREFIX };
 
-const CRITIQUE_MAX_TOKENS = 4096;
+const CRITIQUE_MAX_TOKENS = 8192;
 
 export class CodexProvider implements Provider {
   readonly id = "codex" as const;
@@ -89,7 +90,7 @@ export class CodexProvider implements Provider {
 class CodexSession implements TurnSession {
   readonly kind = "turns" as const;
   readonly who: string;
-  readonly autoContinue = 0;
+  readonly autoContinue = 1;
   /** Keep encrypted reasoning items alongside each assistant message for stateless multi-turn continuity. */
   private readonly rawItems = new WeakMap<BetaContentBlockParam[], CodexInputItem[]>();
   /** Automatically disabled if the org is not verified for reasoning summaries. */
@@ -164,7 +165,7 @@ class CodexSession implements TurnSession {
       system: req.system,
       input: [{ type: "message", role: "user", content }],
       tools: [],
-      effort: this.effort === "xhigh" ? "high" : this.effort,
+      effort: nearestEffort(codexModelEfforts(this.model), "low"),
       includeSummary: false,
       maxOutputTokens: CRITIQUE_MAX_TOKENS,
       signal: req.signal,

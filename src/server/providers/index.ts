@@ -61,6 +61,19 @@ export class Providers {
     return pickEffort({ efforts, defaultEffort }, effort, fallback);
   }
 
+  /** Normalize a model/effort pair into the canonical base model ID and valid effort. */
+  normalize(
+    model: string | undefined,
+    effort: string | undefined,
+    fallbackModel: string,
+    fallbackEffort = DEFAULT_EFFORT,
+  ): { model: string; effort: string } {
+    const chosen = this.resolveModel(model, fallbackModel);
+    const p = this.for(chosen);
+    const norm = p?.normalize ? p.normalize(chosen, effort) : { model: chosen, effort };
+    return { model: norm.model, effort: this.resolveEffort(norm.model, norm.effort, fallbackEffort) };
+  }
+
   /** Ask the providers that discover models what is available now. */
   async refresh(): Promise<void> {
     await Promise.all(this.list.map((p) => p.refresh?.()));
@@ -68,11 +81,12 @@ export class Providers {
 
   /** What the viewer's start form offers. */
   choices(defaultModel: string, defaultEffort: string): RunnerChoices {
+    const norm = this.normalize(defaultModel, defaultEffort, defaultModel, defaultEffort);
     return {
-      models: this.list.flatMap((p) => p.models(defaultModel)),
+      models: this.list.flatMap((p) => p.models(norm.model)),
       providers: this.list.map((p) => p.info()),
-      defaultModel,
-      defaultEffort,
+      defaultModel: norm.model,
+      defaultEffort: norm.effort,
     };
   }
 }

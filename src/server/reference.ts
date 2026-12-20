@@ -1,19 +1,23 @@
 // Reference image ingestion, normalization, SSRF-safe URL fetching, and in-memory storage.
 //
-// Uploaded files and fetched URLs are decoded with @napi-rs/canvas, resized so the longest
-// edge is at most MAX_REF_EDGE (without upscaling), and re-encoded as PNG (when any pixel
-// is translucent) or JPEG q90 (when opaque) so every model backend accepts them reliably.
+// Uploaded files and fetched URLs have their dimensions checked from headers before
+// decoding with @napi-rs/canvas, are resized so the longest edge is at most MAX_REF_EDGE
+// (without upscaling), and are re-encoded as PNG (when any pixel is translucent) or JPEG
+// q90 (when opaque) so every model backend accepts them reliably.
 
 import { createCanvas, loadImage } from "@napi-rs/canvas";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
-import { isIP } from "node:net";
+import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { BlockList, isIP } from "node:net";
 import type { VisionImage } from "./vision.js";
 
 export const MAX_REF_BYTES = 15 * 1024 * 1024;
 export const MAX_REF_EDGE = 1024;
 export const MAX_STORED = 16;
 const MAX_DIMENSION = 16384;
+const MAX_PIXELS = 68_000_000;
 const MAX_REDIRECTS = 5;
 
 export interface StoredReference {
@@ -23,59 +27,91 @@ export interface StoredReference {
   sourceUrl?: string;
 }
 
+export interface PinnedAddress {
+  address: string;
+  family: 4 | 6;
+}
+
+export interface PinnedTarget {
+  url: URL;
+  addresses: PinnedAddress[];
+}
+
+export interface PinnedResponse {
+  status: number;
+  headers: IncomingHttpHeaders;
+  body: AsyncIterable<Buffer | Uint8Array>;
+  destroy(): void;
+}
+
+export type PinnedRequester = (target: PinnedTarget, signal: AbortSignal) => Promise<PinnedResponse>;
+
 // ------------------------------------------------------------------ SSRF protection
 
-function parseIpv4(ip: string): number[] | null {
-  const parts = ip.split(".");
-  if (parts.length !== 4) return null;
-  const nums = parts.map((p) => (/^\d{1,3}$/.test(p) ? Number(p) : -1));
-  if (nums.some((n) => n < 0 || n > 255)) return null;
-  return nums;
+const BLOCKED_V4 = new BlockList();
+for (const [net, prefix] of [
+  ["0.0.0.0", 8],
+  ["10.0.0.0", 8],
+  ["100.64.0.0", 10], // CGNAT
+  ["127.0.0.0", 8], // loopback
+  ["169.254.0.0", 16], // link-local
+  ["172.16.0.0", 12],
+  ["192.0.0.0", 24], // IETF protocol assignments
+  ["192.0.2.0", 24], // TEST-NET-1
+  ["192.88.99.0", 24], // 6to4 relay anycast
+  ["192.168.0.0", 16],
+  ["198.18.0.0", 15], // benchmarking
+  ["198.51.100.0", 24], // TEST-NET-2
+  ["203.0.113.0", 24], // TEST-NET-3
+  ["224.0.0.0", 4], // multicast
+  ["240.0.0.0", 4], // reserved
+] as const) {
+  BLOCKED_V4.addSubnet(net, prefix, "ipv4");
 }
 
-function isPrivateIpv4(nums: number[]): boolean {
-  const [a, b] = nums;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT 100.64.0.0/10
-  if (a === 169 && b === 254) return true; // link-local
-  if (a === 172 && b >= 16 && b <= 31) return true; // private 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // private 192.168.0.0/16
-  if (a >= 224) return true; // multicast & reserved
-  return false;
+const BLOCKED_V6 = new BlockList();
+for (const [net, prefix] of [
+  ["::", 128], // unspecified
+  ["::1", 128], // loopback
+  ["::", 96], // IPv4-compatible IPv6
+  ["64:ff9b::", 96], // NAT64 well-known prefix
+  ["64:ff9b:1::", 48], // NAT64 local-use prefix
+  ["100::", 64], // discard-only
+  ["2001::", 32], // Teredo
+  ["2001:db8::", 32], // documentation
+  ["2002::", 16], // 6to4
+  ["fc00::", 7], // ULA
+  ["fe80::", 10], // link-local
+  ["fec0::", 10], // deprecated site-local
+  ["ff00::", 8], // multicast
+] as const) {
+  BLOCKED_V6.addSubnet(net, prefix, "ipv6");
 }
 
-/** Return true for loopback, private, link-local, CGNAT, multicast, or unspecified IPs. */
+/** Return true for loopback, private, link-local, CGNAT, NAT64, 6to4, multicast, or reserved IPs. */
 export function isPrivateIp(rawIp: string): boolean {
   const ip = rawIp.trim().replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
   const v = isIP(ip);
   if (v === 4) {
-    const nums = parseIpv4(ip);
-    return !nums || isPrivateIpv4(nums);
+    return BLOCKED_V4.check(ip, "ipv4");
   }
   if (v === 6) {
-    if (ip === "::" || ip === "::1") return true;
     const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
-    if (mapped) {
-      const nums = parseIpv4(mapped[1]);
-      return !nums || isPrivateIpv4(nums);
-    }
+    if (mapped) return BLOCKED_V4.check(mapped[1], "ipv4");
     const mappedHex = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
     if (mappedHex) {
       const hi = parseInt(mappedHex[1], 16);
       const lo = parseInt(mappedHex[2], 16);
-      return isPrivateIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+      const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+      return BLOCKED_V4.check(ipv4, "ipv4");
     }
-    const firstHextet = parseInt(ip.split(":")[0] || "0", 16);
-    if ((firstHextet & 0xfe00) === 0xfc00) return true; // ULA fc00::/7
-    if ((firstHextet & 0xffc0) === 0xfe80) return true; // link-local fe80::/10
-    if ((firstHextet & 0xff00) === 0xff00) return true; // multicast ff00::/8
-    return false;
+    return BLOCKED_V6.check(ip, "ipv6");
   }
   return true;
 }
 
-/** Validate that a URL is public HTTP/HTTPS and resolves only to public IP addresses. */
-export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
+/** Validate that a URL is public HTTP/HTTPS and return its pinned resolved IP. */
+export async function assertSafePublicUrl(rawUrl: string): Promise<PinnedTarget> {
   let url: URL;
   try {
     url = new URL(rawUrl.trim());
@@ -89,11 +125,12 @@ export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   if (!host || host === "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) {
     throw new Error("Local or private network URLs are not allowed.");
   }
-  if (isIP(host)) {
+  const literalFamily = isIP(host);
+  if (literalFamily === 4 || literalFamily === 6) {
     if (isPrivateIp(host)) throw new Error("Local or private network URLs are not allowed.");
-    return url;
+    return { url, addresses: [{ address: host, family: literalFamily }] };
   }
-  let records: { address: string }[];
+  let records: { address: string; family: number }[];
   try {
     records = await lookup(host, { all: true });
   } catch {
@@ -102,15 +139,91 @@ export async function assertSafePublicUrl(rawUrl: string): Promise<URL> {
   if (!records.length) {
     throw new Error(`Could not resolve host "${url.hostname}".`);
   }
+  const addresses: PinnedAddress[] = [];
   for (const r of records) {
     if (isPrivateIp(r.address)) {
       throw new Error("Local or private network URLs are not allowed.");
     }
+    addresses.push({ address: r.address, family: r.family === 6 ? 6 : 4 });
   }
-  return url;
+  return { url, addresses };
 }
 
-// ------------------------------------------------------------------ image decoding & normalization
+// ------------------------------------------------------------------ image header dimensions & normalization
+
+/** Read image pixel dimensions directly from PNG, GIF, WebP, or JPEG headers before full decode. */
+export function readImageHeaderDimensions(buf: Buffer): { width: number; height: number } | null {
+  // PNG
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a &&
+    buf.toString("ascii", 12, 16) === "IHDR"
+  ) {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+
+  // GIF
+  if (buf.length >= 10) {
+    const sig = buf.toString("ascii", 0, 6);
+    if (sig === "GIF87a" || sig === "GIF89a") {
+      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+    }
+  }
+
+  // WebP
+  if (buf.length >= 30 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP") {
+    const chunk = buf.toString("ascii", 12, 16);
+    if (chunk === "VP8X") {
+      const width = 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16));
+      const height = 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16));
+      return { width, height };
+    }
+    if (chunk === "VP8L" && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      return { width: 1 + (bits & 0x3fff), height: 1 + ((bits >> 14) & 0x3fff) };
+    }
+    if (chunk === "VP8 " && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    }
+  }
+
+  // JPEG
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 1 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset++;
+        continue;
+      }
+      while (offset < buf.length && buf[offset] === 0xff) offset++;
+      if (offset >= buf.length) break;
+      const marker = buf[offset++];
+      if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue; // standalone
+      if (offset + 1 >= buf.length) break;
+      const len = buf.readUInt16BE(offset);
+      if (len < 2 || offset + len > buf.length) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 <= buf.length) {
+        return { height: buf.readUInt16BE(offset + 3), width: buf.readUInt16BE(offset + 5) };
+      }
+      offset += len;
+    }
+  }
+
+  return null;
+}
 
 function sanitizeLabel(label: string): string {
   const clean = label.replace(/[\r\n\t]+/g, " ").trim().slice(0, 120);
@@ -127,6 +240,18 @@ export async function normalizeReferenceImage(
   if (buf.length > MAX_REF_BYTES) {
     throw new Error(`The reference image is too large (max ${Math.round(MAX_REF_BYTES / (1024 * 1024))} MB).`);
   }
+  const headerDims = readImageHeaderDimensions(buf);
+  if (
+    headerDims &&
+    (headerDims.width < 1 ||
+      headerDims.height < 1 ||
+      headerDims.width > MAX_DIMENSION ||
+      headerDims.height > MAX_DIMENSION ||
+      headerDims.width * headerDims.height > MAX_PIXELS)
+  ) {
+    throw new Error("The reference image has unsupported dimensions.");
+  }
+
   let img;
   try {
     img = await loadImage(buf);
@@ -135,7 +260,7 @@ export async function normalizeReferenceImage(
   }
   const srcW = Math.round(img.width);
   const srcH = Math.round(img.height);
-  if (srcW < 1 || srcH < 1 || srcW > MAX_DIMENSION || srcH > MAX_DIMENSION) {
+  if (srcW < 1 || srcH < 1 || srcW > MAX_DIMENSION || srcH > MAX_DIMENSION || srcW * srcH > MAX_PIXELS) {
     throw new Error("The reference image has unsupported dimensions.");
   }
 
@@ -169,73 +294,139 @@ export async function normalizeReferenceImage(
   };
 }
 
-// ------------------------------------------------------------------ URL fetching
+// ------------------------------------------------------------------ pinned URL fetching
 
-async function readBodyWithCap(body: ReadableStream<Uint8Array>, maxBytes: number): Promise<Buffer> {
-  const reader = body.getReader();
+export function httpGetPinned(target: PinnedTarget, signal: AbortSignal): Promise<PinnedResponse> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason instanceof Error ? signal.reason : new Error("Request aborted"));
+      return;
+    }
+    const isHttps = target.url.protocol === "https:";
+    const host = target.url.hostname.replace(/^\[|\]$/g, "");
+    const requestFn = isHttps ? httpsRequest : httpRequest;
+    const first = target.addresses[0];
+
+    const req = requestFn(
+      {
+        protocol: target.url.protocol,
+        hostname: host,
+        port: target.url.port ? Number(target.url.port) : isHttps ? 443 : 80,
+        path: `${target.url.pathname}${target.url.search}`,
+        method: "GET",
+        ...({ autoSelectFamily: true } as object),
+        headers: {
+          Host: target.url.host,
+          Accept: "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.8",
+          "User-Agent": "Easel/0.1 (reference image loader)",
+        },
+        ...(isHttps && !isIP(host) ? { servername: host } : {}),
+        lookup: (_hostname, options, callback) => {
+          if (typeof options === "object" && options?.all) {
+            (callback as (err: NodeJS.ErrnoException | null, addresses: PinnedAddress[]) => void)(null, target.addresses);
+          } else {
+            (callback as (err: NodeJS.ErrnoException | null, address: string, family: number) => void)(null, first.address, first.family);
+          }
+        },
+      },
+      (res) => {
+        res.on("end", () => signal.removeEventListener("abort", onAbort));
+        res.on("close", () => signal.removeEventListener("abort", onAbort));
+        resolve({
+          status: res.statusCode ?? 0,
+          headers: res.headers,
+          body: res,
+          destroy: () => {
+            res.destroy();
+            req.destroy();
+          },
+        });
+      },
+    );
+
+    const onAbort = () => {
+      const err = signal.reason instanceof Error ? signal.reason : new Error("Request timed out");
+      req.destroy(err);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+
+    req.on("error", (err) => {
+      signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    req.end();
+  });
+}
+
+async function readBodyWithCap(res: PinnedResponse, maxBytes: number): Promise<Buffer> {
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value) continue;
-    total += value.byteLength;
+  for await (const chunk of res.body) {
+    total += chunk.byteLength;
     if (total > maxBytes) {
-      await reader.cancel().catch(() => {});
+      res.destroy();
       throw new Error(`The reference image is too large (max ${Math.round(maxBytes / (1024 * 1024))} MB).`);
     }
-    chunks.push(value);
+    chunks.push(chunk);
   }
   return Buffer.concat(chunks, total);
 }
 
-/** Safely fetch a public image URL (checking redirects against SSRF rules) and normalize it. */
-export async function fetchReferenceUrl(rawUrl: string, timeoutMs = 15_000): Promise<Omit<StoredReference, "id">> {
+/** Safely fetch a public image URL (pinning every DNS lookup to prevent rebinding) and normalize it. */
+export async function fetchReferenceUrl(
+  rawUrl: string,
+  timeoutMs = 15_000,
+  requester: PinnedRequester = httpGetPinned,
+): Promise<Omit<StoredReference, "id">> {
   let current = await assertSafePublicUrl(rawUrl);
   const signal = AbortSignal.timeout(timeoutMs);
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    let res: Response;
+    let res: PinnedResponse;
     try {
-      res = await fetch(current.href, {
-        method: "GET",
-        redirect: "manual",
-        signal,
-        headers: {
-          Accept: "image/png,image/jpeg,image/webp,image/gif,image/*;q=0.8",
-          "User-Agent": "Easel/0.1 (reference image loader)",
-        },
-      });
+      res = await requester(current, signal);
     } catch (err) {
       throw new Error(`Could not download that image: ${(err as Error).message}`);
     }
 
     if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
+      res.destroy();
+      const rawLoc = res.headers.location;
+      const loc = Array.isArray(rawLoc) ? rawLoc[0] : rawLoc;
       if (!loc) throw new Error("The image link redirected without a destination.");
       if (hop === MAX_REDIRECTS) throw new Error("Too many redirects while loading that image link.");
-      current = await assertSafePublicUrl(new URL(loc, current).href);
+      current = await assertSafePublicUrl(new URL(loc, current.url).href);
       continue;
     }
 
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
+      res.destroy();
       throw new Error(`Could not download that image (HTTP ${res.status}).`);
     }
 
-    const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+    const rawCt = res.headers["content-type"];
+    const contentType = (Array.isArray(rawCt) ? rawCt[0] : rawCt ?? "").toLowerCase();
     if (contentType.includes("text/html") || contentType.includes("text/plain") || contentType.includes("application/json")) {
+      res.destroy();
       throw new Error("That link returned a web page, not an image. Paste a direct link to an image file (.png, .jpg, .webp).");
     }
 
-    const contentLength = Number(res.headers.get("content-length") ?? "0");
+    const rawLen = res.headers["content-length"];
+    const contentLength = Number((Array.isArray(rawLen) ? rawLen[0] : rawLen) ?? "0");
     if (Number.isFinite(contentLength) && contentLength > MAX_REF_BYTES) {
+      res.destroy();
       throw new Error(`The reference image is too large (max ${Math.round(MAX_REF_BYTES / (1024 * 1024))} MB).`);
     }
 
-    if (!res.body) throw new Error("The image response was empty.");
-    const buf = await readBodyWithCap(res.body, MAX_REF_BYTES);
-    const tail = current.pathname.split("/").pop() || current.hostname;
-    return normalizeReferenceImage(buf, tail, current.href);
+    let buf: Buffer;
+    try {
+      buf = await readBodyWithCap(res, MAX_REF_BYTES);
+    } catch (err) {
+      if ((err as Error).message.includes("too large")) throw err;
+      throw new Error(`Could not download that image: ${(err as Error).message}`);
+    }
+    const tail = current.url.pathname.split("/").pop() || current.url.hostname;
+    return normalizeReferenceImage(buf, tail, current.url.href);
   }
 
   throw new Error("Too many redirects while loading that image link.");

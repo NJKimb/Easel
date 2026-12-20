@@ -19,17 +19,22 @@ export interface ControlDeps {
   sheet: CanvasSpec;
 }
 
-export function viewerControls({ studio, recorder, references, runner, sheet }: ControlDeps): (msg: ClientMsg) => void {
+export function viewerControls({ studio, recorder, references, runner, sheet }: ControlDeps): (msg: ClientMsg) => { ok: boolean; error?: string } | void {
   return (msg) => {
     switch (msg.type) {
       case "start": {
         if (!runner) {
           studio.addFeed("system", "This Easel is in MCP mode: the drawing is driven by your MCP client, not from here.");
-          return;
+          return { ok: false, error: "This Easel is in MCP mode: drawings are driven by your MCP client." };
         }
         const ref = msg.referenceId ? references?.get(msg.referenceId) : undefined;
+        if (msg.referenceId && !ref) {
+          const error = "That reference image has expired or was cleared. Please re-attach it and try again.";
+          studio.addFeed("error", error);
+          return { ok: false, error };
+        }
         const prompt = msg.prompt.trim() || (ref ? "Draw the reference image" : "");
-        if (!prompt) return;
+        if (!prompt) return { ok: false, error: "Enter a prompt or attach a reference image." };
         runner.halt();
         const size = CANVAS_PRESETS[msg.canvas ?? ""] ?? sheet;
         const spec = { width: size.width, height: size.height, paper: parseColor(msg.paper ?? "") ?? sheet.paper };
@@ -37,11 +42,10 @@ export function viewerControls({ studio, recorder, references, runner, sheet }: 
         recorder.end();
         const id = Recorder.newId(prompt);
         studio.reset(spec, id);
-        studio.setReference(ref?.image ?? null);
         recorder.begin({ id, mode: studio.mode, prompt, model, effort, canvas: studio.spec });
         studio.addFeed("prompt", prompt, ref ? `data:${ref.image.mediaType};base64,${ref.image.data}` : undefined);
         runner.begin(prompt, model, effort, ref?.image ?? null);
-        return;
+        return { ok: true };
       }
       case "nudge":
         if (runner) runner.nudge(msg.text);

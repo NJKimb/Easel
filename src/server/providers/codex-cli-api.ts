@@ -51,6 +51,7 @@ export interface ParsedCodexEvent {
   text?: string;
   toolUse?: string;
   error?: string;
+  terminalError?: string;
   usage?: CodexCliUsage;
 }
 
@@ -63,6 +64,10 @@ export interface CodexCliRunOptions {
   mcpToken: string;
   resumeId?: string | null;
   reference?: VisionImage;
+  /** Optional executable override for testing with a local stub script. */
+  command?: string;
+  commandArgsPrefix?: string[];
+  useShell?: boolean;
   signal: AbortSignal;
   onSessionId(id: string): void;
   onThinking(delta: string): void;
@@ -143,7 +148,7 @@ export async function discoverCodexCli(timeoutMs = 4000): Promise<CodexCliStatus
     return { installed: false, signedIn: false, models: [...CODEX_CLI_FALLBACK_MODELS] };
   }
   const login = await runExecFile("codex", ["login", "status"], { timeout: timeoutMs, shell });
-  const signedIn = login.ok || Boolean(process.env.OPENAI_API_KEY?.trim());
+  const signedIn = login.ok || Boolean(process.env.CODEX_API_KEY?.trim());
   const list = await runExecFile("codex", ["debug", "models"], { timeout: timeoutMs, shell });
   let models = list.ok ? tryParseCodexModelsJson(list.stdout) : null;
   if (!models) {
@@ -226,7 +231,9 @@ export function parseCodexStreamLine(line: string): ParsedCodexEvent | null {
     }
   } else if (type === "turn.failed" || type === "error") {
     const errMsg = extractErrorMessage(obj.error) ?? extractErrorMessage(obj.message);
-    if (errMsg) out.error = errMsg;
+    if (errMsg && !(type === "error" && /^Reconnecting\.{0,3}\b/i.test(errMsg))) {
+      out.terminalError = errMsg;
+    }
   } else if (type === "agent_message_delta") {
     const delta = typeof obj.delta === "string" ? obj.delta : typeof obj.text === "string" ? obj.text : "";
     if (delta) out.text = delta;
@@ -277,6 +284,8 @@ export function buildCodexExecArgs(opts: {
     "-c",
     "mcp_servers.easel.default_tools_approval_mode=approve",
     "-c",
+    "mcp_servers.easel.tool_timeout_sec=86400",
+    "-c",
     "approval_policy=never",
     "-c",
     "sandbox_mode=read-only",
@@ -299,7 +308,7 @@ export function buildCodexExecArgs(opts: {
   if (opts.resumeId) {
     return ["exec", "resume", ...shared, opts.resumeId, "-"];
   }
-  return ["exec", ...shared, ...(opts.refFile ? ["-i", opts.refFile] : []), "-"];
+  return ["exec", ...(opts.refFile ? [`--image=${opts.refFile}`] : []), ...shared, "-"];
 }
 
 function refExtension(mediaType: string): "png" | "webp" | "jpg" {
@@ -330,7 +339,8 @@ export async function runCodexCli(
   const dir = mkdtempSync(join(tmpdir(), "easel-codex-"));
   let sessionId: string | null = opts.resumeId ?? null;
   let stderr = "";
-  let lastError = "";
+  let terminalError = "";
+  let itemError = "";
 
   try {
     writeFileSync(join(dir, "AGENTS.md"), opts.systemRules);
@@ -348,7 +358,10 @@ export async function runCodexCli(
       refFile,
     });
     const env: NodeJS.ProcessEnv = { ...process.env, EASEL_MCP_TOKEN: opts.mcpToken };
-    if (!env.OPENAI_API_KEY?.trim()) delete env.OPENAI_API_KEY;
+    if (!env.CODEX_API_KEY?.trim()) delete env.CODEX_API_KEY;
+    const command = opts.command ?? "codex";
+    const fullArgs = [...(opts.commandArgsPrefix ?? []), ...args];
+    const shell = opts.useShell ?? (!opts.command && process.platform === "win32");
 
     const exitCode = await new Promise<number | null>((resolve, reject) => {
       if (opts.signal.aborted) {
@@ -358,10 +371,10 @@ export async function runCodexCli(
         return;
       }
 
-      const child = spawn("codex", args, {
+      const child = spawn(command, fullArgs, {
         cwd: dir,
         env,
-        shell: process.platform === "win32",
+        shell,
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -376,6 +389,7 @@ export async function runCodexCli(
       opts.signal.addEventListener("abort", onAbort, { once: true });
 
       let buf = "";
+      const emittedErrors = new Set<string>();
       const handleLine = (raw: string) => {
         const ev = parseCodexStreamLine(raw);
         if (!ev) return;
@@ -386,8 +400,11 @@ export async function runCodexCli(
         if (ev.thinking) opts.onThinking(ev.thinking);
         if (ev.text) opts.onText(ev.text);
         if (ev.toolUse) opts.onToolUse(ev.toolUse);
-        if (ev.error) {
-          lastError = ev.error;
+        if (ev.terminalError) {
+          terminalError = ev.terminalError;
+        } else if (ev.error && !emittedErrors.has(ev.error)) {
+          emittedErrors.add(ev.error);
+          itemError = ev.error;
           opts.onError(ev.error);
         }
         if (ev.usage) opts.onUsage(ev.usage);
@@ -427,10 +444,11 @@ export async function runCodexCli(
         resolve(code);
       });
 
+      child.stdin?.on("error", () => {});
       child.stdin?.end(opts.prompt);
     });
 
-    return { exitCode, stderr: stderr.trim() || lastError, sessionId };
+    return { exitCode, stderr: terminalError || stderr.trim() || itemError, sessionId };
   } finally {
     try {
       rmSync(dir, { recursive: true, force: true });

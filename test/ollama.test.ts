@@ -69,4 +69,18 @@ describe("ollama message building", () => {
     expect(ollamaUrl("localhost:8080")).toBe("http://localhost:8080");
     expect(ollamaUrl("https://ollama.example.com")).toBe("https://ollama.example.com");
   });
+
+  it("replaces a dropped user reference image with a note to call look_reference", () => {
+    const h: BetaMessageParam[] = [
+      { role: "user", content: [img(), { type: "text", text: "Please draw this reference." }] as never },
+      { role: "assistant", content: [{ type: "tool_use", id: "t0", name: "look", input: {} }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "t0", content: [{ type: "text", text: "look 0" }, img()] as never }] },
+    ];
+    const win: ContextWindow = { start: 1 };
+    const { messages } = buildMessages("sys", [], h, win, 16384);
+    expect(messages[1]!.role).toBe("user");
+    expect(messages[1]!.images).toBeUndefined();
+    expect(messages[1]!.content).toContain("no longer shown; call look_reference");
+    expect(messages[3]!.images).toEqual(["AAAA"]);
+  });
 });

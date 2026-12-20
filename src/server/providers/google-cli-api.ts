@@ -468,6 +468,7 @@ export async function runGoogleCli(opts: CliRunOptions): Promise<{ exitCode: num
         resolve(code);
       });
 
+      child.stdin?.on("error", () => {});
       if (stdinPrompt !== null) {
         child.stdin?.end(stdinPrompt);
       } else {

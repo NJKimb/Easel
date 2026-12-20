@@ -16,7 +16,9 @@ import type { AgentEvents, AgentRunRequest, AgentSession, Provider } from "./com
 
 export { CODEX_CLI_EFFORTS, CODEX_CLI_PREFIX };
 
-const SIGN_IN_TROUBLE = /sign\s*in|not logged in|login|unauthorized|401|auth/i;
+const SIGN_IN_TROUBLE = /\b(?:not logged in|not signed in|please sign in|sign in again|unauthorized|invalid_api_key|authentication failed|401)\b/i;
+const CODEX_SINGLE_CALL_RULE =
+  "When calling Easel MCP tools through your exec runner, make one Easel tool call per exec invocation. Never use loops, arrays of generated coordinates, or scripts to compute strokes or batch multiple Easel calls — draw by hand, one deliberate gesture at a time.";
 
 export class CodexCliProvider implements Provider {
   readonly id = "codex-cli" as const;
@@ -48,7 +50,7 @@ export class CodexCliProvider implements Provider {
       setupHint: !installed
         ? "Install with <code>npm install -g @openai/codex</code>, run <code>codex login</code> in a terminal, then reload."
         : !signedIn
-          ? "Run <code>codex login</code> in a terminal (or set <code>OPENAI_API_KEY</code>), then reload."
+          ? "Run <code>codex login</code> in a terminal (or set <code>CODEX_API_KEY</code>), then reload."
           : undefined,
     };
   }
@@ -79,6 +81,10 @@ class CodexCliSession implements AgentSession {
   readonly kind = "agent" as const;
   readonly who: string;
   private sessionId: string | null = null;
+  /** `turn.completed.usage` is cumulative per thread across resumes; emit deltas only. */
+  private seenRawInput = 0;
+  private seenCacheRead = 0;
+  private seenOutput = 0;
 
   constructor(
     private readonly model: string,
@@ -96,7 +102,7 @@ class CodexCliSession implements AgentSession {
       model: this.model,
       effort: this.effort,
       prompt: req.message,
-      systemRules: req.system,
+      systemRules: `${req.system}\n\n${CODEX_SINGLE_CALL_RULE}`,
       mcpUrl: req.tools.url,
       mcpToken: req.tools.token,
       resumeId: this.sessionId,
@@ -109,13 +115,25 @@ class CodexCliSession implements AgentSession {
       onText: on.text,
       onToolUse: on.toolUse,
       onError: on.error,
-      onUsage: on.usage,
+      onUsage: (u) => {
+        const rawInput = u.input + u.cacheRead;
+        const dRawInput = Math.max(0, rawInput - this.seenRawInput);
+        const dCacheRead = Math.max(0, u.cacheRead - this.seenCacheRead);
+        const dInput = Math.max(0, dRawInput - dCacheRead);
+        const dOutput = Math.max(0, u.output - this.seenOutput);
+        this.seenRawInput = Math.max(this.seenRawInput, rawInput);
+        this.seenCacheRead = Math.max(this.seenCacheRead, u.cacheRead);
+        this.seenOutput = Math.max(this.seenOutput, u.output);
+        if (dInput || dOutput || dCacheRead) {
+          on.usage({ input: dInput, output: dOutput, cacheRead: dCacheRead });
+        }
+      },
     });
     if (result.sessionId) this.sessionId = result.sessionId;
     if (result.exitCode === 0) return {};
     const detail = result.stderr || `exit code ${result.exitCode ?? "unknown"}`;
     if (SIGN_IN_TROUBLE.test(detail)) {
-      return { error: "Run 'codex login' in a terminal (or set OPENAI_API_KEY), then try again." };
+      return { error: "Run 'codex login' in a terminal (or set CODEX_API_KEY), then try again." };
     }
     return { error: `${this.who} exited with an error: ${detail}` };
   }

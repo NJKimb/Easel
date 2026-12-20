@@ -4,7 +4,7 @@
 
 import type { ModelChoice, ProviderInfo } from "../../shared/protocol.js";
 import type { AgentEvents, AgentRunRequest, AgentSession, Provider } from "./common.js";
-import { formatGeminiLabel, groupGeminiModels, resolveGeminiVariant, type GeminiModelGroup } from "./gemini-models.js";
+import { formatGeminiLabel, groupGeminiModels, resolveGeminiVariant, splitEffortVariant, type GeminiModelGroup } from "./gemini-models.js";
 import {
   ANTIGRAVITY_EFFORTS,
   ANTIGRAVITY_MODELS,
@@ -47,6 +47,14 @@ export class AntigravityProvider implements Provider {
 
   owns(model: string): boolean {
     return model.startsWith(ANTIGRAVITY_PREFIX);
+  }
+
+  normalize(model: string, effort?: string): { model: string; effort?: string } {
+    const { base, effort: suffixed } = splitEffortVariant(antigravityName(model));
+    if (suffixed && this.groups().some((g) => g.id === base)) {
+      return { model: ANTIGRAVITY_PREFIX + base, effort: effort ?? suffixed };
+    }
+    return { model, effort };
   }
 
   effortsFor(model: string): readonly string[] | undefined {
