@@ -55,7 +55,7 @@ export interface PenState {
   size: number;
 }
 
-export type ProviderId = "claude" | "antigravity" | "gemini-cli" | "gemini" | "ollama";
+export type ProviderId = "claude" | "codex-cli" | "codex" | "antigravity" | "gemini-cli" | "gemini" | "ollama";
 
 export interface ModelChoice {
   id: string;

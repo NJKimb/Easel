@@ -28,6 +28,8 @@ Each kind of model needs a little setup first:
 | Model | What you need |
 |---|---|
 | **Claude** | `ant auth login`, or an `ANTHROPIC_API_KEY` |
+| **Codex (CLI)** | [Codex CLI](https://developers.openai.com/codex/cli) (`codex login`) — works with a ChatGPT plan |
+| **Codex / OpenAI API** | an `OPENAI_API_KEY` |
 | **Google AI Pro** | the Antigravity CLI (`agy login`) or the Gemini CLI, signed in. No API key needed |
 | **Gemini API** | a `GEMINI_API_KEY` |
 | **Local models** | [Ollama](https://ollama.com) and a model with vision and tool calling, e.g. `qwen3-vl:8b` |
@@ -56,7 +58,7 @@ More in **[How Easel works](docs/how-it-works.md)**.
 
 ## Learn more
 
-- [Setting up a model](docs/models.md): Claude, Google AI Pro, Gemini API, Ollama and MCP clients
+- [Setting up a model](docs/models.md): Claude, Codex, Google AI Pro, Gemini API, Ollama and MCP clients
 - [How Easel works](docs/how-it-works.md): the hand, the kit, the eyes, the review, and what keeps it hand-made
 - [Reference](docs/reference.md): the tools, command-line options and recordings
 - [Development](docs/development.md): building, testing, the code layout, and adding a model or a brush

@@ -52,6 +52,8 @@ With `npm run serve`, put options after `--`, e.g. `npm run serve -- --canvas po
 | Backend | Model id | Effort levels |
 |---|---|---|
 | Claude | `claude-opus-5-5`, `claude-sonnet-5-5`, `claude-fable-5-2`, `claude-haiku-5-5` | `low` `medium` `high` `xhigh` `max` |
+| Codex CLI | `codex-cli:<name>`, e.g. `codex-cli:auto` | `low` `medium` `high` `xhigh` `max` (by model) |
+| Codex / OpenAI API | `codex:<name>`, e.g. `codex:gpt-5.4` | `low` `medium` `high` `xhigh` (or `default` on non-reasoning models) |
 | Antigravity CLI | `antigravity:<name>`, e.g. `antigravity:auto` | `low` `medium` `high` `xhigh` `max` |
 | Gemini CLI | `gemini-cli:<name>`, e.g. `gemini-cli:auto` | `default` |
 | Gemini API | `gemini:<name>`, e.g. `gemini:gemini-4-hydrogen` | `minimal` `low` `medium` `high` `xhigh` |

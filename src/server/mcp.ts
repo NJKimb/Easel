@@ -58,7 +58,12 @@ export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHoo
   for (const tool of TOOLS) {
     server.registerTool(
       tool.name,
-      { title: tool.title, description: tool.description, inputSchema: tool.schema.shape },
+      {
+        title: tool.title,
+        description: tool.description,
+        inputSchema: tool.schema.shape,
+        annotations: { readOnlyHint: !tool.marking, destructiveHint: false, openWorldHint: false },
+      },
       async (args: unknown) => {
         const note = hooks.beforeCall?.(tool.name) ?? null;
         const r = await runTool(tool.name, args, env);

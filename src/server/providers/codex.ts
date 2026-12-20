@@ -1,0 +1,181 @@
+// OpenAI Codex / GPT models through the Responses API client in codex-api.ts.
+
+import type { BetaContentBlockParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
+import type { ModelChoice, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
+import {
+  buildCodexInput,
+  chatCodex,
+  CODEX_EFFORTS,
+  CODEX_MODELS,
+  CODEX_PREFIX,
+  codexApiKey,
+  codexBaseUrl,
+  codexModelEfforts,
+  codexName,
+  discoverCodex,
+  isCodexModel,
+  toCodexTools,
+  type CodexInputItem,
+  type CodexTool,
+} from "./codex-api.js";
+import {
+  ProviderError,
+  replyText,
+  toolSpecs,
+  type CritiqueTurnRequest,
+  type Provider,
+  type ProviderSession,
+  type Turn,
+  type TurnEvents,
+  type TurnRequest,
+  type TurnSession,
+} from "./common.js";
+
+export { CODEX_EFFORTS, CODEX_PREFIX };
+
+const CRITIQUE_MAX_TOKENS = 4096;
+
+export class CodexProvider implements Provider {
+  readonly id = "codex" as const;
+  readonly efforts = CODEX_EFFORTS;
+  readonly defaultEffort = "high";
+  private available: string[] = [...CODEX_MODELS];
+  private readonly tools = toCodexTools(toolSpecs());
+
+  owns(model: string): boolean {
+    return isCodexModel(model);
+  }
+
+  effortsFor(model: string): readonly string[] | undefined {
+    return codexModelEfforts(codexName(model));
+  }
+
+  async refresh(): Promise<void> {
+    this.available = await discoverCodex(codexApiKey(), codexBaseUrl());
+  }
+
+  info(): ProviderInfo {
+    return {
+      id: this.id,
+      label: "Codex / OpenAI (API key)",
+      effortLabel: "Effort",
+      efforts: CODEX_EFFORTS,
+      defaultEffort: this.defaultEffort,
+      setupHint: codexApiKey()
+        ? undefined
+        : "No OpenAI API key found. Set <code>OPENAI_API_KEY</code> in your terminal, then restart Easel. On a ChatGPT plan, pick <strong>Codex (CLI)</strong> instead.",
+    };
+  }
+
+  models(defaultModel: string): ModelChoice[] {
+    const models: ModelChoice[] = this.available.map((name) => ({
+      id: CODEX_PREFIX + name,
+      label: name,
+      provider: this.id,
+      efforts: codexModelEfforts(name),
+    }));
+    if (this.owns(defaultModel) && !models.some((m) => m.id === defaultModel)) {
+      const name = codexName(defaultModel);
+      models.push({ id: defaultModel, label: name, provider: this.id, efforts: codexModelEfforts(name) });
+    }
+    return models;
+  }
+
+  open(model: string, effort: string): ProviderSession {
+    return new CodexSession(this.tools, codexName(model), effort);
+  }
+}
+
+class CodexSession implements TurnSession {
+  readonly kind = "turns" as const;
+  readonly who: string;
+  readonly autoContinue = 0;
+  /** Keep encrypted reasoning items alongside each assistant message for stateless multi-turn continuity. */
+  private readonly rawItems = new WeakMap<BetaContentBlockParam[], CodexInputItem[]>();
+  /** Automatically disabled if the org is not verified for reasoning summaries. */
+  private includeSummary = true;
+
+  constructor(
+    private readonly tools: CodexTool[],
+    private readonly model: string,
+    private readonly effort: string,
+  ) {
+    this.who = model;
+  }
+
+  async turn(req: TurnRequest, on: TurnEvents): Promise<Turn> {
+    const run = () =>
+      chatCodex({
+        apiKey: requireKey(),
+        model: this.model,
+        system: req.system,
+        input: buildCodexInput(req.messages, this.rawItems),
+        tools: this.tools,
+        effort: this.effort,
+        includeSummary: this.includeSummary,
+        signal: req.signal,
+        onThinking: on.thinking,
+        onText: on.text,
+        onBlockStart: on.blockStart,
+        onBlockDone: on.blockDone,
+      });
+
+    let turn;
+    try {
+      turn = await run();
+    } catch (err) {
+      if (err instanceof ProviderError && !err.retryable && this.includeSummary && /summary|verified/i.test(err.message)) {
+        this.includeSummary = false;
+        turn = await run();
+      } else {
+        throw err;
+      }
+    }
+    this.rawItems.set(turn.content, turn.rawItems);
+    return {
+      content: turn.content,
+      stopReason: turn.stopReason,
+      ...(turn.explanation ? { explanation: turn.explanation } : {}),
+      usage: turn.usage,
+    };
+  }
+
+  async critique(req: CritiqueTurnRequest): Promise<{ text: string | null; usage: Partial<TokenUsage> }> {
+    const apiKey = codexApiKey();
+    if (!apiKey) return { text: null, usage: {} };
+    const content: Record<string, unknown>[] = [];
+    content.push({
+      type: "input_image",
+      detail: "high",
+      image_url: `data:${req.image.mediaType};base64,${req.image.data}`,
+    });
+    content.push({ type: "input_text", text: req.text });
+
+    const turn = await chatCodex({
+      apiKey,
+      model: this.model,
+      system: req.system,
+      input: [{ type: "message", role: "user", content }],
+      tools: [],
+      effort: this.effort === "xhigh" ? "high" : this.effort,
+      includeSummary: false,
+      maxOutputTokens: CRITIQUE_MAX_TOKENS,
+      signal: req.signal,
+      onThinking: () => {},
+      onText: () => {},
+      onBlockStart: () => {},
+      onBlockDone: () => {},
+    });
+    return { text: turn.stopReason === "refusal" ? null : replyText(turn.content), usage: turn.usage };
+  }
+}
+
+function requireKey(): string {
+  const key = codexApiKey();
+  if (!key) {
+    throw new ProviderError(
+      "Codex/OpenAI could not be reached: no API key found. Set OPENAI_API_KEY in a terminal, restart Easel, and try again.",
+    );
+  }
+  return key;
+}

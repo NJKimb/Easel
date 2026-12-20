@@ -1,8 +1,10 @@
 # Setting up a model
 
-Easel can be drawn with by six kinds of model. Pick one, set it up below, then run `npm run serve -- --open` and choose it in the viewer. The viewer shows a hint under the start form when the model you picked still needs setting up.
+Easel can be drawn with by eight kinds of model. Pick one, set it up below, then run `npm run serve -- --open` and choose it in the viewer. The viewer shows a hint under the start form when the model you picked still needs setting up.
 
 - [Claude](#claude)
+- [Codex CLI (ChatGPT login)](#codex-cli-chatgpt-login)
+- [Codex / OpenAI API](#codex--openai-api)
 - [Google AI Pro, through the Antigravity CLI or the Gemini CLI](#google-ai-pro-no-api-key)
 - [Gemini API](#gemini-api)
 - [Local models with Ollama](#local-models-ollama)
@@ -24,6 +26,31 @@ Good to know:
 - Requests use automatic prompt caching.
 - On models that support it, a refused turn can be retried on a fallback model (Anthropic's server-side refusal fallback).
 - If you run Easel from Claude Code and it warns that its own `/login` is expiring or has ended, run `/login` first. Otherwise Claude Code can switch to the Console sign-in above without asking, which bills the Console organization.
+
+## Codex CLI (ChatGPT login)
+
+1. Install the Codex CLI and sign in:
+   ```
+   npm install -g @openai/codex
+   codex login
+   ```
+   (It also accepts `OPENAI_API_KEY`.)
+2. In the viewer, pick a model under **Codex (CLI)**. **Effort** sets the reasoning effort (`low` to `max`, depending on the model).
+
+To make it the default: `npm run serve -- --model codex-cli:auto`.
+
+How it works: Easel runs `codex exec --json` in an empty temporary folder with `--ignore-user-config`, disabling shell/app/browser/image-generation tools and connecting only to Easel's local bearer-protected MCP endpoint (`/mcp`).
+
+## Codex / OpenAI API
+
+1. Set an API key:
+   ```
+   set OPENAI_API_KEY=sk-...       # PowerShell: $env:OPENAI_API_KEY="sk-..."
+   ```
+   Optionally set `OPENAI_BASE_URL` for a compatible Responses API endpoint.
+2. In the viewer, pick a model under **Codex / OpenAI (API key)**. The list shows the models your key can use. **Effort** sets the reasoning effort (`low` to `xhigh` on reasoning models).
+
+To make one the default: `npm run serve -- --model codex:gpt-5.4`.
 
 ## Google AI Pro (no API key)
 

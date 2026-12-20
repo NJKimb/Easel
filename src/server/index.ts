@@ -24,6 +24,10 @@ import {
   ANTIGRAVITY_EFFORTS,
   ANTIGRAVITY_PREFIX,
   CLAUDE_EFFORTS,
+  CODEX_CLI_EFFORTS,
+  CODEX_CLI_PREFIX,
+  CODEX_EFFORTS,
+  CODEX_PREFIX,
   DEFAULT_EFFORT,
   DEFAULT_MODEL,
   GEMINI_CLI_EFFORTS,
@@ -44,7 +48,7 @@ import type { ImageFormat } from "./vision.js";
 const USAGE = `Easel: LLMs draw by hand while you watch.
 
 Usage:
-  easel serve [options]   viewer + built-in runner for Claude, Google AI Pro (CLIs), Gemini API, or Ollama models
+  easel serve [options]   viewer + built-in runner for Claude, Codex, Google AI Pro (CLIs), Gemini API, or Ollama models
   easel mcp [options]     MCP server over stdio for Claude Code, Antigravity, Gemini CLI, Claude Desktop, etc.
 
 Options:
@@ -57,10 +61,14 @@ Options:
   --max-marks <n>       marks allowed per session (default 1500)
   --max-turns <n>       model turns per session, serve only (default 160)
   --model <id>          default model, serve only (default ${DEFAULT_MODEL});
+                        Codex CLI (ChatGPT login): ${CODEX_CLI_PREFIX}auto or ${CODEX_CLI_PREFIX}<name>
+                        a Codex / OpenAI API model is written ${CODEX_PREFIX}<name>, e.g. ${CODEX_PREFIX}gpt-5.4
                         Google AI Pro (no API key): ${ANTIGRAVITY_PREFIX}auto or ${GEMINI_CLI_PREFIX}auto
                         a Gemini API model is written ${GEMINI_PREFIX}<name>, e.g. ${GEMINI_PREFIX}gemini-4-hydrogen
                         an Ollama model is written ${OLLAMA_PREFIX}<name>, e.g. ${OLLAMA_PREFIX}qwen3-vl:8b
   --effort <level>      default effort, serve only: ${CLAUDE_EFFORTS.join(", ")} (default ${DEFAULT_EFFORT});
+                        for Codex CLI: ${CODEX_CLI_EFFORTS.join(", ")};
+                        for Codex / OpenAI API models: ${CODEX_EFFORTS.join(", ")};
                         for Antigravity CLI: ${ANTIGRAVITY_EFFORTS.join(", ")};
                         for Gemini CLI: ${GEMINI_CLI_EFFORTS.join(", ")};
                         for Gemini API models: ${GEMINI_EFFORTS.join(", ")} (thinking);
