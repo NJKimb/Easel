@@ -57,6 +57,11 @@ export class OllamaProvider implements Provider {
     return isOllamaModel(model);
   }
 
+  effortsFor(model: string): readonly string[] | undefined {
+    const info = this.modelInfo(ollamaName(model));
+    return info && !info.thinking ? ["off"] : undefined;
+  }
+
   async refresh(): Promise<void> {
     this.status = await discoverOllama(this.opts.url);
   }

@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export const ANTIGRAVITY_PREFIX = "antigravity:";
-export const ANTIGRAVITY_MODELS = ["auto", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-helium"];
+export const ANTIGRAVITY_MODELS = ["auto", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-helium"];
 export const ANTIGRAVITY_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
 export const GEMINI_CLI_PREFIX = "gemini-cli:";
@@ -70,7 +70,7 @@ export interface CliRunOptions {
 
 const MODEL_RE = /^[a-zA-Z0-9._:-]+$/;
 const RESUME_ID_RE = /^[a-zA-Z0-9._-]+$/;
-const MODEL_TOKEN_RE = /\b(?:gemini|claude|orchestrator)[a-z0-9._-]*\b/i;
+const MODEL_TOKEN_RE = /\b(?:gemini|claude|orchestrator)[a-z0-9._-]*-[a-z0-9._-]+\b/i;
 const STDERR_CAP = 4096;
 
 const GEMINI_EXCLUDED_TOOLS = [

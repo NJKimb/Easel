@@ -122,6 +122,8 @@ export interface Provider {
   readonly defaultEffort: string;
   /** Whether a model id belongs to this provider. */
   owns(model: string): boolean;
+  /** Effort levels for a specific model, when they differ from the provider's list. */
+  effortsFor?(model: string): readonly string[] | undefined;
   /** Look for newly available models. Cheap; called whenever a viewer connects. */
   refresh?(): Promise<void>;
   /** How the viewer's start form should present this provider. */

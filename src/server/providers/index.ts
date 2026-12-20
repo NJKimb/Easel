@@ -43,7 +43,10 @@ export class Providers {
   /** An effort the model's provider takes: `effort` if it fits, else `fallback`, else the provider's default. */
   resolveEffort(model: string, effort: string | undefined, fallback?: string): string {
     const p = this.for(model);
-    return p ? pickEffort(p, effort, fallback) : (effort ?? fallback ?? DEFAULT_EFFORT);
+    if (!p) return effort ?? fallback ?? DEFAULT_EFFORT;
+    const efforts = p.effortsFor?.(model) ?? p.efforts;
+    const defaultEffort = efforts.includes(p.defaultEffort) ? p.defaultEffort : (efforts[0] ?? p.defaultEffort);
+    return pickEffort({ efforts, defaultEffort }, effort, fallback);
   }
 
   /** Ask the providers that discover models what is available now. */

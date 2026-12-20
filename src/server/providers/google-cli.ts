@@ -4,10 +4,12 @@
 
 import type { ModelChoice, ProviderInfo } from "../../shared/protocol.js";
 import type { AgentEvents, AgentRunRequest, AgentSession, Provider } from "./common.js";
+import { formatGeminiLabel, groupGeminiModels, resolveGeminiVariant, type GeminiModelGroup } from "./gemini-models.js";
 import {
   ANTIGRAVITY_EFFORTS,
   ANTIGRAVITY_MODELS,
   ANTIGRAVITY_PREFIX,
+  antigravityName,
   discoverAntigravity,
   discoverGeminiCli,
   GEMINI_CLI_EFFORTS,
@@ -22,14 +24,13 @@ export { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI
 
 type CliKind = "antigravity" | "gemini-cli";
 
-const AUTO_LABEL = "Auto (Google AI Pro default)";
 const SIGN_IN_TROUBLE = /sign\s*in|not signed in|login|auth/i;
 
 /** The model list for one CLI: its known models, plus the configured default if missing. */
 function cliModels(p: Provider, prefix: string, names: readonly string[], defaultModel: string, extra: Pick<ModelChoice, "usable" | "note">): ModelChoice[] {
-  const models: ModelChoice[] = names.map((name) => ({ id: prefix + name, label: name === "auto" ? AUTO_LABEL : name, provider: p.id, ...extra }));
+  const models: ModelChoice[] = names.map((name) => ({ id: prefix + name, label: formatGeminiLabel(name), provider: p.id, ...extra }));
   if (p.owns(defaultModel) && !models.some((m) => m.id === defaultModel)) {
-    models.push({ id: defaultModel, label: defaultModel.slice(prefix.length), provider: p.id, usable: extra.usable });
+    models.push({ id: defaultModel, label: formatGeminiLabel(defaultModel.slice(prefix.length)), provider: p.id, usable: extra.usable });
   }
   return models;
 }
@@ -40,8 +41,17 @@ export class AntigravityProvider implements Provider {
   readonly defaultEffort = "high";
   private status: AntigravityStatus = { installed: false, signedIn: false, models: [...ANTIGRAVITY_MODELS] };
 
+  private groups(): GeminiModelGroup[] {
+    return groupGeminiModels(this.status.models);
+  }
+
   owns(model: string): boolean {
     return model.startsWith(ANTIGRAVITY_PREFIX);
+  }
+
+  effortsFor(model: string): readonly string[] | undefined {
+    const name = antigravityName(model);
+    return this.groups().find((g) => g.id === name)?.efforts;
   }
 
   async refresh(): Promise<void> {
@@ -67,11 +77,29 @@ export class AntigravityProvider implements Provider {
   models(defaultModel: string): ModelChoice[] {
     const { installed, signedIn } = this.status;
     const note = !installed ? "agy CLI not installed" : !signedIn ? "run agy login" : undefined;
-    return cliModels(this, ANTIGRAVITY_PREFIX, this.status.models, defaultModel, { usable: installed, note });
+    const groups = this.groups();
+    const models: ModelChoice[] = groups.map((g) => ({
+      id: ANTIGRAVITY_PREFIX + g.id,
+      label: g.label,
+      provider: this.id,
+      usable: installed,
+      note,
+      efforts: g.efforts,
+    }));
+    if (this.owns(defaultModel)) {
+      const name = antigravityName(defaultModel);
+      const covered = groups.some((g) => g.id === name || Object.values(g.variants).includes(name));
+      if (!covered) {
+        models.push({ id: defaultModel, label: formatGeminiLabel(name), provider: this.id, usable: installed });
+      }
+    }
+    return models;
   }
 
   open(model: string, effort: string): AgentSession {
-    return new CliSession("antigravity", model.slice(ANTIGRAVITY_PREFIX.length), effort);
+    const raw = antigravityName(model);
+    const resolved = resolveGeminiVariant(this.groups(), raw, effort);
+    return new CliSession("antigravity", resolved.model, resolved.effort, formatGeminiLabel(raw));
   }
 }
 
@@ -108,7 +136,8 @@ export class GeminiCliProvider implements Provider {
   }
 
   open(model: string, effort: string): AgentSession {
-    return new CliSession("gemini-cli", model.slice(GEMINI_CLI_PREFIX.length), effort);
+    const name = model.slice(GEMINI_CLI_PREFIX.length);
+    return new CliSession("gemini-cli", name, effort, formatGeminiLabel(name));
   }
 }
 
@@ -122,8 +151,9 @@ class CliSession implements AgentSession {
     private readonly cli: CliKind,
     private readonly model: string,
     private readonly effort: string,
+    displayName: string = model,
   ) {
-    this.who = `${cli === "antigravity" ? "Antigravity" : "Gemini CLI"} (${model})`;
+    this.who = `${cli === "antigravity" ? "Antigravity" : "Gemini CLI"} (${displayName})`;
   }
 
   get resumable(): boolean {

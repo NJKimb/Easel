@@ -14,6 +14,7 @@ import {
   type TurnEvents,
   type TurnRequest,
 } from "./common.js";
+import { formatGeminiLabel, groupGeminiModels, resolveGeminiVariant, type GeminiModelGroup } from "./gemini-models.js";
 import {
   buildGeminiContents,
   chatGemini,
@@ -40,8 +41,17 @@ export class GeminiProvider implements Provider {
   private available: string[] = [...GEMINI_MODELS];
   private readonly tools = toGeminiTools(toolSpecs());
 
+  private groups(): GeminiModelGroup[] {
+    return groupGeminiModels(this.available);
+  }
+
   owns(model: string): boolean {
     return isGeminiModel(model);
+  }
+
+  effortsFor(model: string): readonly string[] | undefined {
+    const name = geminiName(model);
+    return this.groups().find((g) => g.id === name)?.efforts;
   }
 
   async refresh(): Promise<void> {
@@ -62,15 +72,26 @@ export class GeminiProvider implements Provider {
   }
 
   models(defaultModel: string): ModelChoice[] {
-    const models: ModelChoice[] = this.available.map((name) => ({ id: GEMINI_PREFIX + name, label: name, provider: this.id }));
-    if (this.owns(defaultModel) && !models.some((m) => m.id === defaultModel)) {
-      models.push({ id: defaultModel, label: geminiName(defaultModel), provider: this.id });
+    const groups = this.groups();
+    const models: ModelChoice[] = groups.map((g) => ({
+      id: GEMINI_PREFIX + g.id,
+      label: g.label,
+      provider: this.id,
+      efforts: g.efforts,
+    }));
+    if (this.owns(defaultModel)) {
+      const name = geminiName(defaultModel);
+      const covered = groups.some((g) => g.id === name || Object.values(g.variants).includes(name));
+      if (!covered) {
+        models.push({ id: defaultModel, label: formatGeminiLabel(name), provider: this.id });
+      }
     }
     return models;
   }
 
   open(model: string, effort: string): ProviderSession {
-    return new GeminiSession(this.tools, geminiName(model), effort);
+    const resolved = resolveGeminiVariant(this.groups(), geminiName(model), effort);
+    return new GeminiSession(this.tools, resolved.model, resolved.effort);
   }
 }
 
