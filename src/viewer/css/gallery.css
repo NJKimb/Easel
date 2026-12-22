@@ -1,0 +1,284 @@
+/* The gallery of recorded drawings. */
+
+#sessions {
+  width: min(1240px, 95vw);
+  height: min(900px, 92vh);
+  max-height: none;
+  overflow: hidden;
+}
+
+/* only while it is open: a closed dialog must stay hidden */
+#sessions[open] {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+}
+
+.gallery-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--line);
+}
+
+.gallery-head h2 {
+  margin: 0 8px 0 0;
+  font-size: 17px;
+}
+
+.gallery-head input[type="search"] {
+  flex: 1;
+  min-width: 120px;
+  max-width: 380px;
+}
+
+.gallery-head input[type="search"],
+.gallery-head select {
+  height: 34px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+  font-size: 13.5px;
+}
+
+.gallery-head select {
+  max-width: 220px;
+}
+
+.gallery-empties {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--muted);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+#sessions-close {
+  margin-left: auto;
+}
+
+.gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+  align-content: start;
+  gap: 26px 22px;
+  padding: 20px;
+  overflow-y: auto;
+}
+
+.gallery > .empty {
+  grid-column: 1 / -1;
+}
+
+.tile {
+  position: relative;
+  min-width: 0;
+  content-visibility: auto; /* tiles far down cost nothing until they are scrolled to */
+  contain-intrinsic-size: auto 330px;
+}
+
+.tile.busy {
+  opacity: 0.6;
+}
+
+.tile-open {
+  display: block;
+  width: 100%;
+  padding: 0;
+  overflow: hidden;
+  aspect-ratio: 4 / 3;
+  border-radius: 6px;
+  background: var(--tint);
+}
+
+.tile-open img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.tile.picked .tile-open {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent);
+}
+
+.tile-blank {
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.tile-pick {
+  position: absolute;
+  top: 9px;
+  left: 9px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 9px 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--float);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.tile-pick input,
+.gallery-empties input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.tile-text {
+  padding-top: 9px;
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.tile-text h3 {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* the artist's own title, in the artist's hand */
+.tile-text h3.signed {
+  font-family: var(--serif);
+  font-size: 16.5px;
+  font-style: italic;
+  font-weight: 400;
+}
+
+.tile-text p {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tile-prompt,
+.tile-facts {
+  color: var(--muted);
+}
+
+.tile-model {
+  color: var(--muted);
+}
+
+.tile-model b {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.tile-text .wrong {
+  white-space: normal;
+}
+
+.tile-actions {
+  display: flex;
+  gap: 16px;
+  padding-top: 3px;
+}
+
+/* with a mouse, the actions wait until the pointer (or the keyboard) is on the tile */
+@media (hover: hover) {
+  .tile-actions,
+  .tile-pick {
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+  .tile:hover .tile-actions,
+  .tile:focus-within .tile-actions,
+  .tile:hover .tile-pick,
+  .tile:focus-within .tile-pick,
+  .tile.picked .tile-pick,
+  .gallery:has(.picked) .tile-pick {
+    opacity: 1;
+  }
+}
+
+.gallery-tray {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--line);
+  background: var(--card);
+  font-size: 13.5px;
+}
+
+.gallery-tray span {
+  flex: 1;
+}
+
+/* ---------------------------------------------------------------- a question */
+
+.ask {
+  width: min(440px, 92vw);
+  padding: 20px 22px;
+}
+
+.ask h2 {
+  margin: 0 0 8px;
+  font-size: 17px;
+}
+
+.ask p {
+  margin: 0 0 14px;
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.ask p b {
+  color: var(--ink);
+}
+
+.ask-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+@media (max-width: 900px) {
+  #sessions {
+    width: 100vw;
+    max-width: none;
+    height: 100dvh;
+    border: none;
+    border-radius: 0;
+  }
+  .gallery-head {
+    flex-wrap: wrap;
+    padding: 12px;
+  }
+  .gallery-head input[type="search"] {
+    order: 1;
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .gallery-head select {
+    order: 2;
+    flex: 1;
+    min-width: 0;
+  }
+  .gallery-empties {
+    order: 3;
+    flex-basis: 100%;
+  }
+  .gallery {
+    grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+    padding: 14px;
+  }
+  .gallery-tray {
+    flex-wrap: wrap;
+    padding: 10px 14px;
+  }
+}

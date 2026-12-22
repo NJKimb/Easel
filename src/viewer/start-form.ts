@@ -1,27 +1,57 @@
-// The start form: the prompt, an optional reference image, the model and its settings.
+// The start form: what to draw, or how to carry on with an earlier drawing, an optional
+// reference image, the model and its settings, and the paper. It remembers the last settings
+// on this device, and never touches what the person has typed or picked.
 
 import { chooseEffort } from "../shared/effort.js";
-import type { ClientMsg, ProviderInfo, RunnerChoices, ServerMsg } from "../shared/protocol.js";
-import { $, openLightbox } from "./dom.js";
+import type { ClientMsg, ProviderInfo, RunnerChoices, ServerMsg, SessionMeta, Status } from "../shared/protocol.js";
+import { $, el, openLightbox } from "./dom.js";
+import { chooseModel, chooseSheet, lastTime, rememberSettings, sheetKey, type Remembered } from "./last-settings.js";
+import { CARRY_ON, IDEAS, PAPERS, paperName, pick } from "./suggestions.js";
 
 /** What the form needs from the rest of the viewer. */
 export interface StartFormHost {
   send(msg: ClientMsg): void;
   /** why a drawing can't be started right now, or null if it can */
   blocked(): string | null;
+  /** the form has opened or closed */
+  changed(open: boolean): void;
 }
 
 let host: StartFormHost;
 let choices: RunnerChoices | null = null;
 let pendingStartId: string | null = null;
 let startSeq = 0;
+let starting = false;
+/** the drawing to carry on with, if any */
+let carrying: SessionMeta | null = null;
+/** what was in the box before that */
+let setAside = "";
+/** the drawing that was up when the connection went away in the middle of starting another; null if that didn't happen */
+let lostDuring: string | null = null;
+/** the person asked for the form, so it stays until they close it or a drawing starts */
+let asked = false;
+let status: Status | null = null;
 
-/** Fill the model list, grouped by provider, keeping the person's pick across reconnects. */
-export function fillModels(r: RunnerChoices): void {
+const prompt = $<HTMLTextAreaElement>("prompt");
+const modelBox = $<HTMLSelectElement>("model");
+const effortBox = $<HTMLSelectElement>("effort");
+const sizeBox = $<HTMLSelectElement>("canvas");
+
+/** what the person picked by hand in this visit */
+let pickedModel: string | null = null;
+let pickedEffort: string | null = null;
+let pickedPaper = false;
+let pickedSize = false;
+
+// ------------------------------------------------------------------- the model and its effort
+
+/** Show this list of models, grouped by provider. */
+function fillModels(r: RunnerChoices): void {
+  const same = JSON.stringify(r) === JSON.stringify(choices);
   choices = r;
-  const sel = $<HTMLSelectElement>("model");
-  const keep = sel.value || r.defaultModel;
-  sel.replaceChildren();
+  if (same) return;
+  const shown = modelBox.value || null;
+  modelBox.replaceChildren();
   for (const provider of r.providers) {
     const models = r.models.filter((m) => m.provider === provider.id);
     if (!models.length) continue;
@@ -32,26 +62,41 @@ export function fillModels(r: RunnerChoices): void {
       o.disabled = m.usable === false;
       group.append(o);
     }
-    sel.append(group);
+    modelBox.append(group);
   }
-  const usable = r.models.filter((m) => m.usable !== false);
-  sel.value = usable.some((m) => m.id === keep) ? keep : (usable[0]?.id ?? "");
+  modelBox.value = chooseModel(r, pickedModel, lastTime(), shown);
   modelChanged();
+  layPaper(r);
 }
+
+let waitingChoices: RunnerChoices | null = null;
+
+/** A fresh list of models, after the hello. While the person has the list open it waits, so nothing moves under their hand. */
+export function updateChoices(r: RunnerChoices): void {
+  if (document.activeElement === modelBox || document.activeElement === effortBox) waitingChoices = r;
+  else fillModels(r);
+}
+
+for (const box of [modelBox, effortBox])
+  box.addEventListener("blur", () => {
+    if (waitingChoices) fillModels(waitingChoices);
+    waitingChoices = null;
+  });
 
 /** The effort control follows the selected model's provider (an effort level, a thinking level, thinking off/on). */
 function modelChanged(): void {
   const r = choices;
   if (!r) return;
-  const m = r.models.find((x) => x.id === $<HTMLSelectElement>("model").value);
+  const m = r.models.find((x) => x.id === modelBox.value);
   const provider = r.providers.find((p) => p.id === m?.provider) ?? r.providers[0];
   if (!provider) return;
-  const sel = $<HTMLSelectElement>("effort");
   const values = m?.efforts ?? provider.efforts;
-  const keep = chooseEffort(values, provider.defaultEffort, sel.value || undefined, r.defaultEffort);
-  sel.replaceChildren(...values.map((v) => new Option(v, v)));
-  sel.value = keep;
-  sel.disabled = values.length <= 1;
+  const last = lastTime();
+  const wanted = pickedEffort ?? (last.model === modelBox.value ? last.effort : undefined);
+  const effort = chooseEffort(values, provider.defaultEffort, wanted, r.defaultEffort);
+  effortBox.replaceChildren(...values.map((v) => new Option(v, v)));
+  effortBox.value = effort;
+  effortBox.disabled = values.length <= 1;
   $("effort-label").textContent = provider.effortLabel;
   showSetupHints(r, provider.id);
 }
@@ -59,35 +104,217 @@ function modelChanged(): void {
 /** Setup hints: for the selected model's provider, and for any provider that lists no models at all. */
 function showSetupHints(r: RunnerChoices, selected: ProviderInfo["id"]): void {
   const hints = r.providers.filter((p) => p.setupHint && (p.id === selected || !r.models.some((m) => m.provider === p.id)));
-  const box = $("setup-hints");
-  box.replaceChildren(
+  $("setup-hints").replaceChildren(
     ...hints.map((p) => {
-      const el = document.createElement("p");
-      el.className = p.id === selected ? "hint" : "hint muted";
-      el.innerHTML = p.setupHint!;
-      return el;
+      const line = el("p", p.id === selected ? "hint" : "hint muted");
+      line.innerHTML = p.setupHint!; // written by the server's own provider modules
+      return line;
     }),
   );
 }
 
-$("model").addEventListener("change", modelChanged);
+modelBox.addEventListener("change", () => {
+  pickedModel = modelBox.value;
+  modelChanged();
+});
+effortBox.addEventListener("change", () => (pickedEffort = effortBox.value));
+
+// ------------------------------------------------------------------- the paper
+
+let paper = PAPERS[0].color;
+
+function choosePaper(color: string): void {
+  paper = color.toLowerCase();
+  $("paper-name").textContent = paperName(paper);
+  const known = PAPERS.some((p) => p.color === paper);
+  for (const input of $("papers").querySelectorAll<HTMLInputElement>("input[type=radio]")) input.checked = known && input.value === paper;
+  const own = $("papers").querySelector<HTMLInputElement>("input[type=color]")!;
+  own.value = paper;
+  own.parentElement!.classList.toggle("on", !known);
+  own.parentElement!.style.setProperty("--paper", known ? "" : paper);
+}
+
+/** Put out the paper of last time, or the one Easel was started with. */
+function layPaper(r: RunnerChoices): void {
+  const sheet = chooseSheet(r.sheet, lastTime());
+  if (!pickedPaper && /^#[0-9a-f]{6}$/i.test(sheet.paper ?? "")) choosePaper(sheet.paper!);
+  if (!pickedSize && [...sizeBox.options].some((o) => o.value === sheet.canvas)) sizeBox.value = sheet.canvas!;
+}
+
+sizeBox.addEventListener("change", () => (pickedSize = true));
+$("papers").addEventListener("input", () => (pickedPaper = true));
+
+function buildPapers(): void {
+  const swatches = PAPERS.map(({ name, color }) => {
+    const input = el("input");
+    input.type = "radio";
+    input.name = "paper";
+    input.value = color;
+    input.setAttribute("aria-label", name);
+    input.addEventListener("change", () => choosePaper(color));
+    const swatch = el("label", "swatch");
+    swatch.title = name;
+    swatch.style.setProperty("--paper", color);
+    swatch.append(input);
+    return swatch;
+  });
+  const own = el("input");
+  own.type = "color";
+  own.setAttribute("aria-label", "A color of your own");
+  own.addEventListener("input", () => choosePaper(own.value));
+  const swatch = el("label", "swatch own");
+  swatch.title = "A color of your own";
+  swatch.append(own);
+  $("papers").replaceChildren(...swatches, swatch);
+}
+
+// ------------------------------------------------------------------- ideas
+
+let offered: readonly { label: string; prompt: string }[] = [];
+
+/** A few things to draw, one tap away. Picking one puts it in the box, where it can still be changed. */
+function offerIdeas(): void {
+  const row = $("ideas");
+  offered = carrying ? CARRY_ON : pick(IDEAS, 3, offered);
+  const chips = offered.map((idea) => {
+    const b = el("button", "chip", idea.label);
+    b.type = "button";
+    b.title = idea.prompt;
+    b.addEventListener("click", () => write(idea.prompt));
+    return b;
+  });
+  if (!carrying) {
+    const dice = el("button", "chip dice");
+    dice.type = "button";
+    dice.title = "Put any idea in the box; press it again for another";
+    dice.innerHTML = '<svg aria-hidden="true"><use href="#i-dice" /></svg>';
+    dice.append("Surprise me");
+    dice.addEventListener("click", () => write(pick(IDEAS, 1, IDEAS.filter((i) => i.prompt === prompt.value))[0].prompt));
+    chips.push(dice);
+  }
+  row.replaceChildren(...chips);
+}
+
+function write(text: string): void {
+  prompt.focus();
+  prompt.select();
+  // typed rather than set where the browser allows it, so Ctrl+Z brings back what was there
+  if (!document.execCommand("insertText", false, text)) prompt.value = text;
+  setStartError(null);
+}
+
+// ------------------------------------------------------------------- opening and closing
+
+/** Whether the form is on screen. */
+export const isStartFormOpen = () => !$("start").classList.contains("hidden");
+
+const RESTING: readonly Status["state"][] = ["idle", "done", "stopped", "error", "waiting"];
+
+/** Show the form if it was asked for, or if nothing has been drawn yet; offer it when the artist rests. */
+function place(): void {
+  const can = choices !== null;
+  const fresh = !status || (status.state === "idle" && !status.sessionId);
+  const open = can && (asked || fresh || starting);
+  const was = isStartFormOpen();
+  $("start").classList.toggle("hidden", !open);
+  $("start-close").classList.toggle("hidden", fresh && !carrying);
+  $("new-btn").classList.toggle("hidden", open || !can || !status || !RESTING.includes(status.state));
+  if (open !== was) {
+    if (open) offerIdeas();
+    host.changed(open);
+  }
+}
+
+/** The person wants a new drawing. False if this isn't the time. */
+export function openStartForm(): boolean {
+  if (!choices || isStartFormOpen() || (status && !RESTING.includes(status.state))) return false;
+  asked = true;
+  place();
+  prompt.focus();
+  prompt.select();
+  return true;
+}
+
+function closeStartForm(): void {
+  asked = false;
+  const carried = carrying !== null;
+  carryOnWith(null);
+  if (setAside) prompt.value = setAside;
+  setAside = "";
+  setStartError(null);
+  place();
+  if (carried) offerIdeas(); // on a blank sheet the form stays, for a new drawing
+}
+
+$("new-btn").addEventListener("click", openStartForm);
+$("start-close").addEventListener("click", closeStartForm);
 
 /** A fresh connection: offer the server's models, or hide the form when an MCP client does the drawing. */
 export function setupStartForm(msg: Extract<ServerMsg, { type: "hello" }>): void {
-  const form = $("start");
-  const r = msg.runner;
-  if (msg.mode !== "runner" || !r) {
-    form.classList.add("hidden");
-    $("new-btn").classList.add("hidden");
-    $<HTMLInputElement>("nudge-text").placeholder = "Say something to the artist (sent with its next tool result)…";
+  status = msg.status;
+  if (msg.mode !== "runner" || !msg.runner) {
+    choices = null;
+    place();
     return;
   }
-  fillModels(r);
-  const fresh = !msg.status.sessionId && msg.status.state === "idle";
-  form.classList.toggle("hidden", !fresh);
-  if (fresh) $<HTMLTextAreaElement>("prompt").focus();
+  const first = choices === null;
+  if (lostDuring !== null && msg.status.sessionId && msg.status.sessionId !== lostDuring) {
+    // the drawing we never heard back about did begin
+    lostDuring = null;
+    closeStartForm();
+  }
+  fillModels(msg.runner);
+  place();
+  if (first && isStartFormOpen() && matchMedia("(pointer: fine)").matches) prompt.focus({ preventScroll: true });
 }
 
+/** The drawing has moved on: the form makes room for it, or is offered again. */
+export function followStatus(s: Status): void {
+  status = s;
+  place();
+}
+
+// ------------------------------------------------------------------- carrying on
+
+function carryOnWith(meta: SessionMeta | null): void {
+  carrying = meta;
+  $("carry").classList.toggle("hidden", !meta);
+  $("paper-row").classList.toggle("hidden", !!meta);
+  $("prompt-label").textContent = meta ? "How should it go on?" : "What should the artist draw?";
+  prompt.placeholder = meta ? "Add a flock of birds over the water" : "A lighthouse on a cliff at sunset";
+  if (meta) {
+    $("carry-title").textContent = meta.title?.trim() || meta.prompt?.trim() || "an earlier drawing";
+    const thumb = $<HTMLImageElement>("carry-thumb");
+    thumb.src = `/api/sessions/${encodeURIComponent(meta.id)}/final.png`;
+    thumb.classList.remove("gone");
+  }
+  syncSubmitButton();
+}
+
+$("carry-thumb").addEventListener("error", () => $("carry-thumb").classList.add("gone"));
+
+$("carry-drop").addEventListener("click", () => {
+  carryOnWith(null);
+  if (!prompt.value.trim()) prompt.value = setAside;
+  setAside = "";
+  offerIdeas();
+  place();
+  prompt.focus();
+});
+
+/** Open the form for carrying on with a recorded drawing, on its own paper and with everything that is on it. */
+export function continueFrom(meta: SessionMeta): void {
+  if (!choices) return; // an MCP client does the drawing here
+  asked = true;
+  // what was typed for another drawing says nothing about this one: it comes back afterwards
+  if (!carrying) setAside = prompt.value;
+  carryOnWith(meta);
+  prompt.value = "";
+  setStartError(null);
+  place();
+  offerIdeas();
+  prompt.focus();
+}
 
 // ------------------------------------------------------------------- reference image
 
@@ -102,14 +329,6 @@ interface PendingReference {
 
 let pendingRef: PendingReference | null = null;
 let refBusy = false;
-let starting = false;
-
-function syncSubmitButton(): void {
-  const btn = $("start").querySelector('button[type="submit"]') as HTMLButtonElement | null;
-  if (!btn) return;
-  btn.disabled = refBusy || starting;
-  btn.textContent = refBusy ? "Loading reference…" : starting ? "Starting…" : "Start drawing";
-}
 
 function setRefError(msg: string | null): void {
   const el = $("ref-error");
@@ -294,12 +513,34 @@ $("start").addEventListener("paste", (e) => {
   }
 });
 
+// ------------------------------------------------------------------- starting
+
+function syncSubmitButton(): void {
+  $<HTMLButtonElement>("start-btn").disabled = refBusy || starting;
+  $("start-label").textContent = refBusy ? "Loading the reference…" : starting ? "Starting…" : carrying ? "Carry on drawing" : "Start drawing";
+  $("start-keys").classList.toggle("hidden", refBusy || starting);
+}
+
+function setStartError(text: string | null): void {
+  const line = $("start-error");
+  line.textContent = text ?? "";
+  line.classList.toggle("hidden", !text);
+}
+
+prompt.addEventListener("input", () => setStartError(null));
+
+$("start").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey)) return;
+  e.preventDefault();
+  $<HTMLFormElement>("start").requestSubmit();
+});
+
 $("start").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (refBusy || starting) return;
   const reason = host.blocked();
   if (reason) {
-    setRefError(reason);
+    setStartError(reason);
     return;
   }
   const rawUrl = $<HTMLInputElement>("ref-url").value.trim();
@@ -307,50 +548,54 @@ $("start").addEventListener("submit", async (e) => {
     const ok = await loadReferenceUrl(rawUrl);
     if (!ok) return;
   }
-  const prompt = $<HTMLTextAreaElement>("prompt").value.trim();
-  if (!prompt && !pendingRef?.id) {
-    $<HTMLTextAreaElement>("prompt").focus();
+  const text = prompt.value.trim();
+  if (!text && (carrying || !pendingRef?.id)) {
+    setStartError(carrying ? "Say how it should go on, or take one of the ideas." : "Say what to draw, or take one of the ideas.");
+    prompt.focus();
     return;
   }
   // the connection may have dropped while the reference image loaded
   const late = host.blocked();
   if (late) {
-    setRefError(late);
+    setStartError(late);
     return;
   }
   const requestId = `s${++startSeq}`;
   pendingStartId = requestId;
   starting = true;
+  lostDuring = null;
   syncSubmitButton();
-  setRefError(null);
+  setStartError(null);
   host.send({
     type: "start",
     requestId,
-    prompt,
-    model: $<HTMLSelectElement>("model").value,
-    effort: $<HTMLSelectElement>("effort").value,
-    canvas: $<HTMLSelectElement>("canvas").value,
-    paper: $<HTMLInputElement>("paper").value,
+    prompt: text,
+    model: modelBox.value,
+    effort: effortBox.value,
+    ...(carrying ? { continueFrom: carrying.id } : { canvas: sizeBox.value, paper }),
     ...(pendingRef ? { referenceId: pendingRef.id } : {}),
   });
 });
 
-$("new-btn").addEventListener("click", () => {
-  $("start").classList.remove("hidden");
-  $("new-btn").classList.add("hidden");
-  $<HTMLTextAreaElement>("prompt").focus();
-});
-
-/** The server's answer to a start request. */
+/** The server's answer to a start request. What was typed stays in the box: it is still there if starting failed, and for the next variation if not. */
 export function startReplied(msg: Extract<ServerMsg, { type: "start_reply" }>): void {
   if (!pendingStartId || (msg.requestId && msg.requestId !== pendingStartId)) return;
   startSettled();
   if (msg.ok) {
+    const last: Remembered = {
+      model: modelBox.value,
+      effort: effortBox.value,
+      canvas: sizeBox.value,
+      paper,
+      serverModel: choices?.defaultModel ?? "",
+      serverSheet: sheetKey(choices?.sheet),
+    };
+    rememberSettings(last);
     clearReference();
-    $("start").classList.add("hidden");
+    closeStartForm();
     return;
   }
-  setRefError(msg.error ?? "Could not start drawing.");
+  setStartError(msg.error ?? "The drawing could not be started.");
   if (/reference/i.test(msg.error ?? "")) {
     pendingRef = null;
     $("ref-preview").classList.add("hidden");
@@ -359,12 +604,29 @@ export function startReplied(msg: Extract<ServerMsg, { type: "start_reply" }>): 
 }
 
 /** No answer is coming any more (or it has come): the button works again. */
-export function startSettled(): void {
+function startSettled(): void {
   pendingStartId = null;
   starting = false;
   syncSubmitButton();
 }
 
+/**
+ * The connection went away. A drawing that was being started may or may not have begun; a hello
+ * will tell. `onPurpose`: the page hung up itself, so nothing is wrong.
+ */
+export function connectionLost(onPurpose = false): void {
+  if (starting) {
+    if (!onPurpose) setStartError("The connection was lost while starting. Your prompt is still here: try again in a moment.");
+    lostDuring = status?.sessionId ?? "";
+  }
+  startSettled();
+}
+
 export function initStartForm(h: StartFormHost): void {
   host = h;
+  buildPapers();
+  choosePaper(PAPERS[0].color);
+  $("start-keys").textContent = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ Enter" : "Ctrl Enter";
+  carryOnWith(null);
+  offerIdeas();
 }

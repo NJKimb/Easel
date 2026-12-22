@@ -1,7 +1,10 @@
 /* The viewer's styles, bundled into one file by scripts/build-viewer.mjs. */
 @import "./css/base.css";
+@import "./css/desk.css";
 @import "./css/side.css";
 @import "./css/start.css";
 @import "./css/dialogs.css";
 @import "./css/replay.css";
+@import "./css/gallery.css";
+@import "./css/compare.css";
 @import "./css/responsive.css";

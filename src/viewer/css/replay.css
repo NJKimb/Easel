@@ -1,89 +1,320 @@
-/* Recordings: the list and the player. */
+/* The player under a replay, its scrub bar (also used when comparing), and the save dialog. */
 
-.replay-banner {
+.player {
+  display: grid;
+  gap: 8px;
+  padding: 10px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.player-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.player-keys {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.player-keys button {
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-color: transparent;
+  border-radius: 50%;
+  background: none;
+}
+
+.player-keys button:hover:not(:disabled) {
+  background: var(--tint-hover);
+}
+
+.player-keys .big {
+  width: 40px;
+  height: 40px;
+  margin: 0 4px;
+  background: var(--solid);
+  color: var(--on-solid);
+}
+
+.player-keys .big:hover:not(:disabled) {
+  background: var(--solid-hover);
+}
+
+.icon {
+  display: block;
+  width: 20px;
+  height: 20px;
+}
+
+.player-time {
+  font-size: 13.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.player-time b {
+  color: var(--ink);
+}
+
+.player-what {
+  flex: 1;
+  min-width: 0;
+  display: grid;
+  line-height: 1.35;
+}
+
+.player-what > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.player-what b {
+  font-size: 14px;
+}
+
+.player-what span {
+  font-size: 12.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.player-actions {
+  display: flex;
+  gap: 8px;
+}
+
+/* ---------------------------------------------------------------- the scrub bar */
+
+.scrub {
+  --at: 0%;
+  position: relative;
+  padding: 2px 0;
+  cursor: pointer;
+  touch-action: none; /* dragging it must not scroll the page */
+  user-select: none;
+  border-radius: 6px;
+}
+
+.scrub:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
+}
+
+.scrub-lanes {
+  display: grid;
+  gap: 6px;
+}
+
+.lane {
+  position: relative;
+  height: 34px;
+  border-bottom: 1px solid var(--line-strong);
+  margin-bottom: 9px; /* the ticks hang here */
+}
+
+.lane svg {
   position: absolute;
-  top: 10px;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.lane .ahead {
+  color: var(--line);
+}
+
+.lane .behind {
+  color: var(--muted);
+  opacity: 0.8;
+  clip-path: inset(0 calc(100% - var(--at) / var(--span)) 0 0);
+}
+
+.tick {
+  position: absolute;
+  top: calc(100% + 3px);
+  width: 3px;
+  height: 6px;
+  margin-left: -1.5px;
+  border-radius: 1px;
+  background: var(--amber);
+}
+
+.tick.message {
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border-radius: 50% 50% 50% 0;
+  background: var(--blue);
+}
+
+.tick.finish {
+  width: 8px;
+  height: 8px;
+  margin-left: -4px;
+  border-radius: 1px;
+  background: var(--green);
+  transform: rotate(45deg);
+}
+
+.scrub-head {
+  position: absolute;
+  top: -1px;
+  bottom: 3px;
+  left: var(--at);
+  width: 2px;
+  margin-left: -1px;
+  border-radius: 1px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.scrub-head::before {
+  content: "";
+  position: absolute;
   left: 50%;
+  top: -4px;
+  width: 10px;
+  height: 10px;
+  margin-left: -5px;
+  border-radius: 50%;
+  background: var(--accent);
+  transition: scale 0.12s;
+}
+
+.scrub:hover .scrub-head::before,
+.scrub.held .scrub-head::before {
+  scale: 1.35;
+}
+
+.scrub-tip {
+  position: absolute;
+  bottom: calc(100% + 10px);
   transform: translateX(-50%);
+  width: max-content;
+  max-width: min(320px, 80vw);
+  padding: 7px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--float);
+  box-shadow: var(--shadow-float);
+  font-size: 12.5px;
+  line-height: 1.4;
+  pointer-events: none;
+  z-index: 30;
+}
+
+.scrub-tip b {
+  display: block;
+  font-variant-numeric: tabular-nums;
+}
+
+.scrub-tip span {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--muted);
+}
+
+/* ---------------------------------------------------------------- saving */
+
+#save {
+  width: min(520px, 94vw);
+}
+
+#save h2 {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#save .dialog-head {
+  gap: 16px;
+}
+
+.save-body {
+  padding: 4px 18px 18px;
+}
+
+.save-body h3 {
+  margin: 14px 0 8px;
+  font-size: 13px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.save-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.save-working {
   display: flex;
   align-items: center;
   gap: 12px;
-  background: var(--ink);
-  color: #fff;
-  border-radius: 999px;
-  padding: 6px 8px 6px 16px;
+  margin-top: 18px;
+}
+
+.save-working progress {
+  flex: 1;
+  height: 6px;
+  accent-color: var(--accent);
+}
+
+#save-message {
+  margin: 12px 0 0;
+  min-height: 1.45em;
   font-size: 13px;
-  z-index: 20;
-}
-
-.replay-banner button {
-  background: #fff;
-  color: var(--ink);
-  border: none;
-  font-size: 13px;
-  padding: 4px 10px;
-  border-radius: 999px;
-}
-
-.replay-banner .progress {
-  width: 160px;
-  height: 4px;
-  border-radius: 2px;
-  background: rgba(255, 255, 255, 0.25);
-  overflow: hidden;
-}
-
-.replay-banner .progress div {
-  height: 100%;
-  width: 0;
-  background: #fff;
-}
-
-#sessions {
-  width: min(760px, 92vw);
-  max-height: 80vh;
-}
-
-.sessions-list {
-  padding: 12px;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 12px;
-  overflow-y: auto;
-  max-height: calc(80vh - 60px);
-}
-
-.session {
-  border: 1px solid var(--line);
-  border-radius: 10px;
-  overflow: hidden;
-  background: #fff;
-  cursor: pointer;
-  text-align: left;
-  padding: 0;
-  white-space: normal;
-}
-
-.session img {
-  display: block;
-  width: 100%;
-  aspect-ratio: 4 / 3;
-  object-fit: contain;
-  background: #f4f0e7;
-  border-bottom: 1px solid var(--line);
-}
-
-.session .meta {
-  padding: 8px 10px;
-  font-size: 12.5px;
-  line-height: 1.4;
-}
-
-.session .meta b {
-  display: block;
-  font-size: 13.5px;
-}
-
-.session .meta span {
+  line-height: 1.45;
   color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.wrong,
+#save-message.wrong {
+  color: var(--red);
+}
+
+@media (max-width: 900px) {
+  /* the player takes its room from the log, not from the picture */
+  body.replaying main {
+    grid-template-rows: minmax(0, 68fr) minmax(0, 32fr);
+  }
+  .player {
+    padding: 8px 12px;
+  }
+  .player-row {
+    flex-wrap: wrap;
+    gap: 6px 12px;
+  }
+  .player-what {
+    order: 3;
+    flex-basis: 100%;
+  }
+  .player-actions {
+    order: 4;
+    flex-basis: 100%;
+  }
+  .player-actions button {
+    flex: 1;
+    padding: 6px;
+  }
+  .lane {
+    height: 24px;
+  }
+}
+
+/* while a recording is on the stage, there is nothing to start */
+.replaying #start {
+  display: none;
 }

@@ -3,25 +3,52 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
     <title>Easel</title>
+    <link id="favicon" rel="icon" href="data:," />
     <link rel="stylesheet" href="styles.css" />
+    <script>
+      // a remembered day or night applies before anything is painted; theme.ts does the rest
+      try {
+        const theme = localStorage.getItem("easel.theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
   </head>
   <body>
+    <svg width="0" height="0" class="sprites" aria-hidden="true">
+      <symbol id="i-sun" viewBox="0 0 20 20"><circle cx="10" cy="10" r="3.4" /><path d="M10 2.4v1.8M10 15.8v1.8M2.4 10h1.8M15.8 10h1.8M4.6 4.6l1.3 1.3M14.1 14.1l1.3 1.3M4.6 15.4l1.3-1.3M14.1 5.9l1.3-1.3" /></symbol>
+      <symbol id="i-moon" viewBox="0 0 20 20"><path d="M16.3 11.9A6.7 6.7 0 0 1 8.1 3.7a6.7 6.7 0 1 0 8.2 8.2z" /></symbol>
+      <symbol id="i-layers" viewBox="0 0 20 20"><path d="M10 3 17 6.8 10 10.6 3 6.8zM3.4 10.2 10 13.8l6.6-3.6M3.4 13.4 10 17l6.6-3.6" /></symbol>
+      <symbol id="i-sound" viewBox="0 0 20 20"><path d="M3.2 7.8v4.4h2.9l3.9 3.2V4.6L6.1 7.8zM12.9 7.4a3.7 3.7 0 0 1 0 5.2M15.1 5.2a6.8 6.8 0 0 1 0 9.6" /></symbol>
+      <symbol id="i-mute" viewBox="0 0 20 20"><path d="M3.2 7.8v4.4h2.9l3.9 3.2V4.6L6.1 7.8zM13 8l4 4M17 8l-4 4" /></symbol>
+      <symbol id="i-follow" viewBox="0 0 20 20"><path d="M12.6 4.2l3.2 3.2-7.6 7.6-4 .8.8-4zM3 6.4V3h3.4M17 13.6V17h-3.4" /></symbol>
+      <symbol id="i-minus" viewBox="0 0 20 20"><path d="M5 10h10" /></symbol>
+      <symbol id="i-plus" viewBox="0 0 20 20"><path d="M5 10h10M10 5v10" /></symbol>
+      <symbol id="i-close" viewBox="0 0 20 20"><path d="M5.5 5.5l9 9M14.5 5.5l-9 9" /></symbol>
+      <symbol id="i-down" viewBox="0 0 20 20"><path d="M10 4.5v11M5.5 11l4.5 4.5 4.5-4.5" /></symbol>
+      <symbol id="i-dice" viewBox="0 0 20 20"><rect x="3.4" y="3.4" width="13.2" height="13.2" rx="3" /><path d="M7.2 7.2h.01M12.8 7.2h.01M10 10h.01M7.2 12.8h.01M12.8 12.8h.01" stroke-width="2.2" /></symbol>
+    </svg>
     <header class="top">
       <div class="brand">
         <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
           <path d="M6 26 L16 5 L26 26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
           <path d="M10.5 17 H21.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
-          <circle cx="16" cy="5" r="2.6" fill="#c0532b" />
+          <circle class="bead" cx="16" cy="5" r="2.6" />
         </svg>
         <span class="name">Easel</span>
         <span class="mode" id="mode"></span>
       </div>
-      <div class="status" id="status" data-state="idle">
+      <div class="status" id="status" data-state="connecting">
         <span class="dot"></span>
         <span id="status-text">Connecting…</span>
       </div>
-      <div class="counters" id="counters"></div>
+      <div class="top-end">
+        <span class="elapsed" id="elapsed" title="How long this drawing has taken so far"></span>
+        <div class="counters" id="counters"></div>
+        <button id="theme" type="button" class="icon-btn"><svg aria-hidden="true"><use href="#i-moon" /></svg></button>
+        <button id="help-btn" type="button" class="icon-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
+      </div>
     </header>
 
     <main>
@@ -29,32 +56,94 @@
         <div class="stage-area" id="stage-area">
           <div class="stage-frame" id="stage-frame">
             <div class="stage" id="stage"></div>
-            <div class="titlecard hidden" id="titlecard"></div>
           </div>
-          <div class="replay-banner hidden" id="replay-banner">
-            <span id="replay-label">Replay</span>
-            <div class="progress"><div id="replay-progress"></div></div>
-            <button id="exit-replay" type="button">Back to live</button>
+          <div class="titlecard hidden" id="titlecard">
+            <button id="titlecard-close" type="button" class="icon-btn" aria-label="Put the title away" title="Put the title away"><svg aria-hidden="true"><use href="#i-close" /></svg></button>
+            <div class="t" id="titlecard-title"></div>
+            <div class="s" id="titlecard-statement"></div>
+          </div>
+          <div class="desk-strip">
+            <button id="caption" type="button" class="caption hidden" title="Show the title and what the artist says about it"></button>
+            <div class="viewbar" role="toolbar" aria-label="Your view">
+              <div class="pop">
+                <button id="layers-btn" type="button" class="icon-btn" aria-expanded="false" aria-controls="layers-panel" title="Layers (L)"><svg aria-hidden="true"><use href="#i-layers" /></svg><span id="layers-note"></span></button>
+                <div id="layers-panel" class="pop-panel hidden" role="group" aria-label="Layers"></div>
+              </div>
+              <div class="pop">
+                <button id="sound-btn" type="button" class="icon-btn" aria-expanded="false" aria-controls="sound-panel" title="Sound (M turns it on and off)"><svg aria-hidden="true"><use href="#i-mute" /></svg></button>
+                <div id="sound-panel" class="pop-panel hidden" role="group" aria-label="Sound">
+                  <label class="switch"><span>Hear the pen on the paper</span><input id="sound-on" type="checkbox" role="switch" /></label>
+                  <label class="slide"><span>Volume</span><input id="sound-volume" type="range" min="0" max="100" step="1" /></label>
+                  <h3>When a drawing is finished and you are in another tab</h3>
+                  <label class="switch"><span>Ring a small bell</span><input id="sound-bell" type="checkbox" role="switch" /></label>
+                  <label class="switch"><span>Show a notification</span><input id="sound-notify" type="checkbox" role="switch" /></label>
+                  <p id="sound-hint" class="pop-hint hidden"></p>
+                </div>
+              </div>
+              <span class="bar-rule"></span>
+              <button id="follow" type="button" class="icon-btn" aria-pressed="false" aria-label="Follow the pen" title="Follow the pen up close (F)"><svg aria-hidden="true"><use href="#i-follow" /></svg></button>
+              <button id="zoom-out" type="button" class="icon-btn" aria-label="Zoom out" title="Zoom out (−)"><svg aria-hidden="true"><use href="#i-minus" /></svg></button>
+              <button id="zoom-fit" type="button" class="zoom-level" title="Show the whole sheet (0)">100%</button>
+              <button id="zoom-in" type="button" class="icon-btn" aria-label="Zoom in" title="Zoom in (+)"><svg aria-hidden="true"><use href="#i-plus" /></svg></button>
+            </div>
+          </div>
+        </div>
+        <div class="player hidden" id="player" role="group" aria-label="Replay">
+          <div id="player-scrub"></div>
+          <div class="player-row">
+            <div class="player-keys">
+              <button id="player-restart" type="button"></button>
+              <button id="player-back" type="button"></button>
+              <button id="player-play" type="button" class="big"></button>
+              <button id="player-forward" type="button"></button>
+            </div>
+            <span class="player-time" title="Replay time: long pauses are cut short"><b id="player-now">0:00</b> / <span id="player-total">0:00</span></span>
+            <div class="player-what">
+              <b id="player-title"></b>
+              <span id="player-facts"></span>
+            </div>
+            <div class="player-actions">
+              <button id="player-carry" type="button">Carry on drawing</button>
+              <button id="player-save" type="button">Save…</button>
+              <button id="exit-replay" type="button" class="primary">Back to live</button>
+            </div>
           </div>
         </div>
         <div class="toolbar">
           <div class="seg" id="speed" role="group" aria-label="Pen speed"></div>
+          <select id="speed-select" aria-label="Pen speed"></select>
           <div class="spacer"></div>
-          <button id="pause" type="button">Pause</button>
-          <button id="stop" type="button" class="danger">Stop</button>
-          <a id="download" class="btn" href="/api/canvas.png" download="easel.png">Download PNG</a>
-          <button id="sessions-btn" type="button">Replays</button>
+          <button id="pause" type="button" class="live-only" disabled>Pause</button>
+          <button id="stop" type="button" class="danger live-only" disabled>Stop</button>
+          <div class="pop live-only">
+            <button id="download" type="button" aria-expanded="false" aria-controls="download-panel">Save</button>
+            <div id="download-panel" class="pop-panel menu hidden" role="group" aria-label="Save the drawing as it is now">
+              <a href="/api/canvas.png" download="easel.png"><b>Picture</b><span>PNG</span></a>
+              <a href="/api/canvas.ora" download="easel.ora"><b>Layers</b><span>ORA, for Krita or GIMP</span></a>
+            </div>
+          </div>
+          <button id="sessions-btn" type="button" title="Past drawings, and how they were made">Drawings</button>
         </div>
       </section>
 
       <aside class="side">
         <div class="side-head">
-          <span>Studio log</span>
-          <button id="new-btn" type="button" class="link hidden">New drawing</button>
+          <h2>Studio log</h2>
+          <span class="mini" id="mini"></span>
+          <button id="new-btn" type="button" class="link live-only hidden" title="Start a new drawing (N)">New drawing</button>
         </div>
         <form id="start" class="card start hidden" autocomplete="off">
-          <label for="prompt">What should the artist draw?</label>
-          <textarea id="prompt" rows="3" maxlength="4000" placeholder="A lighthouse on a cliff at sunset"></textarea>
+          <div class="start-head">
+            <label for="prompt" id="prompt-label">What should the artist draw?</label>
+            <button id="start-close" type="button" class="icon-btn hidden" aria-label="Close" title="Not now"><svg aria-hidden="true"><use href="#i-close" /></svg></button>
+          </div>
+          <div id="carry" class="carry hidden">
+            <img id="carry-thumb" alt="" />
+            <span>Carrying on with <b id="carry-title"></b></span>
+            <button id="carry-drop" type="button" class="icon-btn" aria-label="Start from a blank sheet instead" title="Start from a blank sheet instead"><svg aria-hidden="true"><use href="#i-close" /></svg></button>
+          </div>
+          <textarea id="prompt" rows="3" maxlength="4000"></textarea>
+          <div id="ideas" class="chips" role="group" aria-label="Ideas"></div>
           <div class="ref-field" id="ref-field">
             <div class="ref-head">
               <label for="ref-url">Reference image (optional)</label>
@@ -70,45 +159,138 @@
               <img id="ref-thumb" class="ref-thumb" alt="Reference image preview" />
               <span id="ref-info"></span>
             </div>
-            <p id="ref-error" class="hint hidden"></p>
+            <p id="ref-error" class="hint hidden" role="alert"></p>
           </div>
           <div class="row">
             <label>Model<select id="model"></select></label>
             <label><span id="effort-label">Effort</span><select id="effort"></select></label>
           </div>
-          <div class="row">
+          <div class="row paper-row" id="paper-row">
             <label>Paper size
               <select id="canvas">
-                <option value="landscape">Landscape 1024×768</option>
-                <option value="portrait">Portrait 768×1024</option>
-                <option value="square">Square 896×896</option>
+                <option value="landscape" title="1024×768">Landscape 4:3</option>
+                <option value="portrait" title="768×1024">Portrait 3:4</option>
+                <option value="square" title="896×896">Square</option>
               </select>
             </label>
-            <label>Paper<input id="paper" type="color" value="#fbf8f1" /></label>
+            <fieldset class="papers">
+              <legend>Paper: <span id="paper-name"></span></legend>
+              <div id="papers" class="swatches"></div>
+            </fieldset>
           </div>
-          <button type="submit" class="primary">Start drawing</button>
+          <p id="start-error" class="hint hidden" role="alert"></p>
+          <button type="submit" class="primary" id="start-btn"><span id="start-label">Start drawing</span> <kbd id="start-keys"></kbd></button>
           <div id="setup-hints"></div>
         </form>
-        <div id="feed" class="feed" aria-live="polite"></div>
-        <form id="nudge" class="composer" autocomplete="off">
-          <input id="nudge-text" placeholder="Say something to the artist…" maxlength="2000" />
-          <button type="submit">Send</button>
+        <div class="feed-wrap">
+          <div id="feed" class="feed" role="log" aria-live="off" aria-label="Studio log" tabindex="0"></div>
+          <button id="unread" type="button" class="unread hidden"><span id="unread-text"></span><svg aria-hidden="true"><use href="#i-down" /></svg></button>
+        </div>
+        <div id="quick" class="chips quick live-only hidden" role="group" aria-label="Quick messages"></div>
+        <form id="nudge" class="composer live-only" autocomplete="off">
+          <input id="nudge-text" aria-label="Message to the artist" placeholder="Say something to the artist…" maxlength="2000" />
+          <button type="submit" id="nudge-send">Send</button>
         </form>
       </aside>
     </main>
 
-    <dialog id="sessions">
-      <div class="dialog-head">
-        <h2>Replays</h2>
+    <dialog id="sessions" aria-labelledby="sessions-title">
+      <div class="gallery-head">
+        <h2 id="sessions-title">Drawings</h2>
+        <input id="gallery-search" type="search" placeholder="Search titles, prompts and models" aria-label="Search drawings" />
+        <select id="gallery-model" aria-label="Model"></select>
+        <select id="gallery-sort" aria-label="Order">
+          <option value="newest">Newest first</option>
+          <option value="oldest">Oldest first</option>
+          <option value="marks">Most marks</option>
+        </select>
+        <label class="gallery-empties hidden" id="gallery-empties"><input id="gallery-empty" type="checkbox" /> <span></span></label>
         <button type="button" class="link" id="sessions-close">Close</button>
       </div>
-      <div id="sessions-list" class="sessions-list"></div>
+      <div id="sessions-list" class="gallery"></div>
+      <div class="gallery-tray hidden" id="gallery-tray">
+        <span id="gallery-picked"></span>
+        <button type="button" class="link" id="gallery-clear">Clear</button>
+        <button type="button" class="primary" id="gallery-compare">Watch side by side</button>
+      </div>
     </dialog>
 
-    <dialog id="lightbox">
+    <dialog id="discard" class="ask" aria-labelledby="discard-title">
+      <h2 id="discard-title">Move this drawing to the trash?</h2>
+      <p><b id="discard-name"></b> goes to the <code>.trash</code> folder inside the sessions folder. Easel won't show it any more, but nothing is erased: move its folder back to restore it.</p>
+      <p id="discard-error" class="wrong hidden"></p>
+      <div class="ask-buttons">
+        <button type="button" id="discard-no">Keep it</button>
+        <button type="button" id="discard-yes" class="danger">Move to trash</button>
+      </div>
+    </dialog>
+
+    <dialog id="save" aria-labelledby="save-title">
+      <div class="dialog-head">
+        <h2 id="save-title">Save <span id="save-name"></span></h2>
+        <button type="button" class="link" id="save-close">Close</button>
+      </div>
+      <div class="save-body">
+        <h3>Timelapse</h3>
+        <div class="save-line">
+          <div class="seg" id="save-length" role="group" aria-label="Length"></div>
+          <button type="button" id="save-video" class="primary">Make a video</button>
+          <button type="button" id="save-gif">Make a GIF</button>
+        </div>
+        <h3>Picture</h3>
+        <div class="save-line">
+          <a id="save-picture" class="btn">Finished picture (PNG)</a>
+          <button type="button" id="save-layers">Layers for Krita or GIMP (ORA)</button>
+        </div>
+        <div id="save-working" class="save-working hidden">
+          <progress id="save-progress" max="1"></progress>
+          <button type="button" class="link" id="save-cancel">Cancel</button>
+        </div>
+        <p id="save-message" role="status"></p>
+      </div>
+    </dialog>
+
+    <dialog id="compare" aria-labelledby="compare-title">
+      <header class="compare-head">
+        <div class="compare-what">
+          <h2 id="compare-title"></h2>
+          <span id="compare-sub"></span>
+        </div>
+        <button type="button" id="compare-close">Close</button>
+      </header>
+      <div id="compare-panes" class="compare-panes"></div>
+      <footer class="compare-foot">
+        <div class="compare-lanes">
+          <div class="compare-names" id="compare-names" aria-hidden="true"></div>
+          <div id="compare-scrub"></div>
+        </div>
+        <div class="player-row">
+          <div class="player-keys">
+            <button id="compare-restart" type="button"></button>
+            <button id="compare-play" type="button" class="big"></button>
+          </div>
+          <span class="player-time" id="compare-time"></span>
+          <div class="seg" id="compare-mode" role="group" aria-label="How they keep together"></div>
+          <div class="spacer"></div>
+          <div class="seg" id="compare-speed" role="group" aria-label="Speed"></div>
+        </div>
+      </footer>
+    </dialog>
+
+    <dialog id="help" aria-labelledby="help-title">
+      <div class="dialog-head">
+        <h2 id="help-title">Keyboard shortcuts</h2>
+        <button type="button" class="link" id="help-close">Close</button>
+      </div>
+      <div id="help-list" class="help-list"></div>
+    </dialog>
+
+    <dialog id="lightbox" aria-label="What the artist saw">
       <img id="lightbox-img" alt="What the artist saw" />
       <p id="lightbox-caption"></p>
     </dialog>
+
+    <div id="announce" class="unseen" aria-live="polite"></div>
 
     <script type="module" src="app.js"></script>
   </body>

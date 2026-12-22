@@ -1,0 +1,194 @@
+/* Drawings side by side: the whole window, the pictures in front. */
+
+#compare {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  border: none;
+  border-radius: 0;
+  background: radial-gradient(ellipse at 50% 40%, var(--desk-lit) 0%, var(--desk) 75%);
+  overflow: hidden;
+}
+
+#compare[open] {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+}
+
+.compare-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 24px;
+  padding: 18px 24px 6px;
+}
+
+.compare-what {
+  flex: 1;
+  min-width: 0;
+}
+
+.compare-head h2 {
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* the person's own words */
+.compare-head h2.asked {
+  font-family: var(--serif);
+  font-size: 25px;
+  font-weight: 400;
+}
+
+#compare-sub {
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+/* compare.ts sets the columns, whichever show the pictures largest */
+.compare-panes {
+  display: grid;
+  grid-auto-rows: minmax(0, 1fr);
+  gap: 8px;
+  padding: 6px 12px;
+  min-height: 0;
+}
+
+/* the middle row is as tall as the picture wants, or what there is; the three stay together */
+.pane {
+  display: grid;
+  grid-template: auto minmax(0, auto) auto / minmax(0, 1fr);
+  align-content: center;
+  min-width: 0;
+  min-height: 0;
+}
+
+.pane-head {
+  padding: 4px 14px 2px;
+  text-align: center;
+}
+
+.pane-head h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 650;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pane-head h3 span {
+  margin-left: 8px;
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.pane-numbers {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.pane-area {
+  position: relative;
+  width: 100%;
+  max-height: 100%;
+  min-height: 0;
+}
+
+/* its place is kept from the start, so nothing jumps when it appears */
+.pane-title {
+  margin: 0;
+  min-height: 32px;
+  padding: 2px 14px 4px;
+  font-family: var(--serif);
+  font-size: 19px;
+  font-style: italic;
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+}
+
+.pane-title.shown {
+  opacity: 1;
+  transition: opacity 0.6s;
+}
+
+.compare-foot {
+  display: grid;
+  gap: 8px;
+  padding: 10px 24px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+
+/* one low lane for each drawing, with its name before it */
+.compare-lanes {
+  display: grid;
+  grid-template-columns: fit-content(24%) 1fr;
+  gap: 16px;
+}
+
+.compare-lanes .lane {
+  height: 18px;
+}
+
+.compare-lanes .scrub-lanes,
+.compare-names {
+  display: grid;
+  gap: 4px;
+}
+
+.compare-names {
+  padding: 2px 0;
+}
+
+.compare-names span {
+  height: 18px;
+  margin-bottom: 9px;
+  font-size: 12.5px;
+  line-height: 18px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 900px) {
+  .compare-head {
+    padding: 12px 14px 4px;
+  }
+  .compare-panes {
+    gap: 2px;
+    padding: 4px;
+  }
+  .pane-head {
+    display: grid;
+    align-content: end; /* so the pictures in a row line up, whoever has more to tell */
+    min-height: 62px;
+    padding-inline: 6px;
+  }
+  /* narrow panes: the numbers take a second line rather than lose their end */
+  .pane-numbers {
+    font-size: 12px;
+    white-space: normal;
+  }
+  .pane-title {
+    font-size: 16px;
+    min-height: 26px;
+  }
+  .compare-foot {
+    padding: 8px 14px 12px;
+  }
+}

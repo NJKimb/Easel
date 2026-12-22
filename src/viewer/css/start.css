@@ -1,71 +1,222 @@
-/* The start form and its reference image. */
+/* The start form, its ideas and papers, and the reference image. */
 
 .card {
   margin: 0 12px 10px;
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: var(--radius);
-  background: #fff;
+  background: var(--card);
 }
 
 .start {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
   display: grid;
-  gap: 10px;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 11px;
 }
 
-.start > label {
+.start-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 22px;
+}
+
+.start-head label {
   font-weight: 600;
-  font-size: 14px;
+  font-size: 14.5px;
+}
+
+.start-head .icon-btn {
+  margin: -5px -6px -5px 0;
 }
 
 .start textarea {
+  display: block;
   width: 100%;
+  min-height: 76px;
   resize: vertical;
   border: 1px solid var(--line);
   border-radius: 8px;
   padding: 8px 10px;
-  font-size: 14px;
-  background: #fffefb;
+  font-family: var(--serif);
+  font-size: 15.5px;
+  line-height: 1.4;
+  background: var(--field);
 }
 
 .start .row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px;
 }
 
-.start .row label {
+.start .row > label {
   display: grid;
   gap: 4px;
+  align-content: start;
   font-size: 12px;
   color: var(--muted);
 }
 
-.start select,
-.start input[type="color"] {
+.start select {
   width: 100%;
   height: 32px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #fffefb;
+  background: var(--field);
   padding: 0 6px;
   font-size: 13px;
   color: var(--ink);
 }
 
+.start .primary {
+  padding: 8px 12px;
+}
+
+.start .primary kbd {
+  margin-left: 4px;
+}
+
+/* ---------------------------------------------------------------- carrying on with an earlier drawing */
+
+.carry {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--tint);
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+
+.carry img {
+  flex: none;
+  width: 60px;
+  height: 46px;
+  object-fit: cover;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+}
+
+.carry img.gone {
+  display: none;
+}
+
+.carry span {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  padding-left: 2px;
+}
+
+.carry b {
+  font-family: var(--serif);
+  font-style: italic;
+  font-size: 14.5px;
+}
+
+/* ---------------------------------------------------------------- papers */
+
+.papers {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.papers legend {
+  padding: 0;
+  margin-bottom: 5px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.papers legend span {
+  color: var(--ink);
+}
+
+.swatches {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 23px));
+  gap: 5px;
+}
+
+.swatch {
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 5px;
+  background: var(--paper);
+  box-shadow: inset 0 0 0 1px var(--shade-2);
+  cursor: pointer;
+}
+
+.swatch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: none;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.swatch:has(input:checked),
+.swatch.on {
+  box-shadow:
+    inset 0 0 0 1px var(--shade-2),
+    0 0 0 2px var(--card),
+    0 0 0 4px var(--ink);
+}
+
+.swatch:hover:not(:has(input:checked), .on) {
+  box-shadow:
+    inset 0 0 0 1px var(--shade-2),
+    0 0 0 2px var(--card),
+    0 0 0 3px var(--line-strong);
+}
+
+.swatch:has(input:focus-visible) {
+  outline: 2px solid var(--focus);
+  outline-offset: 5px;
+}
+
+/* a color of your own: a plus until one is picked */
+.swatch.own:not(.on) {
+  background:
+    linear-gradient(var(--muted), var(--muted)) center / 9px 1.5px no-repeat,
+    linear-gradient(var(--muted), var(--muted)) center / 1.5px 9px no-repeat;
+}
+
+/* ---------------------------------------------------------------- the reference image */
+
 .ref-field {
   display: grid;
   gap: 6px;
-  padding: 8px 10px;
-  border: 1px dashed var(--line);
+  padding: 8px 10px 10px;
+  border: 1px dashed var(--line-strong);
   border-radius: 8px;
-  background: #fcfaf4;
-  transition: border-color 0.15s, background-color 0.15s;
+  background: var(--tint-soft);
+  transition:
+    border-color 0.15s,
+    background-color 0.15s;
 }
 
 .ref-field.dragover {
   border-color: var(--accent);
-  background: #f8f1e6;
+  background: var(--tint-hover);
 }
 
 .ref-head {
@@ -90,9 +241,10 @@
   height: 30px;
   border: 1px solid var(--line);
   border-radius: 7px;
-  background: #fffefb;
+  background: var(--field);
   padding: 0 8px;
   font-size: 12.5px;
+  text-overflow: ellipsis;
 }
 
 .ref-btn {
@@ -116,7 +268,7 @@
   object-fit: cover;
   border-radius: 6px;
   border: 1px solid var(--line);
-  background: #fff;
+  background: var(--tint);
   cursor: zoom-in;
 }
 
@@ -137,10 +289,14 @@
   color: var(--muted);
 }
 
+#setup-hints:empty {
+  display: none;
+}
+
 code {
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-size: 12px;
-  background: #f3efe6;
+  background: var(--tint);
   padding: 1px 4px;
   border-radius: 4px;
 }

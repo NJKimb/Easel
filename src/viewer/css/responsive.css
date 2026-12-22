@@ -1,15 +1,151 @@
-/* Narrow screens. Last, so it wins. */
+/* Smaller screens. Last, so it wins. */
 
-@media (max-width: 900px) {
+/* less room: the numbers go one by one, the least important first */
+@media (max-width: 1360px) {
+  .counters .tokens {
+    display: none;
+  }
+}
+
+@media (max-width: 1180px) {
   main {
-    grid-template-columns: 1fr;
-    grid-template-rows: 1fr 40vh;
+    grid-template-columns: minmax(0, 1fr) 350px;
+  }
+  .toolbar {
+    padding-inline: 12px;
+  }
+  .seg button {
+    padding-inline: 8px;
+  }
+  .counters .model {
+    display: none;
+  }
+  .chips {
+    gap: 5px;
+  }
+  .chip {
+    padding-inline: 9px;
+  }
+}
+
+/* side by side no more: the sheet on top, the log below */
+@media (max-width: 900px) {
+  body {
+    grid-template-rows: 48px minmax(0, 1fr);
+    height: 100dvh;
+  }
+  main {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 54fr) minmax(0, 46fr);
   }
   .side {
     border-left: none;
     border-top: 1px solid var(--line);
   }
-  .counters {
+  .top {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding: 0 6px 0 12px;
+  }
+  .status {
+    justify-self: center;
+    padding: 4px 12px;
+    font-size: 13px;
+    overflow: hidden;
+  }
+  .status #status-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .counters,
+  .elapsed,
+  .mode {
+    display: none;
+  }
+  .mini {
+    display: inline;
+  }
+  .desk-strip {
+    height: 48px;
+    padding: 0 8px 0 14px;
+  }
+  .toolbar {
+    padding: 7px 10px;
+  }
+  #speed {
+    display: none;
+  }
+  #speed-select {
+    display: block;
+  }
+  /* panels hang from the whole bar here, or they would reach past the edge of the screen */
+  .viewbar {
+    position: relative;
+  }
+  .viewbar .pop {
+    position: static;
+  }
+  .titlecard {
+    bottom: 58px;
+    padding: 11px 34px 12px;
+  }
+  .titlecard .t {
+    font-size: 19px;
+  }
+  .titlecard .s {
+    margin-top: 4px;
+    font-size: 13px;
+    line-height: 1.4;
+  }
+  /* the form gets the room of the log it stands in for, and more: the sheet is still blank */
+  .starting:not(.replaying) main {
+    grid-template-rows: minmax(0, 33fr) minmax(0, 67fr);
+  }
+  .starting:not(.replaying) .feed-wrap,
+  .starting:not(.replaying) #quick,
+  .starting:not(.replaying) .composer {
+    display: none;
+  }
+  .starting:not(.replaying) .side-head {
+    display: none;
+  }
+  .starting:not(.replaying) .start {
+    margin: 0;
+    border: none;
+    border-radius: 0;
+    background: none;
+    flex: 1;
+  }
+}
+
+@media (max-width: 480px) {
+  .name {
+    display: none;
+  }
+  /* the log right below has what the artist says about it; the card would cover half the picture */
+  .titlecard .s {
+    display: none;
+  }
+  .toolbar {
+    gap: 6px;
+  }
+  .toolbar button {
+    padding-inline: 10px;
+  }
+  #pause {
+    min-width: 70px;
+  }
+  .help-list dl {
+    grid-template-columns: 104px 1fr;
+  }
+}
+
+/* fingers need more room than a mouse, and have no keyboard to look up */
+@media (pointer: coarse) {
+  .chip {
+    padding-block: 6px;
+  }
+  #start-keys,
+  #help-btn {
     display: none;
   }
 }

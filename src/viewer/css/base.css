@@ -1,18 +1,77 @@
+/*
+ * The palette. Every color the viewer uses is named here, once, as light-dark(day, night);
+ * no other stylesheet holds a color of its own. The night follows the system unless the
+ * person picks one with the toggle (theme.ts sets data-theme on <html>).
+ *
+ * The sheet of paper is the one thing that never changes with the theme: its color is part
+ * of the picture.
+ */
 :root {
-  --bg: #ece7dc;
-  --desk: #e4ded1;
-  --panel: #fffdf8;
-  --line: #ddd5c6;
-  --ink: #1d2430;
-  --muted: #6c6f77;
-  --accent: #c0532b;
-  --blue: #2b4c7e;
-  --green: #3f8a4c;
-  --amber: #c48a1d;
-  --red: #b73a32;
+  color-scheme: light dark;
+
+  /* ---- surfaces, from the back to the front */
+  --bg: light-dark(#ece7dc, #171512); /* the page behind everything */
+  --desk: light-dark(#e4ded1, #181613); /* the desk around the sheet, at its edges */
+  --desk-lit: light-dark(#efe9dd, #25211b); /* the desk where the lamp falls on it */
+  --panel: light-dark(#fffdf8, #242019); /* header, side panel, toolbar, dialogs, plain buttons */
+  --card: light-dark(#ffffff, #2c2820); /* a card on a panel: the start form, a tile in a list */
+  --field: light-dark(#fffefb, #1c1915); /* text boxes, selects, anything typed into */
+  --float: light-dark(#fffdf8f5, #2c2820f5); /* a card floating over the picture, slightly see-through */
+  --tint: light-dark(#f3efe6, #332e25); /* a quiet fill: the status pill, a quote, code, an empty thumbnail */
+  --tint-soft: light-dark(#fcfaf4, #272319); /* a fainter fill: the drop zone */
+  --tint-hover: light-dark(#f8f1e6, #3b3529); /* a fill under the pointer, or being dropped on */
+
+  /* ---- lines */
+  --line: light-dark(#ddd5c6, #40392e); /* borders and dividers */
+  --line-soft: light-dark(#eee7da, #342e25); /* a fainter divider, inside a card */
+  --line-strong: light-dark(#bfb4a0, #6b6151); /* a border under the pointer */
+
+  /* ---- text (all of them at least 4.5:1 on panel, card, field and tint) */
+  --ink: light-dark(#1d2430, #ece4d5); /* text and icons */
+  --muted: light-dark(#5b5e66, #b8af9d); /* secondary text */
+  --faint: light-dark(#665f50, #a99f8b); /* timestamps and other whispers */
+
+  /* ---- solid: the main button, the chosen option, the replay bar */
+  --solid: light-dark(#1d2430, #e9dfcc); /* its fill */
+  --solid-hover: light-dark(#323b4b, #fbf3e3); /* its fill under the pointer */
+  --on-solid: light-dark(#ffffff, #1f1b15); /* text and icons on it */
+  --on-solid-faint: light-dark(#ffffff40, #1f1b1538); /* a track or divider on it */
+
+  /* ---- the colored inks: for text, icons and dots on any surface above */
+  --accent: light-dark(#a2431e, #ea8a63); /* vermilion: the logo, the pen at work */
+  --blue: light-dark(#2b4c7e, #96b8e6); /* links, thinking */
+  --green: light-dark(#2f6d39, #7cc58a); /* done */
+  --amber: light-dark(#c48a1d, #e2b04f); /* waiting, paused, looking (dots and icons only, too light for text by day) */
+  --red: light-dark(#b0352d, #f0897f); /* errors, stopping */
+  --red-tint: light-dark(#fbeeec, #3d2622); /* fill behind an error */
+  --violet: light-dark(#5b4396, #bfa9ee); /* the reviewer's notes: text and border */
+  --violet-tint: light-dark(#f3f0fa, #302a3c); /* fill behind the reviewer's notes */
+  --bubble: light-dark(#2b4c7e, #37547f); /* fill of the person's own messages */
+  --on-bubble: light-dark(#ffffff, #f4f0e6); /* text on them */
+  --on-bubble-muted: light-dark(#ffffffc9, #f4f0e6c4); /* small print on them */
+
+  /* ---- light and shadow */
+  --focus: light-dark(#3b6cb5, #9cc0f0); /* the ring around whatever the keyboard is on */
+  --shade-1: light-dark(#281e0a1f, #00000066); /* a tight contact shadow */
+  --shade-2: light-dark(#281e0a2e, #00000080); /* a wide soft shadow */
+  --shade-3: light-dark(#1e14004d, #000000b3); /* the deep shadow under a dialog */
+  --backdrop: light-dark(#1e1a1273, #0a0806a6); /* what dims the page behind a dialog */
+  --shadow-sheet: 0 1px 2px var(--shade-1), 0 12px 32px var(--shade-2); /* the sheet on the desk */
+  --shadow-float: 0 8px 24px var(--shade-2); /* popovers, the title card, chips over the picture */
+  --shadow-dialog: 0 20px 60px var(--shade-3); /* dialogs */
+
   --radius: 10px;
+  --serif: Georgia, "Times New Roman", serif; /* the artist's titles, and the person's prompt */
   font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   color: var(--ink);
+}
+
+/* the toggle wins over the system */
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
 }
 
 * {
@@ -28,8 +87,13 @@ body {
 
 body {
   display: grid;
-  grid-template-rows: 56px 1fr;
+  grid-template-rows: 56px minmax(0, 1fr);
   overflow: hidden;
+}
+
+h2,
+h3 {
+  margin: 0;
 }
 
 button,
@@ -43,6 +107,10 @@ textarea {
 
 button,
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   border: 1px solid var(--line);
   background: var(--panel);
   border-radius: 8px;
@@ -52,11 +120,14 @@ button,
   font-size: 14px;
   line-height: 20px;
   white-space: nowrap;
+  transition:
+    background-color 0.12s,
+    border-color 0.12s;
 }
 
-button:hover,
+button:hover:not(:disabled),
 .btn:hover {
-  border-color: #bfb4a0;
+  border-color: var(--line-strong);
 }
 
 button:disabled {
@@ -65,10 +136,15 @@ button:disabled {
 }
 
 button.primary {
-  background: var(--ink);
-  border-color: var(--ink);
-  color: #fff;
+  background: var(--solid);
+  border-color: var(--solid);
+  color: var(--on-solid);
   font-weight: 600;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--solid-hover);
+  border-color: var(--solid-hover);
 }
 
 button.danger {
@@ -83,17 +159,126 @@ button.link {
   font-size: 13px;
 }
 
+button.link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+/* a square button that is only a picture */
+.icon-btn {
+  border-color: transparent;
+  background: none;
+  padding: 0 7px;
+  min-width: 32px;
+  height: 32px;
+  color: var(--muted);
+}
+
+.icon-btn:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--tint-hover);
+  color: var(--ink);
+}
+
+.icon-btn svg,
+.chip svg,
+.unread svg {
+  width: 18px;
+  height: 18px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  flex: none;
+}
+
+.sprites {
+  position: absolute;
+}
+
+/* a row of small suggestions */
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.chip {
+  border-radius: 999px;
+  padding: 3px 11px;
+  font-size: 12.5px;
+  background: var(--tint);
+  border-color: transparent;
+}
+
+.chip:hover:not(:disabled) {
+  background: var(--tint-hover);
+}
+
+.chip svg {
+  width: 15px;
+  height: 15px;
+  margin-left: -2px;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 22px;
+  padding: 1px 6px;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--tint);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 17px;
+  text-align: center;
+}
+
+.primary kbd {
+  border-color: var(--on-solid-faint);
+  background: none;
+  border-bottom-width: 1px;
+  font-size: 11px;
+  opacity: 0.8;
+}
+
+/* whatever the keyboard is on */
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+input:focus-visible,
+textarea:focus-visible,
+select:focus-visible {
+  outline-offset: -1px;
+  border-color: transparent;
+}
+
 .hidden {
   display: none !important;
+}
+
+/* for screen readers only */
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 /* ---------------------------------------------------------------- header */
 
 .top {
   display: grid;
-  grid-template-columns: 1fr auto 1fr;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
-  padding: 0 18px;
+  gap: 12px;
+  padding: 0 12px 0 18px;
   border-bottom: 1px solid var(--line);
   background: var(--panel);
 }
@@ -102,12 +287,18 @@ button.link {
   display: flex;
   align-items: center;
   gap: 9px;
+  min-width: 0;
 }
 
 .logo {
   width: 26px;
   height: 26px;
   color: var(--ink);
+  flex: none;
+}
+
+.logo .bead {
+  fill: var(--accent);
 }
 
 .name {
@@ -122,6 +313,11 @@ button.link {
   border: 1px solid var(--line);
   border-radius: 999px;
   padding: 1px 8px;
+  white-space: nowrap;
+}
+
+.mode:empty {
+  display: none;
 }
 
 .status {
@@ -130,10 +326,11 @@ button.link {
   gap: 8px;
   padding: 5px 14px;
   border-radius: 999px;
-  background: #f3efe6;
+  background: var(--tint);
   border: 1px solid var(--line);
   font-size: 14px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .status .dot {
@@ -141,6 +338,21 @@ button.link {
   height: 9px;
   border-radius: 50%;
   background: var(--muted);
+  flex: none;
+}
+
+.status[data-state="connecting"] {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.status[data-state="connecting"] .dot,
+.status[data-state="offline"] .dot {
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.status[data-state="offline"] .dot {
+  background: var(--amber);
 }
 
 .status[data-state="thinking"] .dot {
@@ -179,13 +391,34 @@ button.link {
   }
 }
 
+.top-end {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  min-width: 0;
+}
+
+.elapsed {
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  margin-right: 10px;
+}
+
+.elapsed:empty {
+  margin: 0;
+}
+
 .counters {
-  justify-self: end;
   font-size: 12.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   display: flex;
   gap: 14px;
+  min-width: 0;
+  margin-right: 10px;
+  white-space: nowrap;
 }
 
 .counters b {
@@ -193,101 +426,26 @@ button.link {
   font-weight: 600;
 }
 
+.counters .model {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 40px;
+}
+
+#help-btn {
+  font-size: 15px;
+  font-weight: 600;
+}
+
 /* ---------------------------------------------------------------- layout */
 
 main {
   display: grid;
-  grid-template-columns: 1fr 400px;
+  grid-template-columns: minmax(0, 1fr) 400px;
   min-height: 0;
 }
 
-.desk {
-  display: grid;
-  grid-template-rows: 1fr auto;
-  min-width: 0;
-  min-height: 0;
-  background: radial-gradient(ellipse at 50% 40%, #efe9dd 0%, var(--desk) 75%);
-}
-
-.stage-area {
-  position: relative;
-  min-height: 0;
-  display: grid;
-  place-items: center;
-  padding: 22px;
-  overflow: hidden;
-}
-
-.stage-frame {
-  position: relative;
-  box-shadow:
-    0 1px 2px rgba(40, 30, 10, 0.12),
-    0 12px 32px rgba(40, 30, 10, 0.18);
-  border-radius: 2px;
-}
-
-.stage {
-  position: absolute;
-  left: 0;
-  top: 0;
-  transform-origin: 0 0;
-  overflow: hidden;
-}
-
-.stage canvas {
-  position: absolute;
-  left: 0;
-  top: 0;
-}
-
-.titlecard {
-  position: absolute;
-  left: 50%;
-  bottom: 24px;
-  transform: translateX(-50%);
-  max-width: min(80%, 560px);
-  background: rgba(255, 253, 248, 0.96);
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
-  padding: 14px 20px;
-  text-align: center;
-  box-shadow: 0 8px 24px rgba(40, 30, 10, 0.2);
-  cursor: pointer;
-  animation: rise 0.5s ease-out;
-}
-
-.titlecard .t {
-  font-family: Georgia, "Times New Roman", serif;
-  font-size: 22px;
-  font-style: italic;
-}
-
-.titlecard .s {
-  margin-top: 6px;
-  font-size: 14px;
-  color: var(--muted);
-}
-
-@keyframes rise {
-  from {
-    opacity: 0;
-    transform: translate(-50%, 12px);
-  }
-}
-
-.toolbar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 18px;
-  border-top: 1px solid var(--line);
-  background: var(--panel);
-}
-
-.spacer {
-  flex: 1;
-}
-
+/* a row of choices, one of them on */
 .seg {
   display: inline-flex;
   border: 1px solid var(--line);
@@ -303,17 +461,39 @@ main {
   font-variant-numeric: tabular-nums;
 }
 
+.seg button:hover:not(:disabled, .on) {
+  background: var(--tint-hover);
+}
+
 .seg button:last-child {
   border-right: none;
 }
 
 .seg button.on {
-  background: var(--ink);
-  color: #fff;
+  background: var(--solid);
+  color: var(--on-solid);
 }
 
-.seg-label {
-  font-size: 12px;
-  color: var(--muted);
-  margin-right: 4px;
+.seg button:focus-visible {
+  outline-offset: -3px;
+}
+
+.seg button.on:focus-visible {
+  outline-color: var(--on-solid);
+}
+
+.spacer {
+  flex: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

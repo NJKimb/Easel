@@ -1,0 +1,409 @@
+/* The desk: the sheet of paper, what floats over it, and the toolbar below. */
+
+.desk {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: radial-gradient(ellipse at 50% 40%, var(--desk-lit) 0%, var(--desk) 75%);
+}
+
+.stage-area {
+  position: relative;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+  isolation: isolate;
+}
+
+.stage-area.zoomed {
+  cursor: grab;
+}
+
+.stage-area.grabbing {
+  cursor: grabbing;
+}
+
+/* placed by stage.ts */
+.stage-frame {
+  box-shadow: var(--shadow-sheet);
+  border-radius: 2px;
+}
+
+.stage {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  overflow: hidden;
+  border-radius: 2px;
+}
+
+.stage canvas {
+  position: absolute;
+  left: 0;
+  top: 0;
+}
+
+/* ---------------------------------------------------------------- the strip under the sheet */
+
+.desk-strip {
+  position: absolute;
+  z-index: 6;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 52px;
+  padding: 0 14px 0 22px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  pointer-events: none;
+}
+
+.desk-strip > * {
+  pointer-events: auto;
+}
+
+.viewbar {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 1px;
+  padding: 2px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+}
+
+.viewbar:hover,
+.viewbar:focus-within,
+.zoomed .viewbar {
+  background: var(--float);
+  border-color: var(--line);
+}
+
+.zoomed .viewbar {
+  box-shadow: var(--shadow-float);
+}
+
+.viewbar .icon-btn {
+  height: 30px;
+  min-width: 30px;
+  padding: 0 6px;
+}
+
+.viewbar .icon-btn.on {
+  color: var(--accent);
+}
+
+.viewbar .icon-btn.warn {
+  background: var(--solid);
+  color: var(--on-solid);
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 0 10px 0 7px;
+}
+
+.viewbar .icon-btn[aria-pressed="true"] {
+  background: var(--solid);
+  color: var(--on-solid);
+}
+
+.zoom-level {
+  border: none;
+  background: none;
+  height: 30px;
+  min-width: 50px;
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.zoom-level:hover {
+  background: var(--tint-hover);
+  color: var(--ink);
+}
+
+.bar-rule {
+  width: 1px;
+  height: 18px;
+  margin: 0 5px;
+  background: var(--line);
+}
+
+/* ---------------------------------------------------------------- panels that open from a button */
+
+.pop {
+  position: relative;
+}
+
+.pop-panel {
+  position: absolute;
+  z-index: 30;
+  right: 0;
+  bottom: calc(100% + 8px);
+  overflow-y: auto;
+  width: 268px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--panel);
+  box-shadow: var(--shadow-float);
+  font-size: 13.5px;
+  animation: pop 0.14s ease-out;
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.pop-panel h3 {
+  margin: 8px 8px 2px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+.pop-panel label {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.pop-panel label:hover {
+  background: var(--tint-soft);
+}
+
+.pop-panel label > span {
+  flex: 1;
+}
+
+.pop-hint {
+  margin: 4px 8px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--red);
+}
+
+.layer .thumb {
+  flex: none;
+  border-radius: 3px;
+  box-shadow: 0 0 0 1px var(--line);
+}
+
+.layer .words {
+  display: grid;
+  line-height: 1.35;
+}
+
+.layer .words b {
+  font-weight: 600;
+}
+
+.pop-panel small {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.pop-foot {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  margin: 6px 0 0;
+  padding: 8px 8px 4px;
+  border-top: 1px solid var(--line-soft);
+  line-height: 1.4;
+}
+
+.pop-foot .link {
+  flex: none;
+}
+
+/* a checkbox as a switch */
+input[role="switch"] {
+  appearance: none;
+  flex: none;
+  width: 32px;
+  height: 18px;
+  margin: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--field);
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+input[role="switch"]::before {
+  content: "";
+  display: block;
+  width: 12px;
+  height: 12px;
+  margin: 2px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform 0.15s;
+}
+
+input[role="switch"]:checked {
+  background: var(--solid);
+  border-color: var(--solid);
+}
+
+input[role="switch"]:checked::before {
+  transform: translateX(14px);
+  background: var(--on-solid);
+}
+
+.slide input {
+  width: 130px;
+  accent-color: var(--solid);
+}
+
+.menu {
+  width: 236px;
+  padding: 5px;
+}
+
+.menu a {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.menu a:hover {
+  background: var(--tint);
+}
+
+.menu b {
+  font-weight: 600;
+}
+
+.menu span {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* ---------------------------------------------------------------- the title */
+
+.titlecard {
+  position: absolute;
+  z-index: 5;
+  left: 50%;
+  bottom: 74px;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: min(calc(100% - 48px), 540px);
+  max-height: calc(100% - 100px);
+  overflow-y: auto;
+  background: var(--float);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  padding: 16px 40px 17px;
+  text-align: center;
+  box-shadow: var(--shadow-float);
+  animation: rise 0.5s ease-out;
+}
+
+.titlecard .t {
+  font-family: var(--serif);
+  font-size: 23px;
+  font-style: italic;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+.titlecard .s {
+  margin-top: 7px;
+  font-size: 14px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+.titlecard .s:empty {
+  display: none;
+}
+
+.titlecard .icon-btn {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 12px);
+  }
+}
+
+.caption {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-color: transparent;
+  background: none;
+  padding: 3px 8px;
+  margin-left: -8px;
+  font-family: var(--serif);
+  font-size: 16px;
+  font-style: italic;
+}
+
+.caption:hover,
+.zoomed .caption {
+  background: var(--float);
+}
+
+/* ---------------------------------------------------------------- the toolbar */
+
+.toolbar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+
+#speed-select {
+  display: none;
+  height: 34px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  font-size: 14px;
+}
+
+#pause {
+  min-width: 74px;
+}
+
+#stop.armed {
+  background: var(--red);
+  border-color: var(--red);
+  color: var(--panel);
+}
+
+/* a recording is open: what steers the live drawing steps aside */
+.replaying .live-only {
+  display: none;
+}
