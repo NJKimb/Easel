@@ -20,11 +20,16 @@ export class LiveInk {
   private claims = new Map<string, Pending>();
   private current: { id: string; live: boolean } | null = null;
   private sawOtherTool = false;
+  /** the sheet these strokes belong to; mark ids start over on the next one */
+  private readonly epoch: number;
 
+  /** One per drawing: create it once the studio has its fresh sheet. */
   constructor(
     private readonly studio: Studio,
     private readonly pen: PenDriver,
-  ) {}
+  ) {
+    this.epoch = studio.epoch;
+  }
 
   /** A new assistant message is starting. */
   beginMessage(): void {
@@ -77,11 +82,13 @@ export class LiveInk {
     if (!all.length) return 0;
     const queued = all.flatMap((c) => c.queued);
     await Promise.allSettled(queued.map((q) => q.done));
+    if (this.studio.epoch !== this.epoch) return 0;
     if (!this.studio.stopped) this.studio.removeMarks(new Set(queued.map((q) => q.id)));
     return queued.length;
   }
 
   private queueUpTo(cur: { id: string; live: boolean }, input: Partial<DrawInput>, upTo: number): void {
+    if (this.studio.epoch !== this.epoch) return;
     if (!input.tool) {
       // the brush fields come after the strokes: wait for the finished call instead
       cur.live = false;

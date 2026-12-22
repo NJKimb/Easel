@@ -22,7 +22,7 @@ import {
   readImageHeaderDimensions,
   ReferenceStore,
 } from "../src/server/reference.js";
-import type { Runner } from "../src/server/runner.js";
+import type { DrawingRequest, Runner } from "../src/server/runner.js";
 import { Studio } from "../src/server/studio.js";
 import { runTool, type ToolEnv } from "../src/server/tools.js";
 
@@ -207,8 +207,8 @@ describe("reference image helpers", () => {
     const fakeRunner = {
       halt: () => {},
       resolve: (m?: string, e?: string) => ({ model: m ?? "claude-opus-5-5", effort: e ?? "high" }),
-      begin: (prompt: string, _m?: string, _e?: string, ref?: unknown) => {
-        beginCalls.push({ prompt, hasRef: Boolean(ref) });
+      begin: (req: DrawingRequest) => {
+        beginCalls.push({ prompt: req.prompt, hasRef: Boolean(req.reference) });
       },
       nudge: () => {},
       resume: () => {},

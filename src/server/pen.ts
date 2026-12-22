@@ -51,13 +51,20 @@ export class PenDriver {
   }
 
   private enqueue<T>(job: () => Promise<T>): Promise<T> {
-    const run = this.queue.then(job, job);
+    const { epoch } = this.studio;
+    const start = () => {
+      // what was queued for an earlier sheet never lands on this one
+      if (this.studio.epoch !== epoch) throw new StoppedError();
+      return job();
+    };
+    const run = this.queue.then(start, start);
     this.queue = run.catch(() => undefined);
     return run;
   }
 
   private async play(mark: StrokeMark): Promise<StrokeDone> {
     const st = this.studio;
+    const { epoch } = st;
     const samples = mark.samples;
     if (!samples.length) return { mark, rect: null, ends: null };
     await this.hover(samples[0].x, samples[0].y);
@@ -81,6 +88,7 @@ export class PenDriver {
     try {
       await this.animate(strokeDuration(samples), flush);
     } catch (err) {
+      if (st.epoch !== epoch) throw err; // a new sheet is already on the easel: leave it alone
       st.active = null;
       st.pen = { ...st.pen, down: false };
       st.emit({ type: "stroke_cancel", id: mark.id });
@@ -114,23 +122,24 @@ export class PenDriver {
   /**
    * Advance a virtual clock from 0 to `duration` ms, calling onFrame as it goes. The clock
    * runs at the viewer's chosen speed (0 = instant), freezes while paused, and throws if
-   * the session is stopped.
+   * the session is stopped or a new sheet replaces this one.
    */
   private async animate(duration: number, onFrame: (t: number) => void): Promise<void> {
     const st = this.studio;
-    if (st.stopped) throw new StoppedError();
+    const { epoch } = st;
+    st.checkCurrent(epoch);
     let virtual = 0;
     let last = performance.now();
     while (virtual < duration) {
       if (st.speed === 0 && !st.paused) {
         await new Promise((r) => setImmediate(r));
-        if (st.stopped) throw new StoppedError();
+        st.checkCurrent(epoch);
         virtual = duration;
         onFrame(duration);
         break;
       }
       await new Promise((r) => setTimeout(r, FRAME_MS));
-      if (st.stopped) throw new StoppedError();
+      st.checkCurrent(epoch);
       const now = performance.now();
       const dt = now - last;
       last = now;

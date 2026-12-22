@@ -23,6 +23,8 @@ const CLIENT_NAME = "MCP client";
 export interface McpHooks {
   /** before every tool call; may return a note to put in front of the result */
   beforeCall?: (tool: string) => string | null;
+  /** why this connection may no longer draw (its drawing has been replaced), if so */
+  refuse?: () => string | null;
   /** the artist signed the piece */
   onFinish?: (finished: { title: string; statement: string | null }) => void;
 }
@@ -80,6 +82,8 @@ export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHoo
         annotations: { readOnlyHint: !tool.marking, destructiveHint: false, openWorldHint: false },
       },
       async (args: unknown) => {
+        const refused = hooks.refuse?.();
+        if (refused) return toMcp({ content: [{ type: "text", text: refused }], isError: true });
         const note = hooks.beforeCall?.(tool.name) ?? null;
         const r = await runTool(tool.name, args, env);
         if (r.finished) hooks.onFinish?.(r.finished);
@@ -187,7 +191,10 @@ export function createHttpMcpHandler(studio: Studio, env: ToolEnv, version: stri
     }
     if (req.method !== "POST") return replyJson(res, 400, { error: "missing mcp-session-id" });
 
-    const server = createEaselMcpServer(studio, env, hooks, version, false);
+    // a CLI that is slow to exit must not draw on the next drawing's sheet
+    const { epoch } = studio;
+    const refuse = () => (studio.epoch === epoch ? null : "This drawing is over: the person watching has started another one. Stop now.");
+    const server = createEaselMcpServer(studio, env, { ...hooks, refuse }, version, false);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sid) => {

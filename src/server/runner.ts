@@ -36,42 +36,67 @@ export interface RunnerConfig {
   liveInk: boolean;
 }
 
-export class Runner {
-  private messages: BetaMessageParam[] = [];
-  private pending: BetaContentBlockParam[] = [];
-  private running = false;
-  private abort: AbortController | null = null;
-  private live: LiveInk;
-  private active = false;
+/** What a drawing starts from. */
+export interface DrawingRequest {
+  prompt: string;
+  model?: string;
+  effort?: string;
+  reference?: VisionImage | null;
+  /** the sheet already holds a drawing to carry on with */
+  onSheet?: { title: string | null; prompt: string | null } | null;
+}
+
+/**
+ * One drawing's conversation. Each drawing has its own, and a loop only ever works on the
+ * one it was started for, so a loop still winding down can't write into the next drawing.
+ */
+interface Drawing {
+  readonly prompt: string;
+  readonly reference: VisionImage | null;
+  readonly onSheet: DrawingRequest["onSheet"];
+  readonly session: ProviderSession;
+  readonly live: LiveInk;
+  messages: BetaMessageParam[];
+  pending: BetaContentBlockParam[];
   /** turns in a row that the session sent the artist back to the paper */
-  private idleTurns = 0;
-  private prompt = "";
-  private reference: VisionImage | null = null;
-  private session: ProviderSession | null = null;
+  idleTurns: number;
+  /** agent sessions: whether the agent has been given the request */
+  agentStarted: boolean;
+  /** whether the artist signed the piece */
+  finished: boolean;
+  /** the loop at work on it, if any */
+  loop: Loop | null;
+}
+
+/** One run of the drawing loop. Halting it is final; carrying on later takes a new one. */
+interface Loop {
+  readonly abort: AbortController;
+  /** settles once it has wound down */
+  done: Promise<void>;
+}
+
+const halted = (loop: Loop) => loop.abort.signal.aborted;
+
+export class Runner {
+  private drawing: Drawing | null = null;
   /** where agent backends reach Easel's tools */
   private toolEndpoint: ToolEndpoint | null = null;
-  /** agent sessions: whether the agent has been given the request, and whether it signed the piece */
-  private agentStarted = false;
-  private agentFinished = false;
-  /** turn sessions: whether the artist already called finish successfully */
-  private turnFinished = false;
   model: string;
   effort: string;
 
   constructor(
     private readonly studio: Studio,
-    pen: PenDriver,
+    private readonly pen: PenDriver,
     private readonly env: ToolEnv,
     private readonly providers: Providers,
     private readonly cfg: RunnerConfig,
   ) {
     this.model = cfg.model;
     this.effort = cfg.effort;
-    this.live = new LiveInk(studio, pen);
-    if (cfg.liveInk) env.claimLiveInk = (id) => this.live.claim(id);
+    if (cfg.liveInk) env.claimLiveInk = (id) => this.drawing?.live.claim(id) ?? null;
     env.critic = (req) => this.critique(req);
     studio.on((e) => {
-      if (e.type === "finished") this.agentFinished = true;
+      if (e.type === "finished" && this.drawing) this.drawing.finished = true;
     });
   }
 
@@ -95,15 +120,16 @@ export class Runner {
    * the drawing's history, and lists what to fix. Returns null if it has nothing to say.
    */
   async critique(req: CritiqueRequest): Promise<string | null> {
+    const d = this.drawing;
     // agents review their own work: the finish tool asks them to look once more
-    if (this.session?.kind !== "turns") return null;
+    if (d?.session.kind !== "turns") return null;
     const st = this.studio;
-    const reference = req.reference ?? this.reference ?? undefined;
-    this.abort = new AbortController();
-    const res = await this.session.critique({
+    const { epoch } = st;
+    const reference = req.reference ?? d.reference ?? undefined;
+    const res = await d.session.critique({
       system: CRITIC_BRIEFING,
       text: critiqueRequest({
-        prompt: this.prompt,
+        prompt: d.prompt,
         title: req.title,
         statement: req.statement,
         width: st.width,
@@ -112,9 +138,9 @@ export class Runner {
       }),
       image: req.image,
       reference,
-      signal: this.abort.signal,
+      signal: d.loop?.abort.signal ?? new AbortController().signal,
     });
-    st.addTokens(res.usage);
+    if (st.epoch === epoch) st.addTokens(res.usage);
     return res.text;
   }
 
@@ -123,87 +149,116 @@ export class Runner {
     return this.providers.normalize(model, effort, this.cfg.model, this.cfg.effort);
   }
 
-  /** Begin a new drawing. The studio must already be reset for it. */
-  begin(prompt: string, model?: string, effort?: string, reference?: VisionImage | null): void {
+  /** Begin a new drawing. The studio must already have its sheet ready. */
+  begin(req: DrawingRequest): void {
     this.halt();
-    ({ model: this.model, effort: this.effort } = this.resolve(model, effort));
-    this.session = this.providers.for(this.model)!.open(this.model, this.effort);
-    this.messages = [];
-    this.idleTurns = 0;
-    this.agentStarted = false;
-    this.agentFinished = false;
-    this.turnFinished = false;
-    this.prompt = prompt;
-    this.reference = reference ?? null;
-    this.studio.setReference(this.reference);
-    this.pending = [];
-    if (this.reference) {
-      this.pending.push({
+    const st = this.studio;
+    ({ model: this.model, effort: this.effort } = this.resolve(req.model, req.effort));
+    const reference = req.reference ?? null;
+    st.setReference(reference);
+    const d: Drawing = {
+      prompt: req.prompt,
+      reference,
+      onSheet: req.onSheet ?? null,
+      session: this.providers.for(this.model)!.open(this.model, this.effort),
+      live: new LiveInk(st, this.pen),
+      messages: [],
+      pending: [],
+      idleTurns: 0,
+      agentStarted: false,
+      finished: false,
+      loop: null,
+    };
+    if (reference) {
+      d.pending.push({
         type: "image",
         source: {
           type: "base64",
-          media_type: this.reference.mediaType as "image/png" | "image/webp" | "image/jpeg",
-          data: this.reference.data,
+          media_type: reference.mediaType as "image/png" | "image/webp" | "image/jpeg",
+          data: reference.data,
         },
       });
     }
-    const refNote = this.reference
-      ? `\n\nA reference image (${this.reference.width}×${this.reference.height} px) is attached above. You can view it again anytime with look_reference.`
+    const refNote = reference
+      ? `\n\nA reference image (${reference.width}×${reference.height} px) is attached above. You can view it again anytime with look_reference.`
       : "";
-    this.pending.push({
-      type: "text",
-      text: `Please draw: ${prompt}${refNote}\n\nYour sheet is ${this.studio.width}×${this.studio.height} px on ${this.studio.paper} paper, and it is blank.`,
-    });
-    this.active = true;
-    this.studio.setStatus({ model: this.model, state: "thinking" });
-    void this.loop();
+    d.pending.push({ type: "text", text: `${this.request(d)}${refNote}\n\n${this.sheetNote(d)}` });
+    this.drawing = d;
+    st.setStatus({ model: this.model, state: "thinking" });
+    this.start(d);
+  }
+
+  /** What the artist is asked to do. */
+  private request(d: Drawing): string {
+    return d.onSheet ? `Please carry on with the drawing that is already on your sheet: ${d.prompt}` : `Please draw: ${d.prompt}`;
+  }
+
+  /** What the artist finds on the easel. */
+  private sheetNote(d: Drawing): string {
+    const st = this.studio;
+    const sheet = `Your sheet is ${st.width}×${st.height} px on ${st.paper} paper`;
+    if (!d.onSheet) return `${sheet}, and it is blank.`;
+    const { title, prompt } = d.onSheet;
+    const about = [title ? `it was signed "${title}"` : "", prompt ? `the original request was: ${prompt}` : ""].filter(Boolean).join("; ");
+    return `${sheet}. It already holds an earlier drawing${about ? ` (${about})` : ""}. Look at it before you make a mark, keep what works, and build on it. The marks that were there when you started can be painted over or erased, but not undone.`;
   }
 
   /** A message from the person watching. */
   nudge(text: string): void {
     this.studio.nudge(text);
-    if (this.active && !this.running && !this.studio.stopped) void this.loop();
+    const d = this.drawing;
+    if (d && !d.loop && !this.studio.stopped) this.start(d);
   }
 
   /** Carry on after the person pressed stop and then resume. */
   resume(): void {
-    if (this.active || !this.session || (this.session.kind === "turns" && !this.messages.length)) return;
-    this.active = true;
-    void this.loop();
+    const d = this.drawing;
+    if (!d || (d.loop && !halted(d.loop))) return;
+    this.start(d);
   }
 
   /** Stop drawing now (the person pressed stop). */
   halt(): void {
-    this.active = false;
-    this.abort?.abort();
+    this.drawing?.loop?.abort.abort();
   }
 
-  private get who(): string {
-    return this.session?.who ?? this.model;
+  /** Resolves when nothing is being drawn: the artist signed, stopped to wait, or gave up. */
+  async settled(): Promise<void> {
+    while (this.drawing?.loop) await this.drawing.loop.done;
   }
 
-  private async loop(): Promise<void> {
-    if (this.running || !this.session) return;
-    this.running = true;
-    try {
-      if (this.session.kind === "turns") await this.turnLoop(this.session);
-      else await this.agentLoop(this.session);
-    } finally {
-      this.running = false;
-    }
+  private who(d: Drawing): string {
+    return d.session.who;
   }
 
-  private async turnLoop(session: TurnSession): Promise<void> {
+  /** Put a loop to work on a drawing, once the one before it (if it was just halted) has wound down. */
+  private start(d: Drawing): void {
+    const before = d.loop?.done;
+    const loop: Loop = { abort: new AbortController(), done: Promise.resolve() };
+    d.loop = loop;
+    loop.done = (async () => {
+      try {
+        if (before) await before;
+        if (halted(loop)) return;
+        if (d.session.kind === "turns") await this.turnLoop(d, d.session, loop);
+        else await this.agentLoop(d, d.session, loop);
+      } finally {
+        if (d.loop === loop) d.loop = null;
+      }
+    })();
+  }
+
+  private async turnLoop(d: Drawing, session: TurnSession, loop: Loop): Promise<void> {
     const st = this.studio;
     try {
-      while (this.active) {
+      while (!halted(loop)) {
         await st.waitWhilePaused();
-        for (const n of st.takeNudges()) this.pending.push({ type: "text", text: `Message from the person watching: ${n}` });
-        if (this.pending.length) {
-          this.messages.push({ role: "user", content: this.pending });
-          this.pending = [];
+        for (const n of st.takeNudges()) d.pending.push({ type: "text", text: `Message from the person watching: ${n}` });
+        if (d.pending.length) {
+          d.messages.push({ role: "user", content: d.pending });
+          d.pending = [];
         }
-        if (this.messages[this.messages.length - 1]?.role !== "user") break;
+        if (d.messages[d.messages.length - 1]?.role !== "user") break;
         if (st.status.turn >= this.cfg.maxTurns + 3) {
           st.addFeed("error", `Stopped after ${st.status.turn} turns, the limit for one session.`);
           st.setStatus({ state: "stopped" });
@@ -211,36 +266,36 @@ export class Runner {
         }
 
         st.setStatus({ state: "thinking", turn: st.status.turn + 1 });
-        const message = await this.request(session);
+        const message = await this.ask(d, session, loop);
         if (!message) break;
-        this.messages.push({ role: "assistant", content: message.content });
+        d.messages.push({ role: "assistant", content: message.content });
 
         if (message.stopReason === "refusal") {
-          const undone = await this.live.rollback();
+          const undone = await d.live.rollback();
           const why = message.explanation ? `: ${message.explanation}` : "";
-          st.addFeed("error", `${this.who} declined to continue${why}.${undone ? ` Took back ${undone} strokes from that turn.` : ""}`);
+          st.addFeed("error", `${this.who(d)} declined to continue${why}.${undone ? ` Took back ${undone} strokes from that turn.` : ""}`);
           st.setStatus({ state: "waiting" });
           // a refused turn cannot be continued as is; the person can start over or nudge
-          this.messages.pop();
+          d.messages.pop();
           break;
         }
 
         const toolUses = message.content.filter((b) => b.type === "tool_use");
-        const canAutoContinue = !this.turnFinished && this.idleTurns < session.autoContinue;
+        const canAutoContinue = !d.finished && d.idleTurns < session.autoContinue;
         if (message.stopReason === "max_tokens" && !toolUses.length && canAutoContinue) {
           // a local model ran away (usually a tool call that never closed): drop it and ask again
-          this.idleTurns++;
-          this.messages.pop();
-          await this.live.rollback();
-          st.addFeed("system", `${this.who}'s reply ran past the output limit and was dropped; asking for a shorter one.`);
-          this.retryWithHint("Your last reply ran too long and was cut off. Keep each draw call short: a few strokes with 2–15 points each.");
+          d.idleTurns++;
+          d.messages.pop();
+          await d.live.rollback();
+          st.addFeed("system", `${this.who(d)}'s reply ran past the output limit and was dropped; asking for a shorter one.`);
+          this.retryWithHint(d, "Your last reply ran too long and was cut off. Keep each draw call short: a few strokes with 2–15 points each.");
           continue;
         }
         if (message.stopReason === "max_tokens") {
-          await this.live.rollback();
+          await d.live.rollback();
           if (toolUses.length) {
-            st.addFeed("error", `${this.who} ran out of output space in the middle of a tool call. Send a message to let it try again.`);
-            this.messages.pop();
+            st.addFeed("error", `${this.who(d)} ran out of output space in the middle of a tool call. Send a message to let it try again.`);
+            d.messages.pop();
             st.setStatus({ state: "waiting" });
             break;
           }
@@ -250,16 +305,16 @@ export class Runner {
           if (st.nudges.length) continue;
           // small local models often stop to talk; send them back to the paper a couple of times
           if (canAutoContinue) {
-            this.idleTurns++;
-            this.pending.push({ type: "text", text: "Keep drawing: make your next marks with the tools (draw, fill, look...). When the picture is complete, call finish with a title." });
+            d.idleTurns++;
+            d.pending.push({ type: "text", text: "Keep drawing: make your next marks with the tools (draw, fill, look...). When the picture is complete, call finish with a title." });
             continue;
           }
           const why = message.stopReason === "max_tokens" ? " It ran out of output space before calling a tool." : "";
-          st.addFeed("system", `${this.who} has stopped and is waiting.${why} Send a message to continue.`);
+          st.addFeed("system", `${this.who(d)} has stopped and is waiting.${why} Send a message to continue.`);
           st.setStatus({ state: "waiting" });
           break;
         }
-        this.idleTurns = 0;
+        d.idleTurns = 0;
 
         const results: BetaToolResultBlockParam[] = [];
         let finished = false;
@@ -269,21 +324,20 @@ export class Runner {
           results.push(toResultBlock(tu.id, r));
           if (r.finished) finished = true;
         }
-        await this.live.rollback(); // anything live ink queued that no tool call claimed
-        this.pending.push(...results);
+        await d.live.rollback(); // anything live ink queued that no tool call claimed
+        d.pending.push(...results);
         if (st.status.turn === this.cfg.maxTurns) {
-          this.pending.push({ type: "text", text: "You have used your turns for this session. Finish the piece now and call finish." });
+          d.pending.push({ type: "text", text: "You have used your turns for this session. Finish the piece now and call finish." });
         }
         if (finished) {
-          this.turnFinished = true;
           st.setStatus({ state: "done" });
           break; // the results stay pending, so a later nudge continues the conversation
         }
-        if (st.stopped) break;
+        if (st.stopped || halted(loop)) break;
       }
     } catch (err) {
-      if (err instanceof StoppedError || st.stopped) {
-        await this.live.rollback().catch(() => 0);
+      if (err instanceof StoppedError || st.stopped || halted(loop)) {
+        await d.live.rollback().catch(() => 0);
       } else {
         console.error("[easel] runner failed:", err);
         st.addFeed("error", `The runner failed: ${(err as Error).message}`);
@@ -293,7 +347,7 @@ export class Runner {
   }
 
   /** An agent draws on its own; start it, then wake it again for each of the person's messages. */
-  private async agentLoop(session: AgentSession): Promise<void> {
+  private async agentLoop(d: Drawing, session: AgentSession, loop: Loop): Promise<void> {
     const st = this.studio;
     if (!this.toolEndpoint) {
       st.addFeed("error", "The local MCP endpoint is not ready for CLI drawing.");
@@ -302,144 +356,151 @@ export class Runner {
     }
     const system = `${artistBriefing(st.width, st.height, "runner")}\n\nUse ONLY the easel MCP tools. Never run shell commands, write code, or read/write files.`;
     try {
-      while (this.active) {
+      while (!halted(loop)) {
         await st.waitWhilePaused();
         const nudges = st.takeNudges().map((n) => `Message from the person watching: ${n}`);
         let message: string;
         let runReference: VisionImage | undefined;
-        if (!this.agentStarted) {
-          this.agentStarted = true;
-          runReference = this.reference ?? undefined;
-          const refNote = this.reference
-            ? `A reference image (${this.reference.width}×${this.reference.height} px) has been provided. Call look_reference (or inspect the attached image) before you begin drawing, and refer back to it as needed.`
+        if (!d.agentStarted) {
+          d.agentStarted = true;
+          runReference = d.reference ?? undefined;
+          const refNote = d.reference
+            ? `A reference image (${d.reference.width}×${d.reference.height} px) has been provided. Call look_reference (or inspect the attached image) before you begin drawing, and refer back to it as needed.`
             : "";
           message = [
-            `Please draw: ${this.prompt}`,
+            this.request(d),
             ...(refNote ? ["", refNote] : []),
             "",
-            `Your sheet is ${st.width}×${st.height} px on ${st.paper} paper, and it is blank.`,
+            this.sheetNote(d),
             "Make every mark strictly using the easel MCP tools (look, look_closer, look_reference, measure, preview, draw, fill, undo, clear_layer, set_paper, finish). Do not use shell, file, or code tools. When the drawing is complete, call finish with a title.",
             ...nudges.map((n) => `\n${n}`),
           ].join("\n");
         } else if (nudges.length) {
           message = nudges.join("\n");
-        } else if (session.resumable && !this.agentFinished) {
+        } else if (session.resumable && !d.finished) {
           message = "Continue the drawing using the easel MCP tools, and call finish when complete.";
         } else break;
 
-        this.abort = new AbortController();
         st.setStatus({ state: "thinking" });
-        const outcome = await session.run({ message, system, tools: this.toolEndpoint, reference: runReference, signal: this.abort.signal }, this.agentEvents());
-        if (st.stopped || !this.active) break;
+        const outcome = await session.run({ message, system, tools: this.toolEndpoint, reference: runReference, signal: loop.abort.signal }, this.agentEvents(d, loop));
+        if (st.stopped || halted(loop)) break;
         if (outcome.error) {
           st.addFeed("error", outcome.error);
           st.setStatus({ state: "error" });
           break;
         }
-        if (this.agentFinished) {
+        if (d.finished) {
           st.setStatus({ state: "done" });
           break;
         }
         if (st.nudges.length) continue;
-        st.addFeed("system", `${this.who} has finished its turn and is waiting. Send a message to continue.`);
+        st.addFeed("system", `${this.who(d)} has finished its turn and is waiting. Send a message to continue.`);
         st.setStatus({ state: "waiting" });
         break;
       }
     } catch (err) {
-      if (!(err instanceof StoppedError || st.stopped || (err as Error).name === "AbortError")) {
-        console.error(`[easel] ${this.who} failed:`, err);
-        st.addFeed("error", `The ${this.who} runner failed: ${(err as Error).message}`);
+      if (!(err instanceof StoppedError || st.stopped || halted(loop) || (err as Error).name === "AbortError")) {
+        console.error(`[easel] ${this.who(d)} failed:`, err);
+        st.addFeed("error", `The ${this.who(d)} runner failed: ${(err as Error).message}`);
         st.setStatus({ state: "error" });
       }
     }
   }
 
   /** Re-send the last user message with a hint added, in place of the reply that was dropped. */
-  private retryWithHint(text: string): void {
+  private retryWithHint(d: Drawing, text: string): void {
     const hint = { type: "text" as const, text };
-    const last = this.messages[this.messages.length - 1];
+    const last = d.messages[d.messages.length - 1];
     if (last?.role === "user" && Array.isArray(last.content)) {
-      this.messages.pop();
-      this.pending = [...(last.content as BetaContentBlockParam[]), hint, ...this.pending];
-    } else this.pending.push(hint);
+      d.messages.pop();
+      d.pending = [...(last.content as BetaContentBlockParam[]), hint, ...d.pending];
+    } else d.pending.push(hint);
   }
 
   /** One streamed turn, retried when the stream breaks. Returns null if it was aborted or failed for good. */
-  private async request(session: TurnSession): Promise<Turn | null> {
+  private async ask(d: Drawing, session: TurnSession, loop: Loop): Promise<Turn | null> {
     const st = this.studio;
     const system = artistBriefing(st.width, st.height, "runner");
+    const { signal } = loop.abort;
     for (let attempt = 0; ; attempt++) {
-      this.abort = new AbortController();
-      const signal = this.abort.signal;
-      this.live.beginMessage();
+      d.live.beginMessage();
       try {
-        const turn = await session.turn({ system, messages: this.messages, signal }, this.turnEvents());
+        const turn = await session.turn({ system, messages: d.messages, signal }, this.turnEvents(d, loop));
+        if (halted(loop)) return null;
         st.addTokens(turn.usage);
         return turn;
       } catch (err) {
-        await this.live.rollback().catch(() => 0);
-        if (st.stopped || !this.active || signal.aborted) return null;
+        await d.live.rollback().catch(() => 0);
+        if (st.stopped || signal.aborted) return null;
         // anything that isn't a ProviderError is a dropped connection or a broken stream: ask again
         const retryable = !(err instanceof ProviderError) || err.retryable;
         if (!retryable || attempt >= MAX_STREAM_RETRIES) {
-          st.addFeed("error", err instanceof ProviderError ? err.message : `Lost the stream from ${this.who}: ${(err as Error).message}`);
+          st.addFeed("error", err instanceof ProviderError ? err.message : `Lost the stream from ${this.who(d)}: ${(err as Error).message}`);
           st.setStatus({ state: "error" });
           return null;
         }
         const delayMs = err instanceof ProviderError && err.retryAfterMs ? err.retryAfterMs : 1000 * (attempt + 1);
         st.addFeed("system", `That reply failed (${(err as Error).message}); asking again.`);
         await sleepAbortable(delayMs, signal);
-        if (st.stopped || !this.active || signal.aborted) return null;
+        if (st.stopped || signal.aborted) return null;
       }
     }
   }
 
   /** Streams a turn into the studio log, the status line and live ink. */
-  private turnEvents(): TurnEvents {
+  private turnEvents(d: Drawing, loop: Loop): TurnEvents {
     const st = this.studio;
     const liveInk = this.cfg.liveInk;
-    const feed = this.feedWriter();
+    const feed = this.feedWriter(loop);
     return {
       thinking: feed.thinking,
       text: feed.text,
       blockStart: (block) => {
+        if (halted(loop)) return;
         feed.next();
         if (block.type === "tool_use") this.showToolUse(block.name ?? "");
-        if (liveInk) this.live.blockStart(block);
+        if (liveInk) d.live.blockStart(block);
       },
       blockDone: (block) => {
-        if (liveInk) this.live.blockDone(block);
+        if (liveInk) d.live.blockDone(block);
       },
       inputSnapshot: (snapshot) => {
-        if (liveInk) this.live.inputSnapshot(snapshot);
+        if (liveInk) d.live.inputSnapshot(snapshot);
       },
-      note: (text) => st.addFeed("system", text),
+      note: (text) => {
+        if (!halted(loop)) st.addFeed("system", text);
+      },
     };
   }
 
   /** Streams an agent's run into the studio log and the status line. */
-  private agentEvents(): AgentEvents {
+  private agentEvents(d: Drawing, loop: Loop): AgentEvents {
     const st = this.studio;
-    const feed = this.feedWriter();
+    const feed = this.feedWriter(loop);
     return {
       thinking: feed.thinking,
       text: feed.text,
       toolUse: (name) => {
+        if (halted(loop)) return;
         feed.next();
         this.showToolUse(name);
       },
-      error: (msg) => st.addFeed("error", `${this.who}: ${msg}`),
-      usage: (u) => st.addTokens(u),
+      error: (msg) => {
+        if (!halted(loop)) st.addFeed("error", `${this.who(d)}: ${msg}`);
+      },
+      usage: (u) => {
+        if (!halted(loop)) st.addTokens(u);
+      },
     };
   }
 
   /** Writes streamed thinking and speech into the log, one item per run of the same kind. */
-  private feedWriter() {
+  private feedWriter(loop: Loop) {
     const st = this.studio;
     let feedId: number | null = null;
     let feedKind: "thinking" | "say" | null = null;
     const write = (kind: "thinking" | "say", text: string) => {
-      if (!text) return;
+      if (!text || halted(loop)) return;
       if (feedId === null || feedKind !== kind) {
         feedId = st.addFeed(kind, text);
         feedKind = kind;

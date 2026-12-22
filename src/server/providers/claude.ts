@@ -19,12 +19,12 @@ import {
   type TurnRequest,
 } from "./common.js";
 
-export const CLAUDE_MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-haiku-5-5"];
+export const CLAUDE_MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-fable-5-2", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"];
 export const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 
 /** Models that accept the server-side refusal fallback in its "default" form. */
-const FALLBACK_MODELS = new Set(["claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1", "claude-sonnet-5-5"]);
+const FALLBACK_MODELS = new Set(["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1", "claude-sonnet-5-5"]);
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
 const MAX_TOKENS = 64000;
 const CRITIQUE_MAX_TOKENS = 8000;
@@ -166,12 +166,21 @@ function usageOf(u: { input_tokens?: number | null; output_tokens?: number | nul
   return { input: u.input_tokens ?? 0, output: u.output_tokens ?? 0, cacheRead: u.cache_read_input_tokens ?? 0, cacheWrite: u.cache_creation_input_tokens ?? 0 };
 }
 
-/** Turn API errors that asking again won't fix into ProviderErrors; let the rest (dropped streams, aborts) through. */
+/**
+ * Turn API errors into ProviderErrors that say whether asking again may work: it may after a
+ * rate limit, a server error, or a connection or stream that broke (those have no status).
+ */
 function rethrowKnown(err: unknown): never {
   if (err instanceof Anthropic.APIUserAbortError) throw err;
   if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
     throw new ProviderError("Claude could not be reached: no valid credentials. Run `ant auth login` (or set ANTHROPIC_API_KEY) in a terminal, restart Easel, and try again.");
   }
-  if (err instanceof Anthropic.APIError) throw new ProviderError(`The Claude API returned an error (${err.status ?? "?"}): ${err.message}`);
+  if (err instanceof Anthropic.APIError) {
+    const status = err.status as number | undefined;
+    const retryable = status === undefined || status === 408 || status === 409 || status === 429 || status >= 500;
+    const wait = Number(err.headers?.get("retry-after"));
+    const what = status === undefined ? "The connection to the Claude API broke" : `The Claude API returned an error (${status})`;
+    throw new ProviderError(`${what}: ${err.message}`, retryable, wait > 0 ? Math.min(wait, 120) * 1000 : undefined);
+  }
   throw err;
 }

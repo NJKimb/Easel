@@ -1,9 +1,11 @@
 // Serves the viewer and pushes studio events to every open viewer over a WebSocket.
-// Bound to 127.0.0.1. The socket only accepts viewer controls (start, nudge, pause,
-// speed); nothing a browser sends can draw on the canvas.
+// Bound to 127.0.0.1 unless told otherwise. The socket only accepts viewer controls
+// (start, nudge, pause, speed); nothing a browser sends can draw on the canvas.
 
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { isIP } from "node:net";
+import { hostname } from "node:os";
 import { extname, join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ClientMsg, FeedItem, RunnerChoices, ServerMsg } from "../shared/protocol.js";
@@ -47,17 +49,22 @@ const MIME: Record<string, string> = {
 const HELLO_IMAGES = 24;
 
 export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
-  let allowedOrigins = new Set<string>();
-  const server = createServer((req, res) => handleHttp(req, res, studio, opts, allowedOrigins));
+  const server = createServer((req, res) => {
+    try {
+      handleHttp(req, res, studio, opts);
+    } catch (err) {
+      console.error("[easel] request failed:", req.method, req.url, err);
+      if (!res.headersSent) reply(res, 500, "something went wrong");
+      else res.destroy();
+    }
+  });
   const port = await listen(server, opts.host, opts.port);
   const url = `http://${opts.host === "0.0.0.0" ? "127.0.0.1" : opts.host}:${port}`;
   studio.viewerUrl = url;
 
-  allowedOrigins = new Set([`http://127.0.0.1:${port}`, `http://localhost:${port}`, `http://${opts.host}:${port}`]);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   server.on("upgrade", (req, socket, head) => {
-    const origin = req.headers.origin;
-    if (req.url !== "/ws" || (origin && !allowedOrigins.has(origin))) {
+    if (req.url !== "/ws" || !trustedHost(req, opts.host) || !sameOrigin(req)) {
       socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
       socket.destroy();
       return;
@@ -179,15 +186,47 @@ function isClientMsg(m: unknown): m is ClientMsg {
   }
 }
 
-function handleHttp(
-  req: IncomingMessage,
-  res: ServerResponse,
-  studio: Studio,
-  opts: HubOptions,
-  allowedOrigins: Set<string>,
-): void {
-  const url = new URL(req.url ?? "/", "http://local");
-  const path = decodeURIComponent(url.pathname);
+/**
+ * Whether a request is addressed to this machine by a name that can't be someone else's: an
+ * IP address, localhost, the machine's own name, or the --host Easel was given. A web page
+ * can point its own domain at 127.0.0.1, but its requests then carry that domain here.
+ */
+function trustedHost(req: IncomingMessage, bound: string): boolean {
+  const name = hostName(`http://${req.headers.host ?? ""}`);
+  if (!name) return false;
+  const self = hostname().toLowerCase();
+  return isIP(name) !== 0 || ["localhost", bound.toLowerCase(), self, `${self}.local`].includes(name);
+}
+
+/** Whether a request comes from Easel's own page, or from something that isn't a browser page at all. */
+function sameOrigin(req: IncomingMessage): boolean {
+  const { origin, host } = req.headers;
+  return origin === undefined || origin.toLowerCase() === `http://${host}`.toLowerCase();
+}
+
+function hostName(url: string): string | null {
+  try {
+    return new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** The decoded path and query of a request, or null if they are malformed. */
+function parseTarget(target: string | undefined): { path: string; query: URLSearchParams } | null {
+  try {
+    const url = new URL(`http://local${target ?? "/"}`);
+    return { path: decodeURIComponent(url.pathname), query: url.searchParams };
+  } catch {
+    return null;
+  }
+}
+
+function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: HubOptions): void {
+  const target = parseTarget(req.url);
+  if (!target) return reply(res, 400, "bad request");
+  if (!trustedHost(req, opts.host)) return reply(res, 403, "forbidden");
+  const { path } = target;
   if (path === "/mcp" && opts.mcpHandler) {
     void opts.mcpHandler(req, res).catch((err) => {
       console.error("[easel] /mcp error:", err);
@@ -196,8 +235,7 @@ function handleHttp(
     return;
   }
   if (path === "/api/reference" && req.method === "POST") {
-    const origin = req.headers.origin;
-    if (origin && !allowedOrigins.has(origin)) return reply(res, 403, "forbidden");
+    if (!sameOrigin(req)) return reply(res, 403, "forbidden");
     if (!opts.references) return replyJson(res, 404, { error: "reference images are not enabled" });
     void handleReferenceUpload(req, res, opts.references);
     return;

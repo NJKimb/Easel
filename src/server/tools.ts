@@ -294,7 +294,8 @@ export async function runTool(name: string, rawInput: unknown, env: ToolEnv, cal
   }
 
   const st = env.studio;
-  return st.exclusive(async () => {
+  const { epoch } = st;
+  const run = st.exclusive(async () => {
     try {
       const ok = await st.waitWhilePaused(env.mode === "mcp" ? 60_000 : Infinity);
       if (!ok) {
@@ -314,10 +315,15 @@ export async function runTool(name: string, rawInput: unknown, env: ToolEnv, cal
       }
       return withFooter(result, env);
     } catch (err) {
+      if (st.epoch !== epoch) throw new StoppedError();
       if (err instanceof StoppedError) return fail(err.message + " Stop drawing now.");
       console.error(`[easel] tool ${name} failed:`, err);
       return withFooter(fail(`The ${name} tool failed: ${(err as Error).message}`), env);
     }
+  });
+  return run.catch((err: unknown) => {
+    if (err instanceof StoppedError && st.epoch !== epoch) return fail("This drawing is over: the person watching has started another one. Stop drawing now.");
+    throw err;
   });
 }
 
@@ -490,6 +496,7 @@ async function reviewBeforeSigning(title: string, statement: string | null, env:
   const st = env.studio;
   if (!env.critique || st.reviewed) return null;
   if (env.mode === "runner" && st.status.turn >= st.limits.maxTurns - 1) return null; // no turns left to act on it
+  const { epoch } = st;
   st.reviewed = true;
   st.setStatus({ state: "looking" });
   const img = await look(st, {}, env.imageFormat);
@@ -498,10 +505,11 @@ async function reviewBeforeSigning(title: string, statement: string | null, env:
     st.addFeed("system", "Asking a reviewer to look before the piece is signed…");
     notes = await env.critic({ title, statement, image: img, reference: st.reference ?? undefined }).catch((err: unknown) => {
       if (err instanceof StoppedError) throw err;
-      if (st.stopped) throw new StoppedError();
+      st.checkCurrent(epoch);
       console.error("[easel] review failed:", err);
       return null;
     });
+    st.checkCurrent(epoch);
     notes = notes?.trim() || null;
   }
   if (notes) {

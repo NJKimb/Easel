@@ -19,7 +19,7 @@ export { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI
 export { ollamaUrl } from "./ollama-api.js";
 export { OLLAMA_EFFORTS, OLLAMA_PREFIX } from "./ollama.js";
 
-export const DEFAULT_MODEL = "claude-opus-5-5";
+export const DEFAULT_MODEL = "claude-opus-5-6";
 export const DEFAULT_EFFORT = "high";
 
 export interface ProviderOptions {

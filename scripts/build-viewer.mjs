@@ -9,14 +9,13 @@ const out = join(root, "dist", "viewer");
 mkdirSync(out, { recursive: true });
 
 await build({
-  entryPoints: [join(root, "src", "viewer", "main.ts")],
+  entryPoints: { app: join(root, "src", "viewer", "main.ts"), styles: join(root, "src", "viewer", "styles.css") },
   bundle: true,
   format: "esm",
   target: "es2022",
   sourcemap: true,
-  outfile: join(out, "app.js"),
+  outdir: out,
   logLevel: "warning",
 });
 cpSync(join(root, "src", "viewer", "index.html"), join(out, "index.html"));
-cpSync(join(root, "src", "viewer", "styles.css"), join(out, "styles.css"));
 console.log("viewer built ->", out);

@@ -1,0 +1,15 @@
+/* Narrow screens. Last, so it wins. */
+
+@media (max-width: 900px) {
+  main {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr 40vh;
+  }
+  .side {
+    border-left: none;
+    border-top: 1px solid var(--line);
+  }
+  .counters {
+    display: none;
+  }
+}

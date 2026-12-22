@@ -44,7 +44,7 @@ export function viewerControls({ studio, recorder, references, runner, sheet }: 
         studio.reset(spec, id);
         recorder.begin({ id, mode: studio.mode, prompt, model, effort, canvas: studio.spec });
         studio.addFeed("prompt", prompt, ref ? `data:${ref.image.mediaType};base64,${ref.image.data}` : undefined);
-        runner.begin(prompt, model, effort, ref?.image ?? null);
+        runner.begin({ prompt, model, effort, reference: ref?.image ?? null });
         return { ok: true };
       }
       case "nudge":

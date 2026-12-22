@@ -1,0 +1,146 @@
+/* The start form and its reference image. */
+
+.card {
+  margin: 0 12px 10px;
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: #fff;
+}
+
+.start {
+  display: grid;
+  gap: 10px;
+}
+
+.start > label {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+.start textarea {
+  width: 100%;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 14px;
+  background: #fffefb;
+}
+
+.start .row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.start .row label {
+  display: grid;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.start select,
+.start input[type="color"] {
+  width: 100%;
+  height: 32px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fffefb;
+  padding: 0 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.ref-field {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px dashed var(--line);
+  border-radius: 8px;
+  background: #fcfaf4;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.ref-field.dragover {
+  border-color: var(--accent);
+  background: #f8f1e6;
+}
+
+.ref-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ref-head label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ref-controls {
+  display: flex;
+  gap: 6px;
+}
+
+.ref-controls input[type="url"] {
+  flex: 1;
+  min-width: 0;
+  height: 30px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: #fffefb;
+  padding: 0 8px;
+  font-size: 12.5px;
+}
+
+.ref-btn {
+  height: 30px;
+  padding: 0 9px;
+  font-size: 12.5px;
+  border-radius: 7px;
+}
+
+.ref-preview {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.ref-thumb {
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: #fff;
+  cursor: zoom-in;
+}
+
+#ref-info {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--red);
+  line-height: 1.45;
+}
+
+.hint.muted {
+  color: var(--muted);
+}
+
+code {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  background: #f3efe6;
+  padding: 1px 4px;
+  border-radius: 4px;
+}

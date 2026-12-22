@@ -1,0 +1,82 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
+import { startHub, type Hub } from "../src/server/http.js";
+import { Recorder } from "../src/server/recorder.js";
+import { Studio } from "../src/server/studio.js";
+
+let dir: string;
+let hub: Hub;
+let port: number;
+
+/** A raw request, so malformed targets and foreign headers go out exactly as written. */
+function get(path: string, headers: Record<string, string> = {}): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port, path, headers }, (res) => {
+      let body = "";
+      res.on("data", (c) => (body += c));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, body }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+function socket(headers: Record<string, string> = {}): Promise<"open" | "refused"> {
+  return new Promise((resolve) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws`, { headers });
+    ws.on("open", () => {
+      ws.close();
+      resolve("open");
+    });
+    ws.on("error", () => resolve("refused"));
+  });
+}
+
+beforeAll(async () => {
+  dir = mkdtempSync(join(tmpdir(), "easel-http-"));
+  writeFileSync(join(dir, "index.html"), "<title>Easel</title>");
+  const studio = new Studio({ width: 64, height: 64, paper: "#ffffff" }, "runner", { maxMarks: 10, maxTurns: 10 });
+  hub = await startHub(studio, {
+    host: "127.0.0.1",
+    port: 4850,
+    viewerDir: dir,
+    recorder: new Recorder(studio, join(dir, "sessions")),
+    runnerChoices: () => null,
+    onClientMessage: () => undefined,
+  });
+  port = Number(new URL(hub.url).port);
+});
+
+afterAll(async () => {
+  await hub.close();
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("the viewer's server", () => {
+  it("answers malformed addresses instead of crashing", async () => {
+    expect((await get("/%")).status).toBe(400);
+    expect((await get("/%E0%A4%A")).status).toBe(400);
+    expect((await get("//")).status).toBe(404);
+    expect((await get("/api/sessions/%2e%2e/final.png")).status).toBe(404);
+    expect(await get("/")).toEqual({ status: 200, body: "<title>Easel</title>" });
+  });
+
+  it("refuses requests addressed to somebody else's domain", async () => {
+    expect((await get("/api/sessions", { host: `evil.example:${port}` })).status).toBe(403);
+    expect((await get("/api/sessions", { host: `localhost:${port}` })).status).toBe(200);
+    expect((await get("/api/sessions", { host: `192.168.1.20:${port}` })).status).toBe(200);
+  });
+
+  it("opens the socket only for its own page", async () => {
+    expect(await socket()).toBe("open");
+    expect(await socket({ origin: `http://127.0.0.1:${port}` })).toBe("open");
+    expect(await socket({ origin: "http://evil.example" })).toBe("refused");
+    expect(await socket({ origin: `http://evil.example:${port}`, host: `evil.example:${port}` })).toBe("refused");
+    // a phone on the same network, with --host 0.0.0.0
+    expect(await socket({ origin: `http://192.168.1.20:${port}`, host: `192.168.1.20:${port}` })).toBe("open");
+  });
+});

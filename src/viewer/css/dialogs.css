@@ -1,0 +1,51 @@
+/* ---------------------------------------------------------------- dialogs */
+
+dialog {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 0;
+  background: var(--panel);
+  box-shadow: 0 20px 60px rgba(30, 20, 0, 0.3);
+}
+
+dialog::backdrop {
+  background: rgba(30, 26, 18, 0.45);
+}
+
+.dialog-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--line);
+}
+
+.dialog-head h2 {
+  margin: 0;
+  font-size: 16px;
+}
+
+.empty {
+  color: var(--muted);
+  font-size: 14px;
+  padding: 18px;
+}
+
+#lightbox {
+  max-width: 92vw;
+  max-height: 92vh;
+  padding: 10px;
+}
+
+#lightbox img {
+  display: block;
+  max-width: calc(92vw - 20px);
+  max-height: calc(92vh - 60px);
+  image-rendering: auto;
+}
+
+#lightbox p {
+  margin: 8px 4px 2px;
+  font-size: 13px;
+  color: var(--muted);
+}

@@ -1,4 +1,4 @@
-// The studio holds the official canvas: three layers on @napi-rs/canvas, the log of every
+// The studio holds the official canvas: the layers on @napi-rs/canvas, the log of every
 // mark, undo checkpoints, the pen's position, the live feed, the person's nudges, and
 // pause/stop state. Viewers and the recorder subscribe to its events.
 
@@ -84,6 +84,8 @@ export class Studio {
   feed: FeedItem[] = [];
   private nextFeedId = 1;
   startedAt = Date.now();
+  /** counts the sheets of paper: work begun on an earlier sheet must not touch this one */
+  epoch = 0;
 
   status: Status;
   speed = 1;
@@ -119,6 +121,7 @@ export class Studio {
   // ------------------------------------------------------------ lifecycle & events
 
   reset(spec: CanvasSpec, sessionId: string | null = null): void {
+    this.epoch++;
     this.width = spec.width;
     this.height = spec.height;
     this.paper = spec.paper;
@@ -139,6 +142,7 @@ export class Studio {
     this.stopped = false;
     this.pausedFrom = null;
     this.nudges = [];
+    this.wakeWaiters(); // whoever waited on the old sheet's pause finds out it is gone
     this.status = {
       ...this.status,
       state: "idle",
@@ -256,21 +260,31 @@ export class Studio {
     this.resumeWaiters.clear();
   }
 
-  /** Wait until not paused. Returns false if `limitMs` passed first. Throws if stopped. */
+  /** Throws if the person stopped the drawing, or if the sheet of that epoch has been replaced. */
+  checkCurrent(epoch: number): void {
+    if (this.stopped || this.epoch !== epoch) throw new StoppedError();
+  }
+
+  /** Wait until not paused. Returns false if `limitMs` passed first. Throws if stopped, or if a new sheet replaced this one. */
   async waitWhilePaused(limitMs = Infinity): Promise<boolean> {
-    if (this.stopped) throw new StoppedError();
+    const epoch = this.epoch;
+    this.checkCurrent(epoch);
     if (!this.paused) return true;
     const ok = await new Promise<boolean>((resolve) => {
-      const done = () => resolve(true);
+      let timer: NodeJS.Timeout | undefined;
+      const done = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
       this.resumeWaiters.add(done);
       if (Number.isFinite(limitMs)) {
-        setTimeout(() => {
+        timer = setTimeout(() => {
           this.resumeWaiters.delete(done);
           resolve(false);
         }, limitMs);
       }
     });
-    if (this.stopped) throw new StoppedError();
+    this.checkCurrent(epoch);
     return ok;
   }
 
@@ -289,7 +303,12 @@ export class Studio {
 
   /** Run tool work one call at a time: there is only one hand. */
   exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const run = this.lock.then(fn, fn);
+    const epoch = this.epoch;
+    const job = () => {
+      if (this.epoch !== epoch) throw new StoppedError();
+      return fn();
+    };
+    const run = this.lock.then(job, job);
     this.lock = run.catch(() => undefined);
     return run;
   }

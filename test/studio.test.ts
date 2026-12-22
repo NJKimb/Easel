@@ -181,7 +181,7 @@ describe("studio + tools", () => {
       for: () => ({ open: () => fakeSession }),
     } as unknown as Providers;
     const runner = new Runner(studio, pen, env, providers, { model: "fake", effort: "high", maxTurns: 10, liveInk: false });
-    runner.begin("draw a dot");
+    runner.begin({ prompt: "draw a dot" });
     await new Promise<void>((resolve) => {
       const check = () => (studio.status.state === "done" ? resolve() : setTimeout(check, 10));
       check();
