@@ -1,4 +1,4 @@
-// A tiny 3x5 pixel font for ruler labels. Drawing labels from rectangles keeps the
+// A tiny 3x5 pixel font for ruler labels and headings. Drawing labels from rectangles keeps the
 // rulers identical on every machine, with no font files involved.
 
 import type { Ctx2D } from "./raster.js";
@@ -16,6 +16,15 @@ const GLYPHS: Record<string, string[]> = {
   "9": ["###", "#.#", "###", "..#", "###"],
   "-": ["...", "...", "###", "...", "..."],
   ".": ["...", "...", "...", "...", ".#."],
+  // the capitals used in headings
+  A: [".#.", "#.#", "###", "#.#", "#.#"],
+  C: [".##", "#..", "#..", "#..", ".##"],
+  E: ["###", "#..", "##.", "#..", "###"],
+  F: ["###", "#..", "##.", "#..", "#.."],
+  N: ["##.", "#.#", "#.#", "#.#", "#.#"],
+  R: ["##.", "#.#", "##.", "#.#", "#.#"],
+  S: [".##", "#..", ".#.", "..#", "##."],
+  V: ["#.#", "#.#", "#.#", "#.#", ".#."],
 };
 
 export const GLYPH_W = 3;
@@ -35,6 +44,13 @@ export function drawLabel(ctx: Ctx2D, text: string, x: number, y: number, scale:
   ctx.globalAlpha = 0.78;
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(Math.round(x - pad), Math.round(y - pad), w + pad * 2, h + pad * 2);
+  ctx.restore();
+  drawText(ctx, text, x, y, scale, ink);
+}
+
+/** Draw `text` with its top-left at (x, y), with nothing behind it. */
+export function drawText(ctx: Ctx2D, text: string, x: number, y: number, scale: number, ink: string): void {
+  ctx.save();
   ctx.globalAlpha = 1;
   ctx.fillStyle = ink;
   let cx = x;

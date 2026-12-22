@@ -3,10 +3,11 @@
 // pause/stop state. Viewers and the recorder subscribe to its events.
 
 import { createCanvas, type Canvas } from "@napi-rs/canvas";
-import { floodFill } from "../shared/fill.js";
+import { floodFill, type FillResult } from "../shared/fill.js";
 import { hexToRgb, rgbToHex } from "../shared/color.js";
 import type { FeedItem, FeedKind, Mode, PenState, ServerMsg, Status, TokenUsage } from "../shared/protocol.js";
 import { composite, ctxOf, Raster, strokeTargets, surface, type Ctx2D, type Surface } from "../shared/raster.js";
+import { cutStencil, maskSurface, packMask, sameRuns, type Cut, type CutProblem } from "../shared/stencil.js";
 import {
   LAYERS,
   type CanvasSpec,
@@ -17,6 +18,7 @@ import {
   type Rect,
   type StrokeMark,
   type StrokeStyle,
+  type StrokeTarget,
   unionRect,
 } from "../shared/types.js";
 import type { VisionImage } from "./vision.js";
@@ -48,8 +50,21 @@ export const PROBE_REACH = 24;
 const PROBE_ALPHA = 64;
 
 const CHECKPOINT_EVERY = 25;
+/** A fill this tolerant takes any color for the same area: only ink stops it. */
+export const ANY_COLOR = 128;
 const MAX_CHECKPOINTS = 8;
 const FEED_LIMIT = 500;
+/** How many masks are kept ready as canvases (the rest stay packed). */
+const READY_MASKS = 4;
+
+/** A mask as it was cut, kept for undo: the ink it followed may change later. */
+interface Stencil {
+  runs: Uint32Array;
+  /** the data URL viewers get, once it has been needed */
+  png?: string;
+}
+
+export type StencilCut = { ok: true; id: number; area: number; bbox: Rect; gaps: Cut["gaps"] } | { ok: false; problem: CutProblem };
 
 interface Checkpoint {
   count: number;
@@ -75,9 +90,17 @@ export class Studio {
   reviewed = false;
   /** optional reference image supplied when starting the drawing */
   reference: VisionImage | null = null;
+  /** how the reference lies on the sheet: all of it, or enlarged to cover the sheet (see reference-sheet.ts) */
+  referenceFit: "whole" | "fill" = "whole";
   readonly bounds = new Map<number, Rect>();
   private checkpoints: Checkpoint[] = [];
+  /** the layers of the earlier drawing this one carries on from, if any (see layBase) */
+  private base: Record<LayerName, Canvas> | null = null;
   private nextId = 1;
+  private stencils = new Map<number, Stencil>();
+  private readyMasks = new Map<number, Surface>();
+  /** the mask viewers have on the paper */
+  private shownStencil: number | null = null;
 
   pen: PenState = { x: 0, y: 0, down: false, brush: "pencil", color: "#1b1b1f", size: 3 };
   active: { id: number; style: StrokeStyle; samples: PackedSample[] } | null = null;
@@ -130,10 +153,14 @@ export class Studio {
     this.smudgeSrc = createCanvas(spec.width, spec.height);
     this.marks = [];
     this.reviewed = false;
-    this.reference = null;
+    this.setReference(null);
     this.bounds.clear();
     this.checkpoints = [];
+    this.base = null;
     this.nextId = 1;
+    this.stencils.clear();
+    this.readyMasks.clear();
+    this.shownStencil = null;
     this.pen = { x: Math.round(spec.width * 0.92), y: Math.round(spec.height * 0.92), down: false, brush: "pencil", color: "#1b1b1f", size: 3 };
     this.active = null;
     this.feed = [];
@@ -180,8 +207,13 @@ export class Studio {
     return Date.now() - this.startedAt;
   }
 
-  addFeed(kind: FeedKind, text: string, image?: string): number {
-    const item: FeedItem = { id: this.nextFeedId++, kind, text, image, at: this.elapsed() };
+  /** Count from now: the sheet may have lain blank for hours before anybody drew on it. */
+  startClock(): void {
+    this.startedAt = Date.now();
+  }
+
+  addFeed(kind: FeedKind, text: string, image?: string, tint?: string): number {
+    const item: FeedItem = { id: this.nextFeedId++, kind, text, image, at: this.elapsed(), tint };
     this.feed.push(item);
     if (this.feed.length > FEED_LIMIT) this.feed.splice(0, this.feed.length - FEED_LIMIT);
     this.emit({ type: "feed", item });
@@ -195,8 +227,18 @@ export class Studio {
   }
 
   setStatus(patch: Partial<Status>): void {
+    if (this.paused && patch.state && patch.state !== "paused") {
+      // it stays paused for the person watching, or there would be no button to resume with
+      this.pausedFrom = patch.state;
+      patch = { ...patch, state: "paused" };
+    }
     this.status = { ...this.status, ...patch, marks: this.marks.length };
     this.emit({ type: "status", status: this.status });
+  }
+
+  /** What the artist is doing, also beneath a pause. */
+  get activity(): Status["state"] {
+    return this.paused && this.pausedFrom ? this.pausedFrom : this.status.state;
   }
 
   addTokens(u: Partial<TokenUsage>): void {
@@ -354,7 +396,7 @@ export class Studio {
     const last = samples[samples.length - 1]!;
     let travel = 0;
     for (let i = 1; i < samples.length; i++) travel += Math.hypot(samples[i]!.x - samples[i - 1]!.x, samples[i]!.y - samples[i - 1]!.y);
-    const near = Math.max(3, style.size);
+    const near = Math.max(3, Math.min(30, style.size));
     // a loop whose end comes back to, or a little past, where it started (hand-drawn loops overshoot)
     const reach = (p: { x: number; y: number }, from: number, to: number) => {
       let best = Infinity;
@@ -385,25 +427,82 @@ export class Studio {
       sctx.clearRect(0, 0, this.width, this.height);
       sctx.drawImage(this.layers[mark.style.layer], 0, 0);
     }
-    return this.raster.renderStroke(targets, surface(this.wet), mark.style, mark.samples, smudgeSource);
+    return this.raster.renderStroke(targets, surface(this.wet), mark.style, mark.samples, smudgeSource, this.stencilMask(mark.style.stencil));
   }
 
-  fill(args: Omit<FillMark, "kind" | "id">): { mark: FillMark | null; area: number; rect: Rect | null; reason?: string } {
-    const mark: FillMark = { kind: "fill", id: this.allocId(), ...args };
+  // ------------------------------------------------------------ masking
+
+  /**
+   * Cut a mask along the ink around `points`, for strokes on `layer` to stay inside of. It is
+   * kept as cut now; the same area cut again is the same mask.
+   */
+  cutStencil(points: readonly (readonly [number, number])[], layer: StrokeTarget): StencilCut {
+    const { width, height } = this;
+    const lines = this.ctx("lines").getImageData(0, 0, width, height).data;
+    const res = cutStencil({ width, height, lines, points, tuck: layer === "paint" });
+    if (!res.ok) return res;
+    const { area, bbox, gaps } = res.cut;
+    const runs = packMask(res.cut.alpha);
+    let id = [...this.stencils].find(([, s]) => sameRuns(s.runs, runs))?.[0];
+    if (id === undefined) {
+      id = this.stencils.size + 1;
+      this.stencils.set(id, { runs });
+    }
+    return { ok: true, id, area, bbox, gaps };
+  }
+
+  /** The canvas of a mask (undefined for strokes drawn without one). */
+  stencilMask(id: number | undefined): Surface | undefined {
+    const stencil = id === undefined ? undefined : this.stencils.get(id);
+    if (id === undefined || !stencil) return undefined;
+    const mask = this.readyMasks.get(id) ?? maskSurface((w, h) => surface(createCanvas(w, h)), stencil.runs, this.width, this.height);
+    this.readyMasks.delete(id);
+    this.readyMasks.set(id, mask); // the most recently used last
+    const oldest = this.readyMasks.keys().next().value;
+    if (this.readyMasks.size > READY_MASKS && oldest !== undefined) this.readyMasks.delete(oldest);
+    return mask;
+  }
+
+  /** Put a mask on the viewers' paper, unless it is there already. */
+  showStencil(id: number): void {
+    if (this.shownStencil === id) return;
+    this.shownStencil = id;
+    const s = this.stencilShown();
+    if (s) this.emit({ type: "stencil", ...s });
+  }
+
+  /** The mask on the paper now, for a viewer that has just come in. */
+  stencilShown(): { id: number; png: string } | null {
+    const id = this.shownStencil;
+    const s = id === null ? undefined : this.stencils.get(id);
+    if (id === null || !s) return null;
+    s.png ??= "data:image/png;base64," + (this.stencilMask(id) as unknown as Canvas).encodeSync("png").toString("base64");
+    return { id, png: s.png };
+  }
+
+  /** Fill at a point. `shape` is the area the ink around it closes off, whatever colors are in there. */
+  fill(args: Omit<FillMark, "kind" | "id" | "paper">): { mark: FillMark | null; area: number; rect: Rect | null; shape?: number; reason?: string } {
+    const mark: FillMark = { kind: "fill", id: this.allocId(), paper: this.paper, ...args };
     const res = this.applyFill(mark);
     if (!res.area) return { mark: null, area: 0, rect: null, reason: res.reason };
     if (res.rect) this.bounds.set(mark.id, res.rect);
     this.pushMark(mark);
     this.emit({ type: "fill_tap", x: mark.x, y: mark.y, color: mark.color, rect: res.rect });
     this.emitLayer(mark.layer);
-    return { mark, area: res.area, rect: res.rect };
+    const shape = mark.tolerance < ANY_COLOR ? this.flood({ ...mark, tolerance: ANY_COLOR }).area : res.area;
+    return { mark, area: res.area, rect: res.rect, shape };
+  }
+
+  /** Where a fill would go. */
+  private flood({ x, y, tolerance, gapClose, paper }: FillMark): FillResult {
+    const { width, height } = this;
+    const reference = tolerance < ANY_COLOR ? ctxOf(surface(this.view(["paint", "lines"], paper))).getImageData(0, 0, width, height).data : null;
+    const lines = this.ctx("lines").getImageData(0, 0, width, height).data;
+    return floodFill({ width, height, reference, lines, x, y, tolerance, gapClose });
   }
 
   private applyFill(mark: FillMark): { area: number; rect: Rect | null; reason?: string } {
-    const { width: w, height: h } = this;
-    const reference = ctxOf(surface(this.view(["paint", "lines"]))).getImageData(0, 0, w, h).data;
-    const lines = this.ctx("lines").getImageData(0, 0, w, h).data;
-    const r = floodFill({ width: w, height: h, reference, lines, x: mark.x, y: mark.y, tolerance: mark.tolerance, gapClose: mark.gapClose });
+    const r = this.flood(mark);
     if (!r.area || !r.bbox) return { area: 0, rect: null, reason: r.reason ?? "nothing to fill there" };
     const box = r.bbox;
     const tmp = createCanvas(box.w, box.h);
@@ -420,18 +519,20 @@ export class Studio {
         const radius = Math.max(1, Math.hypot(to[0] - from[0], to[1] - from[1]));
         grad = rawCtx.createRadialGradient(fx, fy, 0, fx, fy, radius);
       } else {
-        const from = mark.gradient.from ?? [box.x, box.y];
-        const to = mark.gradient.to ?? [box.x, box.y + box.h];
+        let from = mark.gradient.from ?? [box.x, box.y];
+        let to = mark.gradient.to ?? [box.x, box.y + box.h];
+        if (from[0] === to[0] && from[1] === to[1]) [from, to] = [[box.x, box.y], [box.x, box.y + box.h]]; // no direction at all: from the top down
         grad = rawCtx.createLinearGradient(from[0] - box.x, from[1] - box.y, to[0] - box.x, to[1] - box.y);
       }
       grad.addColorStop(0, mark.color);
+      for (const v of mark.gradient.via ?? []) grad.addColorStop(v.at, v.color);
       grad.addColorStop(1, mark.gradient.color);
       rawCtx.fillStyle = grad;
       rawCtx.fillRect(0, 0, box.w, box.h);
       const img = tctx.getImageData(0, 0, box.w, box.h);
       for (let y = 0; y < box.h; y++) {
         for (let x = 0; x < box.w; x++) {
-          const idx = (box.y + y) * w + box.x + x;
+          const idx = (box.y + y) * this.width + box.x + x;
           img.data[(y * box.w + x) * 4 + 3] = alpha[idx]!;
         }
       }
@@ -441,7 +542,7 @@ export class Studio {
       const img = tctx.getImageData(0, 0, box.w, box.h);
       for (let y = 0; y < box.h; y++) {
         for (let x = 0; x < box.w; x++) {
-          const idx = (box.y + y) * w + box.x + x;
+          const idx = (box.y + y) * this.width + box.x + x;
           const a = alpha[idx]!;
           if (!a) continue;
           const o = (y * box.w + x) * 4;
@@ -480,6 +581,7 @@ export class Studio {
 
   setReference(reference: VisionImage | null): void {
     this.reference = reference;
+    this.referenceFit = "whole";
   }
 
   private pushMark(mark: Mark): void {
@@ -523,6 +625,7 @@ export class Studio {
       const ctx = this.ctx(l);
       ctx.clearRect(0, 0, this.width, this.height);
       if (cp) ctx.putImageData(cp.layers[l], 0, 0);
+      else if (this.base) ctx.drawImage(this.base[l], 0, 0);
     }
     const from = cp ? cp.count : 0;
     this.marks = keep.slice(0, from);
@@ -538,12 +641,36 @@ export class Studio {
     this.setStatus({});
   }
 
+  // ------------------------------------------------------------ carrying on with an earlier drawing
+
+  /**
+   * Put an earlier drawing's layers on a fresh sheet (call right after reset). They lie beneath
+   * the mark log: the artist can paint over them or erase them, but undo stops here.
+   */
+  layBase(layers: Record<LayerName, Canvas>): void {
+    if (this.marks.length) throw new Error("layBase needs a fresh sheet");
+    this.base = Object.fromEntries(
+      LAYERS.map((l) => {
+        const copy = createCanvas(this.width, this.height);
+        copy.getContext("2d").drawImage(layers[l], 0, 0);
+        return [l, copy];
+      }),
+    ) as Record<LayerName, Canvas>;
+    for (const l of LAYERS) this.ctx(l).drawImage(this.base[l], 0, 0);
+    for (const l of LAYERS) this.emitLayer(l);
+  }
+
+  /** Whether there is anything on the layers a viewer that has just connected needs to be sent. */
+  get blank(): boolean {
+    return !this.marks.length && !this.base;
+  }
+
   // ------------------------------------------------------------ reading the canvas
 
   /** The visible picture (paper + layers), optionally only some layers. */
-  view(only?: readonly LayerName[]): Canvas {
+  view(only?: readonly LayerName[], paper = this.paper): Canvas {
     const c = createCanvas(this.width, this.height);
-    composite(ctxOf(surface(c)), this.width, this.height, this.paper, this.layers as Record<LayerName, object> as Record<LayerName, Surface>, only);
+    composite(ctxOf(surface(c)), this.width, this.height, paper, this.layers as Record<LayerName, object> as Record<LayerName, Surface>, only);
     return c;
   }
 

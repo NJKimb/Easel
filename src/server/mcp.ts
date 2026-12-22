@@ -2,19 +2,19 @@
 //   - stdio, in `easel mcp`, for Claude Code, Antigravity, Gemini CLI, Claude Desktop or
 //     any MCP client. stdout belongs to the protocol, so everything else goes to stderr.
 //   - local Streamable HTTP at /mcp, in `easel serve`, for the agent backends the runner
-//     starts (the Google AI Pro CLIs). It only answers requests with its bearer token.
+//     starts (the Google AI Pro CLIs). It only answers requests with the bearer token of the drawing in progress.
 //
 // In stdio mode there is no "start": a session begins with the client's first tool call,
 // and once a piece is finished, the next tool that marks the paper starts a fresh sheet.
 
-import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import type { CanvasSpec } from "../shared/types.js";
 import { artistBriefing, CRITIC_BRIEFING, critiqueRequest } from "./prompts.js";
-import { Recorder } from "./recorder.js";
+import type { Recorder } from "./recorder.js";
 import type { Studio } from "./studio.js";
 import { runTool, TOOL_BY_NAME, TOOLS, type ToolEnv, type ToolResult } from "./tools.js";
 
@@ -35,7 +35,7 @@ export interface McpHooks {
  * left as it is.
  */
 export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHooks, version: string, samplingCritic = true): McpServer {
-  const server = new McpServer({ name: "easel", version }, { instructions: artistBriefing(studio.width, studio.height, "mcp") });
+  const server = new McpServer({ name: "easel", version }, { instructions: artistBriefing(studio.width, studio.height, "mcp", Boolean(studio.reference)) });
 
   if (samplingCritic) {
     // without sampling, the finish tool asks the artist to review the piece itself
@@ -56,6 +56,7 @@ export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHoo
             width: studio.width,
             height: studio.height,
             hasReference: Boolean(req.reference),
+            measured: req.measured,
           }),
         },
       });
@@ -82,9 +83,12 @@ export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHoo
         annotations: { readOnlyHint: !tool.marking, destructiveHint: false, openWorldHint: false },
       },
       async (args: unknown) => {
-        const refused = hooks.refuse?.();
-        if (refused) return toMcp({ content: [{ type: "text", text: refused }], isError: true });
+        const no = (why: string) => toMcp({ content: [{ type: "text", text: why }], isError: true });
+        let refused = hooks.refuse?.();
+        if (refused) return no(refused);
         const note = hooks.beforeCall?.(tool.name) ?? null;
+        refused = hooks.refuse?.(); // this may have been one call too many
+        if (refused) return no(refused);
         const r = await runTool(tool.name, args, env);
         if (r.finished) hooks.onFinish?.(r.finished);
         return toMcp(note ? { ...r, content: [{ type: "text", text: note }, ...r.content] } : r);
@@ -120,12 +124,13 @@ function sessionKeeper(studio: Studio, opts: McpOptions): (tool: string) => stri
   const { recorder } = opts;
   let firstCall = true;
   const begin = (fresh: boolean) => {
-    const id = Recorder.newId("mcp");
+    const id = recorder.freshId("mcp");
     if (fresh) {
       recorder.end();
       studio.reset(opts.sheet, id);
       studio.setStatus({ model: CLIENT_NAME, maxTurns: 0 });
     } else {
+      studio.startClock();
       studio.setStatus({ sessionId: id });
     }
     recorder.begin({ id, mode: studio.mode, prompt: null, model: CLIENT_NAME, effort: null, canvas: studio.spec });
@@ -140,7 +145,7 @@ function sessionKeeper(studio: Studio, opts: McpOptions): (tool: string) => stri
     }
     if (!recorder.current) {
       begin(false);
-    } else if (studio.status.state === "done" && TOOL_BY_NAME.get(tool)?.marking) {
+    } else if (studio.activity === "done" && TOOL_BY_NAME.get(tool)?.marking) {
       begin(true);
       notes.push("Started a fresh sheet; your finished piece is saved.");
     }
@@ -152,7 +157,8 @@ function sessionKeeper(studio: Studio, opts: McpOptions): (tool: string) => stri
 // ------------------------------------------------------------------- Streamable HTTP (/mcp)
 
 export interface HttpMcpHandler {
-  token: string;
+  /** The bearer token for the sheet that is up now. It is no good for the next one. */
+  token(): string;
   handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
   close(): Promise<void>;
 }
@@ -160,18 +166,22 @@ export interface HttpMcpHandler {
 /**
  * Local-only Streamable HTTP MCP endpoint for driving Easel from an authenticated local
  * CLI (such as Google Antigravity CLI or Gemini CLI on a Google AI Pro plan).
- * Protected by a per-process random bearer token.
+ * Protected by a bearer token that is good for one sheet: a CLI that is slow to start or to
+ * exit must not draw on the next drawing's.
  */
 export function createHttpMcpHandler(studio: Studio, env: ToolEnv, version: string, hooks: McpHooks = {}): HttpMcpHandler {
-  const token = randomBytes(32).toString("hex");
-  const expected = Buffer.from(`Bearer ${token}`);
-  const sessions = new Map<string, { server: McpServer; transport: StreamableHTTPServerTransport }>();
+  const secret = randomBytes(32);
+  const tokenFor = (epoch: number) => `${epoch}-${createHmac("sha256", secret).update(String(epoch)).digest("hex")}`;
+  const sessions = new Map<string, { epoch: number; server: McpServer; transport: StreamableHTTPServerTransport }>();
 
-  const authorized = (req: IncomingMessage): boolean => {
-    const auth = req.headers.authorization;
-    if (typeof auth !== "string") return false;
-    const given = Buffer.from(auth);
-    return given.length === expected.length && timingSafeEqual(given, expected);
+  /** Which sheet a request may draw on, or null if it isn't from one of our artists. */
+  const sheetOf = (req: IncomingMessage): number | null => {
+    const auth = /^Bearer ((\d{1,15})-[0-9a-f]+)$/.exec(req.headers.authorization ?? "");
+    if (!auth) return null;
+    const epoch = Number(auth[2]);
+    const given = Buffer.from(auth[1]);
+    const expected = Buffer.from(tokenFor(epoch));
+    return given.length === expected.length && timingSafeEqual(given, expected) ? epoch : null;
   };
   const replyJson = (res: ServerResponse, code: number, body: unknown) => {
     res.writeHead(code, { "content-type": "application/json" });
@@ -179,26 +189,25 @@ export function createHttpMcpHandler(studio: Studio, env: ToolEnv, version: stri
   };
 
   const handle = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (!authorized(req)) return replyJson(res, 401, { error: "unauthorized" });
+    const epoch = sheetOf(req);
+    if (epoch === null) return replyJson(res, 401, { error: "unauthorized" });
 
     const rawId = req.headers["mcp-session-id"];
     const sessionId = Array.isArray(rawId) ? rawId[0] : rawId;
     if (sessionId) {
       const entry = sessions.get(sessionId);
-      if (!entry) return replyJson(res, 404, { error: "unknown mcp session" });
+      if (entry?.epoch !== epoch) return replyJson(res, 404, { error: "unknown mcp session" });
       await entry.transport.handleRequest(req, res);
       return;
     }
     if (req.method !== "POST") return replyJson(res, 400, { error: "missing mcp-session-id" });
 
-    // a CLI that is slow to exit must not draw on the next drawing's sheet
-    const { epoch } = studio;
-    const refuse = () => (studio.epoch === epoch ? null : "This drawing is over: the person watching has started another one. Stop now.");
+    const refuse = () => (studio.epoch === epoch ? (hooks.refuse?.() ?? null) : "This drawing is over: the person watching has started another one. Stop now.");
     const server = createEaselMcpServer(studio, env, { ...hooks, refuse }, version, false);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
       onsessioninitialized: (sid) => {
-        sessions.set(sid, { server, transport });
+        sessions.set(sid, { epoch, server, transport });
       },
       onsessionclosed: (sid) => {
         sessions.delete(sid);
@@ -217,7 +226,7 @@ export function createHttpMcpHandler(studio: Studio, env: ToolEnv, version: stri
     await Promise.allSettled(all.map(({ transport, server }) => transport.close().finally(() => server.close())));
   };
 
-  return { token, handle, close };
+  return { token: () => tokenFor(studio.epoch), handle, close };
 }
 
 function toMcp(r: ToolResult) {

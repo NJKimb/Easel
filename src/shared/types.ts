@@ -27,10 +27,12 @@ export type BrushName =
   | "ink"
   | "marker"
   | "brush"
+  | "watercolor"
   | "flat"
   | "charcoal"
   | "pastel"
   | "rake"
+  | "spatter"
   | "smudge"
   | "eraser";
 export const BRUSHES: readonly BrushName[] = [
@@ -38,10 +40,12 @@ export const BRUSHES: readonly BrushName[] = [
   "ink",
   "marker",
   "brush",
+  "watercolor",
   "flat",
   "charcoal",
   "pastel",
   "rake",
+  "spatter",
   "smudge",
   "eraser",
 ];
@@ -76,6 +80,8 @@ export interface StrokeStyle {
   seed: number;
   /** optional override for how the dried stroke combines with its layer */
   blend?: BlendMode;
+  /** the masking film laid down for this stroke (see stencil.ts): paint lands only where it is cut open */
+  stencil?: number;
 }
 
 export interface StrokeMark {
@@ -94,11 +100,14 @@ export interface FillMark {
   layer: LayerName;
   tolerance: number;
   gapClose: number;
+  /** the paper it was poured on: how far a color reaches depends on what shows through */
+  paper: string;
   /** 0..1 fill opacity */
   opacity?: number;
-  /** optional gradient from the fill color to a second color */
+  /** optional gradient from the fill color to another, by way of others (`at` is 0..1 along it) */
   gradient?: {
     color: string;
+    via?: { color: string; at: number }[];
     style: "linear" | "radial";
     from?: [number, number];
     to?: [number, number];
@@ -160,6 +169,15 @@ export function unionRect(a: Rect | null, b: Rect | null): Rect | null {
   const x = Math.min(a.x, b.x);
   const y = Math.min(a.y, b.y);
   return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y };
+}
+
+/** What two rects have in common, or null if they don't meet. */
+export function intersectRect(a: Rect, b: Rect): Rect | null {
+  const x = Math.max(a.x, b.x);
+  const y = Math.max(a.y, b.y);
+  const w = Math.min(a.x + a.w, b.x + b.w) - x;
+  const h = Math.min(a.y + a.h, b.y + b.h) - y;
+  return w > 0 && h > 0 ? { x, y, w, h } : null;
 }
 
 /**

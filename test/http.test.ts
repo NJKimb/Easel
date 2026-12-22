@@ -57,6 +57,18 @@ afterAll(async () => {
 });
 
 describe("the viewer's server", () => {
+  it("puts an IPv6 address in brackets", async (ctx) => {
+    const studio = new Studio({ width: 64, height: 64, paper: "#ffffff" }, "runner", { maxMarks: 10, maxTurns: 10 });
+    const six = await startHub(studio, { host: "::1", port: 4870, viewerDir: dir, recorder: new Recorder(studio, join(dir, "sessions")), runnerChoices: () => null, onClientMessage: () => undefined }).catch(() => null);
+    if (!six) return ctx.skip(); // this computer has no IPv6
+    try {
+      expect(six.url).toMatch(/^http:\/\/\[::1\]:\d+$/);
+      expect((await fetch(`${six.url}/`)).status).toBe(200);
+    } finally {
+      await six.close();
+    }
+  });
+
   it("answers malformed addresses instead of crashing", async () => {
     expect((await get("/%")).status).toBe(400);
     expect((await get("/%E0%A4%A")).status).toBe(400);
@@ -78,5 +90,46 @@ describe("the viewer's server", () => {
     expect(await socket({ origin: `http://evil.example:${port}`, host: `evil.example:${port}` })).toBe("refused");
     // a phone on the same network, with --host 0.0.0.0
     expect(await socket({ origin: `http://192.168.1.20:${port}`, host: `192.168.1.20:${port}` })).toBe("open");
+  });
+
+  it("greets a viewer at once, and sends the models again only when they changed", async () => {
+    const studio = new Studio({ width: 64, height: 64, paper: "#ffffff" }, "runner", { maxMarks: 10, maxTurns: 10 });
+    const names = ["first"];
+    let looked: () => void = () => undefined;
+    const quick = await startHub(studio, {
+      host: "127.0.0.1",
+      port: 4860,
+      viewerDir: dir,
+      recorder: new Recorder(studio, join(dir, "sessions")),
+      runnerChoices: () => ({ models: names.map((id) => ({ id, label: id, provider: "ollama" as const })), providers: [], defaultModel: "first", defaultEffort: "off" }),
+      refreshChoices: (heard) =>
+        new Promise((resolve) => {
+          looked = () => {
+            heard();
+            resolve();
+          };
+        }),
+      onClientMessage: () => undefined,
+    });
+    const heard: { type: string; runner?: { models: { id: string }[] } }[] = [];
+    const ws = new WebSocket(`${quick.url.replace("http", "ws")}/ws`);
+    ws.on("message", (raw) => heard.push(JSON.parse(String(raw))));
+    const until = async (n: number) => {
+      for (let i = 0; heard.length < n && i < 200; i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    try {
+      await until(1); // nobody has finished looking yet
+      expect(heard.map((m) => m.type)).toEqual(["hello"]);
+      looked();
+      await new Promise((r) => setTimeout(r, 350));
+      expect(heard).toHaveLength(1); // nothing new
+      names.push("second");
+      looked();
+      await until(2);
+      expect(heard[1]).toMatchObject({ type: "choices", runner: { models: [{ id: "first" }, { id: "second" }] } });
+    } finally {
+      ws.close();
+      await quick.close();
+    }
   });
 });

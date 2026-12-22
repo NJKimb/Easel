@@ -3,6 +3,7 @@
 import type { BetaContentBlockParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import type { ModelChoice, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
 import {
+  Lookout,
   ProviderError,
   replyText,
   toolSpecs,
@@ -32,13 +33,16 @@ import {
 
 export { GEMINI_EFFORTS, GEMINI_PREFIX };
 
-const CRITIQUE_MAX_TOKENS = 2048;
+const CRITIQUE_MAX_TOKENS = 8192; // thinking counts too, and must leave room for the notes
 
 export class GeminiProvider implements Provider {
   readonly id = "gemini" as const;
   readonly efforts = GEMINI_EFFORTS;
   readonly defaultEffort = "high";
   private available: string[] = [...GEMINI_MODELS];
+  private readonly lookout = new Lookout(async () => {
+    this.available = await discoverGemini(geminiApiKey());
+  });
   private readonly tools = toGeminiTools(toolSpecs());
 
   private groups(): GeminiModelGroup[] {
@@ -62,8 +66,8 @@ export class GeminiProvider implements Provider {
     return this.groups().find((g) => g.id === name)?.efforts;
   }
 
-  async refresh(): Promise<void> {
-    this.available = await discoverGemini(geminiApiKey());
+  refresh(): Promise<void> {
+    return this.lookout.refresh();
   }
 
   info(): ProviderInfo {
@@ -98,8 +102,13 @@ export class GeminiProvider implements Provider {
   }
 
   open(model: string, effort: string): ProviderSession {
-    const resolved = resolveGeminiVariant(this.groups(), geminiName(model), effort);
-    return new GeminiSession(this.tools, resolved.model, resolved.effort);
+    const name = geminiName(model);
+    // a model that only exists with an effort in its name is known once Google has listed its models
+    const settle = async () => {
+      if (geminiApiKey()) await this.lookout.ready();
+      return resolveGeminiVariant(this.groups(), name, effort);
+    };
+    return new GeminiSession(this.tools, name, settle);
   }
 }
 
@@ -112,20 +121,23 @@ class GeminiSession implements TurnSession {
 
   constructor(
     private readonly tools: GeminiTool[],
-    private readonly model: string,
-    private readonly thinkingLevel: string,
+    private readonly name: string,
+    /** the model and thinking level to ask Google for */
+    private readonly settle: () => Promise<{ model: string; effort: string }>,
   ) {
-    this.who = model;
+    this.who = name;
   }
 
   async turn(req: TurnRequest, on: TurnEvents): Promise<Turn> {
+    const apiKey = requireKey();
+    const { model, effort } = await this.settle();
     const turn = await chatGemini({
-      apiKey: requireKey(),
-      model: this.model,
+      apiKey,
+      model,
       system: req.system,
-      contents: buildGeminiContents(req.messages, this.rawParts, this.model),
+      contents: buildGeminiContents(req.messages, this.rawParts, model),
       tools: this.tools,
-      thinkingLevel: this.thinkingLevel,
+      thinkingLevel: effort,
       signal: req.signal,
       onThinking: on.thinking,
       onText: on.text,
@@ -135,15 +147,16 @@ class GeminiSession implements TurnSession {
       },
     });
     this.rawParts.set(turn.content, turn.rawParts);
-    return { content: turn.content, stopReason: turn.stopReason, usage: turn.usage };
+    return { content: turn.content, stopReason: turn.stopReason, explanation: turn.explanation, usage: turn.usage };
   }
 
   async critique(req: CritiqueTurnRequest): Promise<{ text: string | null; usage: Partial<TokenUsage> }> {
     const apiKey = geminiApiKey();
     if (!apiKey) return { text: null, usage: {} };
+    const { model, effort } = await this.settle();
     const turn = await chatGemini({
       apiKey,
-      model: this.model,
+      model,
       system: req.system,
       contents: [
         {
@@ -156,7 +169,8 @@ class GeminiSession implements TurnSession {
         },
       ],
       tools: [],
-      thinkingLevel: this.thinkingLevel === "xhigh" ? "high" : this.thinkingLevel,
+      // the review needs little thought; a model with its effort in its name keeps that
+      thinkingLevel: model === this.name ? "low" : effort,
       maxOutputTokens: CRITIQUE_MAX_TOKENS,
       signal: req.signal,
       onThinking: () => {},

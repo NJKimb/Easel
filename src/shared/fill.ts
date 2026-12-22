@@ -3,6 +3,8 @@
 //  - The region is grown from the seed through pixels of similar color in the visible art.
 //  - Ink on the lines layer is a wall. With gapClose = r, walls are thickened by r pixels
 //    first, so a gap up to about 2r wide in an outline does not let paint leak out.
+//  - Tips and corners too narrow for that are reached as well, as long as they don't lead through
+//    a gap into another space.
 //  - The filled region is then grown back by r + 1 pixels, constrained to similar color or
 //    to the neighbourhood of lines, so the paint tucks under the outline with no halo.
 
@@ -11,8 +13,8 @@ import type { Rect } from "./types.js";
 export interface FillInput {
   width: number;
   height: number;
-  /** RGBA of the visible art the fill "sees" (paper + paint + lines), row-major */
-  reference: Uint8ClampedArray;
+  /** RGBA of the visible art the fill "sees" (paper + paint + lines), row-major; null to see nothing but the ink */
+  reference: Uint8ClampedArray | null;
   /** RGBA of the lines layer; its alpha channel is the wall */
   lines: Uint8ClampedArray | null;
   x: number;
@@ -33,7 +35,8 @@ export interface FillResult {
   reason?: string;
 }
 
-const HARD_LINE = 96;
+/** Ink at least this opaque is a wall. */
+export const HARD_LINE = 96;
 const SOFT_LINE = 6;
 
 export function floodFill(input: FillInput): FillResult {
@@ -46,15 +49,18 @@ export function floodFill(input: FillInput): FillResult {
 
   const seed = sy * w + sx;
   const tol = Math.max(0, Math.min(255, input.tolerance));
-  const r0 = ref[seed * 4];
-  const g0 = ref[seed * 4 + 1];
-  const b0 = ref[seed * 4 + 2];
-
   const similar = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    const o = i * 4;
-    const d = Math.max(Math.abs(ref[o] - r0), Math.abs(ref[o + 1] - g0), Math.abs(ref[o + 2] - b0));
-    if (d <= tol) similar[i] = 1;
+  if (ref) {
+    const r0 = ref[seed * 4];
+    const g0 = ref[seed * 4 + 1];
+    const b0 = ref[seed * 4 + 2];
+    for (let i = 0; i < n; i++) {
+      const o = i * 4;
+      const d = Math.max(Math.abs(ref[o] - r0), Math.abs(ref[o + 1] - g0), Math.abs(ref[o + 2] - b0));
+      if (d <= tol) similar[i] = 1;
+    }
+  } else {
+    similar.fill(1);
   }
 
   const hard = new Uint8Array(n);
@@ -81,12 +87,17 @@ export function floodFill(input: FillInput): FillResult {
   }
 
   const mask = scanlineFill(open, w, h, sx, sy);
+  const tips = usedGap ? narrowReach(similar, hard, w, h, sx, sy, usedGap) : null;
 
   // tuck the paint back under the line art
   const allowed = new Uint8Array(n);
   const nearLines = dilate(soft, w, h, usedGap);
   for (let i = 0; i < n; i++) allowed[i] = similar[i] || nearLines[i] ? 1 : 0;
   growWithin(mask, allowed, w, h, usedGap + 1);
+  if (tips) {
+    growWithin(tips, allowed, w, h, 1);
+    for (let i = 0; i < n; i++) if (tips[i]) mask[i] = 1;
+  }
 
   let area = 0;
   let x0 = w;
@@ -106,6 +117,61 @@ export function floodFill(input: FillInput): FillResult {
   }
   const alpha = area > 0 ? computeFillAlpha(mask, lines, w, h) : new Uint8Array(n);
   return { mask, alpha, area, bbox: area ? { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 } : null };
+}
+
+/** Everything reachable from (sx, sy) without going through a gap up to 2 × `gap` px wide into another space. */
+function narrowReach(similar: Uint8Array, hard: Uint8Array, w: number, h: number, sx: number, sy: number, gap: number): Uint8Array {
+  const open = similar.map((v, i) => (v && !hard[i] ? 1 : 0));
+  const whole = scanlineFill(open, w, h, sx, sy);
+  const others = beyondDoorways(whole, hard, w, h, sx, sy, gap);
+  if (!others) return whole;
+  return scanlineFill(whole.map((v, i) => (v && !others[i] ? 1 : 0)), w, h, sx, sy);
+}
+
+/** Where the lines layer is a wall. */
+export function inkWalls(lines: Uint8ClampedArray, n: number): Uint8Array {
+  const ink = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (lines[i * 4 + 3]! > HARD_LINE) ink[i] = 1;
+  return ink;
+}
+
+/** How many px of a space must lie clear of its walls for it to count as one. */
+const ROOM = 60;
+
+/**
+ * The good-sized spaces that `area` only reaches through openings at most 2 × `half` px wide,
+ * seen from (x, y). Returns null if there are none.
+ */
+export function beyondDoorways(area: Uint8Array, walls: Uint8Array, w: number, h: number, x: number, y: number, half: number): Uint8Array | null {
+  const n = w * h;
+  const thick = dilate(walls, w, h, half);
+  const clear = area.map((v, i) => (v && !thick[i] ? 1 : 0));
+  if (!clear[y * w + x]) return null; // the point itself is in a narrow spot
+  const here = scanlineFill(clear, w, h, x, y);
+  for (let i = 0; i < n; i++) if (here[i]) clear[i] = 0;
+  const others = new Uint8Array(n);
+  let found = false;
+  for (let i = 0; i < n; i++) {
+    if (!clear[i]) continue;
+    // walk the space from here, crossing it off as we go
+    const space = [i];
+    clear[i] = 0;
+    for (let k = 0; k < space.length; k++) {
+      const j = space[k]!;
+      const px = j % w;
+      for (const next of [px > 0 ? j - 1 : -1, px < w - 1 ? j + 1 : -1, j - w, j + w]) {
+        if (next < 0 || next >= n || !clear[next]) continue;
+        clear[next] = 0;
+        space.push(next);
+      }
+    }
+    if (space.length < ROOM) continue;
+    found = true;
+    for (const j of space) others[j] = 1;
+  }
+  if (!found) return null;
+  growWithin(others, area, w, h, half + 1);
+  return others;
 }
 
 /**
@@ -179,7 +245,7 @@ export function computeFillAlpha(
 }
 
 /** Span-based flood fill over `open` from (sx, sy). */
-function scanlineFill(open: Uint8Array, w: number, h: number, sx: number, sy: number): Uint8Array {
+export function scanlineFill(open: Uint8Array, w: number, h: number, sx: number, sy: number): Uint8Array {
   const mask = new Uint8Array(w * h);
   const stack: number[] = [sx, sy];
   while (stack.length) {

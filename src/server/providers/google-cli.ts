@@ -3,7 +3,8 @@
 // through Easel's local MCP endpoint, so these providers open agent sessions.
 
 import type { ModelChoice, ProviderInfo } from "../../shared/protocol.js";
-import type { AgentEvents, AgentRunRequest, AgentSession, Provider } from "./common.js";
+import { makeWorkspace } from "./cli-process.js";
+import { Lookout, type AgentEvents, type AgentRunRequest, type AgentSession, type Provider } from "./common.js";
 import { formatGeminiLabel, groupGeminiModels, resolveGeminiVariant, splitEffortVariant, type GeminiModelGroup } from "./gemini-models.js";
 import {
   ANTIGRAVITY_EFFORTS,
@@ -24,7 +25,8 @@ export { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI
 
 type CliKind = "antigravity" | "gemini-cli";
 
-const SIGN_IN_TROUBLE = /sign\s*in|not signed in|login|auth/i;
+/** Words that mean "sign in first". Not just "auth": that is in the stack trace of every failed Google request. */
+const SIGN_IN_TROUBLE = /\b(?:not (?:signed|logged) in|(?:sign|log) ?in (?:required|again|first|to)|please (?:sign|log) ?in|signed out|unauthenticated|unauthorized|(?:authentication|authorization) (?:is )?(?:required|failed)|set an auth method|401)\b/i;
 
 /** The model list for one CLI: its known models, plus the configured default if missing. */
 function cliModels(p: Provider, prefix: string, names: readonly string[], defaultModel: string, extra: Pick<ModelChoice, "usable" | "note">): ModelChoice[] {
@@ -39,7 +41,11 @@ export class AntigravityProvider implements Provider {
   readonly id = "antigravity" as const;
   readonly efforts = ANTIGRAVITY_EFFORTS;
   readonly defaultEffort = "high";
-  private status: AntigravityStatus = { installed: false, signedIn: false, models: [...ANTIGRAVITY_MODELS] };
+  /** until it has been looked for, take it to be there */
+  private status: AntigravityStatus = { installed: true, signedIn: true, models: [...ANTIGRAVITY_MODELS] };
+  private readonly lookout = new Lookout(async () => {
+    this.status = await discoverAntigravity();
+  });
 
   private groups(): GeminiModelGroup[] {
     return groupGeminiModels(this.status.models);
@@ -62,8 +68,8 @@ export class AntigravityProvider implements Provider {
     return this.groups().find((g) => g.id === name)?.efforts;
   }
 
-  async refresh(): Promise<void> {
-    this.status = await discoverAntigravity();
+  refresh(): Promise<void> {
+    return this.lookout.refresh();
   }
 
   info(): ProviderInfo {
@@ -106,8 +112,12 @@ export class AntigravityProvider implements Provider {
 
   open(model: string, effort: string): AgentSession {
     const raw = antigravityName(model);
-    const resolved = resolveGeminiVariant(this.groups(), raw, effort);
-    return new CliSession("antigravity", resolved.model, resolved.effort, formatGeminiLabel(raw));
+    // some models only exist with an effort in their name, which only agy's own list tells
+    const settle = async () => {
+      if (raw !== "auto") await this.lookout.ready();
+      return resolveGeminiVariant(this.groups(), raw, effort);
+    };
+    return new CliSession("antigravity", settle, formatGeminiLabel(raw));
   }
 }
 
@@ -115,14 +125,17 @@ export class GeminiCliProvider implements Provider {
   readonly id = "gemini-cli" as const;
   readonly efforts = GEMINI_CLI_EFFORTS;
   readonly defaultEffort = "default";
-  private status: GeminiCliStatus = { installed: false };
+  private status: GeminiCliStatus = { installed: true };
+  private readonly lookout = new Lookout(async () => {
+    this.status = await discoverGeminiCli();
+  });
 
   owns(model: string): boolean {
     return model.startsWith(GEMINI_CLI_PREFIX);
   }
 
-  async refresh(): Promise<void> {
-    this.status = await discoverGeminiCli();
+  refresh(): Promise<void> {
+    return this.lookout.refresh();
   }
 
   info(): ProviderInfo {
@@ -145,7 +158,7 @@ export class GeminiCliProvider implements Provider {
 
   open(model: string, effort: string): AgentSession {
     const name = model.slice(GEMINI_CLI_PREFIX.length);
-    return new CliSession("gemini-cli", name, effort, formatGeminiLabel(name));
+    return new CliSession("gemini-cli", async () => ({ model: name, effort }), formatGeminiLabel(name));
   }
 }
 
@@ -154,12 +167,13 @@ class CliSession implements AgentSession {
   readonly kind = "agent" as const;
   readonly who: string;
   private sessionId: string | null = null;
+  private dir: string | null = null;
 
   constructor(
     private readonly cli: CliKind,
-    private readonly model: string,
-    private readonly effort: string,
-    displayName: string = model,
+    /** the model and effort to ask the CLI for */
+    private readonly settle: () => Promise<{ model: string; effort: string }>,
+    displayName: string,
   ) {
     this.who = `${cli === "antigravity" ? "Antigravity" : "Gemini CLI"} (${displayName})`;
   }
@@ -175,8 +189,8 @@ class CliSession implements AgentSession {
         : req.system;
     const result = await runGoogleCli({
       kind: this.cli,
-      model: this.model,
-      effort: this.effort,
+      dir: (this.dir ??= makeWorkspace(this.cli)),
+      ...(await this.settle()),
       prompt: req.message,
       systemRules,
       mcpUrl: req.tools.url,
@@ -193,9 +207,8 @@ class CliSession implements AgentSession {
       onUsage: on.usage,
     });
     if (result.sessionId) this.sessionId = result.sessionId;
-    if (result.exitCode === 0) return {};
-    const detail = result.stderr || `exit code ${result.exitCode ?? "unknown"}`;
-    if (SIGN_IN_TROUBLE.test(detail)) {
+    if (result.failure === undefined) return {};
+    if (SIGN_IN_TROUBLE.test(result.failure)) {
       return {
         error:
           this.cli === "antigravity"
@@ -203,6 +216,6 @@ class CliSession implements AgentSession {
             : "Run 'gemini' in a terminal to sign in with your Google AI Pro account, then try again.",
       };
     }
-    return { error: `${this.who} exited with an error: ${detail}` };
+    return { error: `${this.who} stopped with an error: ${result.failure}` };
   }
 }

@@ -6,10 +6,9 @@
 // connect ONLY to Easel's local, bearer-protected Streamable HTTP MCP endpoint (/mcp).
 // No private OAuth tokens or undocumented internal APIs are ever read or touched.
 
-import { execFile, spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { askCli, runCli } from "./cli-process.js";
 
 export const ANTIGRAVITY_PREFIX = "antigravity:";
 export const ANTIGRAVITY_MODELS = ["auto", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-helium"];
@@ -47,11 +46,15 @@ export interface ParsedCliEvent {
   text?: string;
   toolUse?: string;
   error?: string;
+  /** the run as a whole failed; `error` says why, if anything does */
+  failed?: boolean;
   usage?: CliUsage;
 }
 
 export interface CliRunOptions {
   kind: "antigravity" | "gemini-cli";
+  /** The folder to run in. Every run of a drawing needs the same one: Gemini CLI keeps its conversations per folder. */
+  dir: string;
   model: string;
   effort: string;
   prompt: string;
@@ -59,6 +62,8 @@ export interface CliRunOptions {
   mcpUrl: string;
   mcpToken: string;
   resumeId?: string | null;
+  /** for tests: something else to run in the CLI's place, with arguments that go first */
+  command?: { command: string; args: string[] };
   signal: AbortSignal;
   onSessionId(id: string): void;
   onThinking(delta: string): void;
@@ -71,7 +76,6 @@ export interface CliRunOptions {
 const MODEL_RE = /^[a-zA-Z0-9._:-]+$/;
 const RESUME_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const MODEL_TOKEN_RE = /\b(?:gemini|claude|orchestrator)[a-z0-9._-]*-[a-z0-9._-]+\b/i;
-const STDERR_CAP = 4096;
 
 const GEMINI_EXCLUDED_TOOLS = [
   "run_shell_command",
@@ -86,21 +90,6 @@ const GEMINI_EXCLUDED_TOOLS = [
 ];
 
 // ------------------------------------------------------------------ discovery
-
-function runExecFile(
-  cmd: string,
-  args: string[],
-  opts: { timeout: number; shell?: boolean },
-): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string; enoent: boolean }> {
-  return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: opts.timeout, shell: opts.shell ?? false, windowsHide: true }, (err, stdout, stderr) => {
-      const e = err as (NodeJS.ErrnoException & { code?: string | number }) | null;
-      const enoent = e?.code === "ENOENT";
-      const exitCode = !err ? 0 : typeof e?.code === "number" ? e.code : null;
-      resolve({ ok: !err, code: exitCode, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), enoent });
-    });
-  });
-}
 
 /** Parse model IDs printed by `agy models`, always keeping `"auto"` first. */
 export function parseAgyModels(stdout: string): string[] {
@@ -119,23 +108,23 @@ export function parseAgyModels(stdout: string): string[] {
   return ["auto", ...found.filter((m) => m !== "auto")];
 }
 
-export async function discoverAntigravity(timeoutMs = 3000): Promise<AntigravityStatus> {
-  const status = await runExecFile("agy", ["login", "--status"], { timeout: timeoutMs });
-  if (status.enoent) {
+export async function discoverAntigravity(timeoutMs = 8000): Promise<AntigravityStatus> {
+  const status = await askCli("agy", ["login", "--status"], { timeout: timeoutMs });
+  if (status.missing) {
     return { installed: false, signedIn: false, models: [...ANTIGRAVITY_MODELS] };
   }
-  if (!status.ok) {
+  if (!status.ok && !status.timedOut) {
     return { installed: true, signedIn: false, models: [...ANTIGRAVITY_MODELS] };
   }
-  const list = await runExecFile("agy", ["models"], { timeout: timeoutMs });
+  const list = await askCli("agy", ["models"], { timeout: timeoutMs });
   const models = list.ok ? parseAgyModels(list.stdout) : [...ANTIGRAVITY_MODELS];
   return { installed: true, signedIn: true, models };
 }
 
-export async function discoverGeminiCli(timeoutMs = 3000): Promise<GeminiCliStatus> {
+export async function discoverGeminiCli(timeoutMs = 8000): Promise<GeminiCliStatus> {
   const cmd = process.platform === "win32" ? "gemini.cmd" : "gemini";
-  const res = await runExecFile(cmd, ["--version"], { timeout: timeoutMs, shell: process.platform === "win32" });
-  return { installed: res.ok };
+  const res = await askCli(cmd, ["--version"], { timeout: timeoutMs, shell: process.platform === "win32" });
+  return { installed: res.ok || res.timedOut };
 }
 
 // ------------------------------------------------------------------ workspace config
@@ -167,9 +156,10 @@ export function writeAntigravityWorkspace(dir: string, opts: { mcpUrl: string; m
 }
 
 /** Populate a temporary workspace so Gemini CLI connects only to Easel and excludes built-in shell/file tools. */
-export function writeGeminiCliWorkspace(dir: string, opts: { mcpUrl: string; mcpToken: string }): void {
+export function writeGeminiCliWorkspace(dir: string, opts: { mcpUrl: string; mcpToken: string; rules?: string }): void {
   const geminiDir = join(dir, ".gemini");
   mkdirSync(geminiDir, { recursive: true });
+  if (opts.rules) writeFileSync(join(dir, "GEMINI.md"), opts.rules); // what it reads as its standing instructions
   writeFileSync(
     join(geminiDir, "settings.json"),
     JSON.stringify(
@@ -252,9 +242,10 @@ function extractUsage(obj: Record<string, unknown>): CliUsage | undefined {
     "candidates_tokens",
     "candidatesTokenCount",
   );
-  const cacheRead = pickNumber(src, "cache_read_input_tokens", "cached_tokens", "cached", "cachedContentTokenCount");
-  if (!input && !output && !cacheRead) return undefined;
-  return { input, output, cacheRead };
+  const apart = pickNumber(src, "cache_read_input_tokens");
+  const within = pickNumber(src, "cached_tokens", "cached", "cachedContentTokenCount"); // Google counts these as input too
+  if (!input && !output && !apart && !within) return undefined;
+  return { input: Math.max(0, input - within), output, cacheRead: apart || within };
 }
 
 /** Parse one NDJSON line emitted by `agy --output-format stream-json` or `gemini --output-format stream-json`. */
@@ -325,7 +316,9 @@ export function parseCliStreamLine(line: string): ParsedCliEvent | null {
     const usage = extractUsage(obj) ?? extractUsage(payload);
     if (usage) out.usage = usage;
     if (obj.status === "error" || obj.status === "ERROR" || obj.is_error === true) {
-      const msg = pickString(obj, "error", "message") ?? pickString(payload, "error", "message");
+      const about = [obj.error, payload.error].find((e) => e && typeof e === "object") as Record<string, unknown> | undefined;
+      const msg = pickString(obj, "error", "message") ?? pickString(payload, "error", "message") ?? (about && pickString(about, "message"));
+      out.failed = true;
       if (msg) out.error = msg;
     }
   } else if (obj.part && typeof obj.part === "object") {
@@ -340,23 +333,14 @@ export function parseCliStreamLine(line: string): ParsedCliEvent | null {
 
 // ------------------------------------------------------------------ subprocess runner
 
-function killChildTree(pid: number | undefined, fallback: () => void): void {
-  if (!pid) {
-    fallback();
-    return;
-  }
-  if (process.platform === "win32") {
-    try {
-      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).unref();
-      return;
-    } catch {
-      // fall through
-    }
-  }
-  fallback();
+export interface CliOutcome {
+  exitCode: number | null;
+  sessionId: string | null;
+  /** why it failed, in its own words; undefined if it went well */
+  failure?: string;
 }
 
-export async function runGoogleCli(opts: CliRunOptions): Promise<{ exitCode: number | null; stderr: string; sessionId: string | null }> {
+export async function runGoogleCli(opts: CliRunOptions): Promise<CliOutcome> {
   if (opts.model && opts.model !== "auto" && !MODEL_RE.test(opts.model)) {
     throw new Error(`Invalid CLI model name: ${opts.model}`);
   }
@@ -364,124 +348,68 @@ export async function runGoogleCli(opts: CliRunOptions): Promise<{ exitCode: num
     throw new Error(`Invalid CLI resume ID: ${opts.resumeId}`);
   }
 
-  const dir = mkdtempSync(join(tmpdir(), "easel-cli-"));
   let sessionId: string | null = opts.resumeId ?? null;
-  let stderr = "";
-
-  try {
-    let command: string;
-    let args: string[];
-    let useShell = false;
-    let env: NodeJS.ProcessEnv = process.env;
-    let stdinPrompt: string | null = null;
-
-    if (opts.kind === "antigravity") {
-      writeAntigravityWorkspace(dir, { mcpUrl: opts.mcpUrl, mcpToken: opts.mcpToken, rules: opts.systemRules });
-      command = "agy";
-      args = ["-p", opts.prompt, "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"];
-      if (opts.model && opts.model !== "auto") args.push("--model", opts.model);
-      if (ANTIGRAVITY_EFFORTS.includes(opts.effort)) args.push("--effort", opts.effort);
-      if (opts.resumeId) args.push("--resume", opts.resumeId);
-    } else {
-      writeGeminiCliWorkspace(dir, { mcpUrl: opts.mcpUrl, mcpToken: opts.mcpToken });
-      env = { ...process.env };
-      if (!env.GEMINI_API_KEY?.trim()) delete env.GEMINI_API_KEY;
-      command = process.platform === "win32" ? "gemini.cmd" : "gemini";
-      useShell = process.platform === "win32";
-      args = ["--output-format", "stream-json", "--approval-mode", "yolo", "--allowed-mcp-server-names", "easel"];
-      if (opts.model && opts.model !== "auto") args.push("--model", opts.model);
-      if (opts.resumeId) args.push("--resume", opts.resumeId);
-      stdinPrompt = opts.prompt;
-    }
-
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      if (opts.signal.aborted) {
-        const abortErr = new Error("Aborted");
-        abortErr.name = "AbortError";
-        reject(abortErr);
-        return;
+  let failed = false;
+  /** The last problem it reported. Whether that ended the run or was only a hiccup shows in what comes next. */
+  let trouble = "";
+  const gotOver = () => {
+    if (trouble) opts.onError(trouble);
+    trouble = "";
+  };
+  const { exitCode, stderr } = await runCli({
+    ...(opts.kind === "antigravity" ? antigravityCommand(opts) : geminiCommand(opts)),
+    cwd: opts.dir,
+    signal: opts.signal,
+    onLine: (line) => {
+      const ev = parseCliStreamLine(line);
+      if (!ev) return;
+      if (ev.sessionId && ev.sessionId !== sessionId) {
+        sessionId = ev.sessionId;
+        opts.onSessionId(ev.sessionId);
       }
-
-      const child = spawn(command, args, {
-        cwd: dir,
-        env,
-        shell: useShell,
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-
-      const onAbort = () => {
-        killChildTree(child.pid, () => {
-          try {
-            child.kill();
-          } catch {}
-        });
-      };
-      opts.signal.addEventListener("abort", onAbort, { once: true });
-
-      let buf = "";
-      const handleLine = (raw: string) => {
-        const ev = parseCliStreamLine(raw);
-        if (!ev) return;
-        if (ev.sessionId && ev.sessionId !== sessionId) {
-          sessionId = ev.sessionId;
-          opts.onSessionId(ev.sessionId);
-        }
-        if (ev.thinking) opts.onThinking(ev.thinking);
-        if (ev.text) opts.onText(ev.text);
-        if (ev.toolUse) opts.onToolUse(ev.toolUse);
-        if (ev.error) opts.onError(ev.error);
-        if (ev.usage) opts.onUsage(ev.usage);
-      };
-
-      child.stdout?.setEncoding("utf8");
-      child.stdout?.on("data", (chunk: string) => {
-        buf += chunk;
-        let idx: number;
-        while ((idx = buf.indexOf("\n")) >= 0) {
-          handleLine(buf.slice(0, idx));
-          buf = buf.slice(idx + 1);
-        }
-      });
-
-      child.stderr?.setEncoding("utf8");
-      child.stderr?.on("data", (chunk: string) => {
-        if (stderr.length < STDERR_CAP) {
-          stderr = (stderr + chunk).slice(0, STDERR_CAP);
-        }
-      });
-
-      child.on("error", (err) => {
-        opts.signal.removeEventListener("abort", onAbort);
-        reject(err);
-      });
-
-      child.on("close", (code) => {
-        opts.signal.removeEventListener("abort", onAbort);
-        if (buf.trim()) handleLine(buf);
-        if (opts.signal.aborted) {
-          const abortErr = new Error("Aborted");
-          abortErr.name = "AbortError";
-          reject(abortErr);
-          return;
-        }
-        resolve(code);
-      });
-
-      child.stdin?.on("error", () => {});
-      if (stdinPrompt !== null) {
-        child.stdin?.end(stdinPrompt);
-      } else {
-        child.stdin?.end();
+      if (ev.thinking || ev.text || ev.toolUse) gotOver();
+      if (ev.thinking) opts.onThinking(ev.thinking);
+      if (ev.text) opts.onText(ev.text);
+      if (ev.toolUse) opts.onToolUse(ev.toolUse);
+      if (ev.failed) failed = true;
+      if (ev.error && ev.error !== trouble) {
+        gotOver();
+        trouble = ev.error;
       }
-    });
-
-    return { exitCode, stderr: stderr.trim(), sessionId };
-  } finally {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore temp cleanup errors on Windows
-    }
+      if (ev.usage) opts.onUsage(ev.usage);
+    },
+  });
+  if (exitCode === 0 && !failed) {
+    gotOver();
+    return { exitCode, sessionId };
   }
+  return { exitCode, sessionId, failure: trouble || stderr || `exit code ${exitCode ?? "unknown"}` };
+}
+
+type Command = { command: string; args: string[]; env: NodeJS.ProcessEnv; shell?: boolean; input?: string };
+
+function antigravityCommand(opts: CliRunOptions): Command {
+  writeAntigravityWorkspace(opts.dir, { mcpUrl: opts.mcpUrl, mcpToken: opts.mcpToken, rules: opts.systemRules });
+  const args = ["-p", opts.prompt, "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"];
+  if (opts.model && opts.model !== "auto") args.push("--model", opts.model);
+  if (ANTIGRAVITY_EFFORTS.includes(opts.effort)) args.push("--effort", opts.effort);
+  if (opts.resumeId) args.push("--resume", opts.resumeId);
+  return { command: opts.command?.command ?? "agy", args: [...(opts.command?.args ?? []), ...args], env: process.env };
+}
+
+function geminiCommand(opts: CliRunOptions): Command {
+  writeGeminiCliWorkspace(opts.dir, { mcpUrl: opts.mcpUrl, mcpToken: opts.mcpToken, rules: opts.systemRules });
+  const env = { ...process.env };
+  if (!env.GEMINI_API_KEY?.trim()) delete env.GEMINI_API_KEY;
+  const windows = process.platform === "win32";
+  const args = ["--output-format", "stream-json", "--approval-mode", "yolo", "--allowed-mcp-server-names", "easel"];
+  if (opts.model && opts.model !== "auto") args.push("--model", opts.model);
+  if (opts.resumeId) args.push("--resume", opts.resumeId);
+  return {
+    command: opts.command?.command ?? (windows ? "gemini.cmd" : "gemini"),
+    args: [...(opts.command?.args ?? []), ...args],
+    env,
+    shell: windows && !opts.command,
+    input: opts.prompt,
+  };
 }

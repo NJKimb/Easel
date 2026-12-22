@@ -10,9 +10,15 @@ import { extname, join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ClientMsg, FeedItem, RunnerChoices, ServerMsg } from "../shared/protocol.js";
 import { LAYERS, type LayerName } from "../shared/types.js";
+import { isSessionId } from "./archive.js";
+import type { StartResult } from "./controls.js";
+import { openRaster } from "./ora.js";
+import { Playback } from "./playback.js";
 import type { Recorder } from "./recorder.js";
 import { fetchReferenceUrl, MAX_REF_BYTES, normalizeReferenceImage, type ReferenceStore } from "./reference.js";
 import type { Studio } from "./studio.js";
+import { NothingDrawnError, timelapseProblem } from "./timelapse.js";
+import { BusyError, Timelapses } from "./timelapses.js";
 
 export interface HubOptions {
   host: string;
@@ -21,11 +27,11 @@ export interface HubOptions {
   recorder: Recorder;
   references?: ReferenceStore;
   runnerChoices: () => RunnerChoices | null;
-  /** Called before a viewer gets its hello, e.g. to look for new Ollama models. */
-  beforeHello?: () => Promise<void>;
+  /** Called when a viewer has connected, to look for new models. Calls `heard` whenever runnerChoices may have changed. */
+  refreshChoices?: (heard: () => void) => Promise<void>;
   /** Optional local-only Streamable HTTP MCP handler mounted at /mcp. */
   mcpHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
-  onClientMessage: (msg: ClientMsg) => { ok: boolean; error?: string } | void;
+  onClientMessage: (msg: ClientMsg) => StartResult | Promise<StartResult> | void;
 }
 
 export interface Hub {
@@ -39,6 +45,8 @@ const MIME: Record<string, string> = {
   ".css": "text/css; charset=utf-8",
   ".map": "application/json",
   ".png": "image/png",
+  ".gif": "image/gif",
+  ".ora": "image/openraster",
   ".webp": "image/webp",
   ".jpg": "image/jpeg",
   ".json": "application/json",
@@ -48,10 +56,14 @@ const MIME: Record<string, string> = {
 /** How many recent look images a viewer gets when it connects (older ones are text only). */
 const HELLO_IMAGES = 24;
 
+/** How long to gather news about the models before telling the viewers. */
+const CHOICES_PAUSE_MS = 250;
+
 export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
+  const timelapses = new Timelapses(opts.recorder);
   const server = createServer((req, res) => {
     try {
-      handleHttp(req, res, studio, opts);
+      handleHttp(req, res, studio, opts, timelapses);
     } catch (err) {
       console.error("[easel] request failed:", req.method, req.url, err);
       if (!res.headersSent) reply(res, 500, "something went wrong");
@@ -59,7 +71,8 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     }
   });
   const port = await listen(server, opts.host, opts.port);
-  const url = `http://${opts.host === "0.0.0.0" ? "127.0.0.1" : opts.host}:${port}`;
+  const name = { "0.0.0.0": "127.0.0.1", "::": "[::1]" }[opts.host] ?? (isIP(opts.host) === 6 ? `[${opts.host}]` : opts.host);
+  const url = `http://${name}:${port}`;
   studio.viewerUrl = url;
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
@@ -77,9 +90,46 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
   };
 
-  wss.on("connection", async (ws) => {
-    // listen first: a message sent while the model list is refreshed must not be lost
-    let closed = false;
+  /** The model list each viewer has, so it only hears of one that is different. */
+  const listed = new WeakMap<WebSocket, string>();
+  const sayHello = (to: Iterable<WebSocket>) => {
+    const runner = opts.runnerChoices();
+    const list = JSON.stringify(runner);
+    const json = JSON.stringify(hello(studio, runner));
+    for (const ws of to) {
+      if (ws.readyState !== ws.OPEN) continue;
+      listed.set(ws, list);
+      ws.send(json);
+    }
+  };
+  let telling: NodeJS.Timeout | null = null;
+  /** Pass on a changed model list. The answers come in one by one, so wait a moment for more of them. */
+  const tellChoices = () => {
+    telling ??= setTimeout(() => {
+      telling = null;
+      const runner = opts.runnerChoices();
+      const list = JSON.stringify(runner);
+      for (const ws of clients) {
+        if (!runner || listed.get(ws) === list) continue;
+        listed.set(ws, list);
+        send(ws, { type: "choices", runner });
+      }
+    }, CHOICES_PAUSE_MS);
+  };
+
+  /** Starting can take a moment (an earlier drawing is rebuilt first), and the form waits for the answer. */
+  const replyToStart = async (ws: WebSocket, msg: Extract<ClientMsg, { type: "start" }>) => {
+    let res: StartResult | void;
+    try {
+      res = await opts.onClientMessage(msg);
+    } catch (err) {
+      console.error("[easel] could not start a drawing:", err);
+      res = { ok: false, error: `The drawing could not be started: ${(err as Error).message}` };
+    }
+    if (res) send(ws, { type: "start_reply", requestId: msg.requestId, ...res });
+  };
+
+  wss.on("connection", (ws) => {
     ws.on("message", (raw) => {
       let parsed: unknown;
       try {
@@ -88,10 +138,8 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
         return;
       }
       if (isClientMsg(parsed)) {
-        const res = opts.onClientMessage(parsed);
-        if (parsed.type === "start" && res) {
-          send(ws, { type: "start_reply", requestId: parsed.requestId, ...res });
-        }
+        if (parsed.type === "start") void replyToStart(ws, parsed);
+        else void opts.onClientMessage(parsed);
         return;
       }
       if (parsed && typeof parsed === "object" && (parsed as Record<string, unknown>).type === "start") {
@@ -104,21 +152,18 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
         send(ws, { type: "start_reply", requestId, ok: false, error });
       }
     });
-    ws.on("close", () => {
-      closed = true;
-      clients.delete(ws);
-    });
+    ws.on("close", () => clients.delete(ws));
     ws.on("error", () => clients.delete(ws));
-    await opts.beforeHello?.().catch(() => {});
-    if (closed || ws.readyState !== ws.OPEN) return;
     clients.add(ws); // from here on it gets every event; the hello is a snapshot of now
-    send(ws, hello(studio, opts.runnerChoices()));
+    sayHello([ws]);
+    // looking for models can take seconds (CLIs have to start), so nobody waits for it
+    opts.refreshChoices?.(tellChoices).catch((err) => console.error("[easel] looking for models failed:", err));
   });
 
   studio.on((e) => {
     if (!clients.size) return;
-    const msg = e.type === "reset" ? hello(studio, opts.runnerChoices()) : e;
-    const json = JSON.stringify(msg);
+    if (e.type === "reset") return sayHello(clients);
+    const json = JSON.stringify(e);
     for (const ws of clients) if (ws.readyState === ws.OPEN) ws.send(json);
   });
 
@@ -126,16 +171,18 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     url,
     close: () =>
       new Promise((resolve) => {
+        if (telling) clearTimeout(telling);
         for (const ws of clients) ws.terminate();
         wss.close();
         server.close(() => resolve());
+        server.closeAllConnections();
       }),
   };
 }
 
 function hello(studio: Studio, runner: RunnerChoices | null): ServerMsg {
   const layers = {} as Record<LayerName, string | null>;
-  for (const l of LAYERS) layers[l] = studio.marks.length ? studio.layerDataUrl(l) : null;
+  for (const l of LAYERS) layers[l] = studio.blank ? null : studio.layerDataUrl(l);
   const recentLookIds = studio.feed
     .filter((f) => f.image && f.kind !== "prompt")
     .slice(-HELLO_IMAGES)
@@ -154,7 +201,9 @@ function hello(studio: Studio, runner: RunnerChoices | null): ServerMsg {
     status: studio.status,
     feed,
     active: studio.active,
+    stencil: studio.stencilShown(),
     speed: studio.speed,
+    elapsed: studio.elapsed(),
     runner,
     viewerUrl: studio.viewerUrl,
   };
@@ -173,7 +222,8 @@ function isClientMsg(m: unknown): m is ClientMsg {
         o.prompt.length <= 4000 &&
         (o.requestId === undefined || isValidRequestId(o.requestId)) &&
         (["model", "effort", "canvas", "paper"] as const).every((k) => o[k] === undefined || (typeof o[k] === "string" && (o[k] as string).length <= 200)) &&
-        (o.referenceId === undefined || (typeof o.referenceId === "string" && o.referenceId.length <= 100 && /^[a-f0-9]+$/i.test(o.referenceId)))
+        (o.referenceId === undefined || (typeof o.referenceId === "string" && o.referenceId.length <= 100 && /^[a-f0-9]+$/i.test(o.referenceId))) &&
+        (o.continueFrom === undefined || (typeof o.continueFrom === "string" && isSessionId(o.continueFrom)))
       );
     case "nudge":
       return typeof o.text === "string";
@@ -222,7 +272,7 @@ function parseTarget(target: string | undefined): { path: string; query: URLSear
   }
 }
 
-function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: HubOptions): void {
+function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: HubOptions, timelapses: Timelapses): void {
   const target = parseTarget(req.url);
   if (!target) return reply(res, 400, "bad request");
   if (!trustedHost(req, opts.host)) return reply(res, 403, "forbidden");
@@ -240,6 +290,15 @@ function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, o
     void handleReferenceUpload(req, res, opts.references);
     return;
   }
+  const session = /^\/api\/sessions\/([^/]+)$/.exec(path);
+  if (session && req.method === "DELETE") {
+    if (!sameOrigin(req)) return reply(res, 403, "forbidden");
+    return answer(res, async () => {
+      const done = await opts.recorder.discard(session[1]);
+      if (done.ok) replyJson(res, 200, { ok: true });
+      else replyJson(res, { missing: 404, current: 409, failed: 500 }[done.reason], { error: done.error });
+    });
+  }
   if (req.method !== "GET" && req.method !== "HEAD") return reply(res, 405, "method not allowed");
 
   const refMatch = /^\/api\/reference\/([a-f0-9]+)$/i.exec(path);
@@ -256,10 +315,18 @@ function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, o
     res.writeHead(200, { "content-type": "image/png", "content-disposition": 'inline; filename="easel.png"', "cache-control": "no-store" });
     return void res.end(png);
   }
+  if (path === "/api/canvas.ora") {
+    return answer(res, async () => {
+      const { width, height, paper, layers, status } = studio;
+      sendFile(res, await openRaster({ width, height, paper, layers }), `${status.sessionId ?? "easel"}.ora`);
+    });
+  }
   if (path === "/api/sessions") {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
     return void res.end(JSON.stringify(opts.recorder.list()));
   }
+  const made = /^\/api\/sessions\/([^/]+)\/(timelapse\.gif|layers\.ora)$/.exec(path);
+  if (made) return answer(res, () => sendMade(res, made[1], made[2], target.query, opts.recorder, timelapses));
   const m = /^\/api\/sessions\/([^/]+)\/(.+)$/.exec(path);
   if (m) {
     const file = opts.recorder.sessionFile(m[1], m[2]);
@@ -277,10 +344,45 @@ function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, o
   serveFile(res, file);
 }
 
+/** Files made from a recording when somebody asks for them. */
+async function sendMade(res: ServerResponse, id: string, what: string, query: URLSearchParams, recorder: Recorder, timelapses: Timelapses): Promise<void> {
+  if (!recorder.find(id)) return reply(res, 404, "not found");
+  if (what === "timelapse.gif") {
+    const [seconds, width] = ["seconds", "width"].map((k) => (query.has(k) ? Number(query.get(k) || NaN) : undefined));
+    const problem = timelapseProblem({ seconds, width });
+    if (problem) return reply(res, 400, problem);
+    return sendFile(res, await timelapses.get(id, { seconds, width }), `${id}.gif`);
+  }
+  const playback = await Playback.open(recorder, id);
+  if (!playback) return reply(res, 404, "not found");
+  await playback.toEnd();
+  sendFile(res, await openRaster(playback), `${id}.ora`);
+}
+
+/** Send something Easel just made. The name is one of ours, so it needs no quoting. */
+function sendFile(res: ServerResponse, data: Buffer, name: string): void {
+  const type = MIME[extname(name)] ?? "application/octet-stream";
+  res.writeHead(200, { "content-type": type, "content-length": data.byteLength, "content-disposition": `inline; filename="${name}"`, "cache-control": "no-store" });
+  res.end(data);
+}
+
+/** Run a request that takes a while, and answer it whatever happens. */
+function answer(res: ServerResponse, job: () => Promise<void>): void {
+  job().catch((err: unknown) => {
+    if (res.headersSent) return void res.destroy();
+    if (err instanceof NothingDrawnError) return reply(res, 404, err.message);
+    if (err instanceof BusyError) return reply(res, 503, err.message);
+    console.error("[easel] request failed:", err);
+    reply(res, 500, "something went wrong");
+  });
+}
+
 function serveFile(res: ServerResponse, file: string): void {
   const type = MIME[extname(file)] ?? "application/octet-stream";
   res.writeHead(200, { "content-type": type, "content-length": statSync(file).size, "cache-control": "no-cache" });
-  createReadStream(file).pipe(res);
+  const stream = createReadStream(file);
+  stream.on("error", () => res.destroy()); // moved or deleted just now
+  stream.pipe(res);
 }
 
 function reply(res: ServerResponse, code: number, text: string): void {

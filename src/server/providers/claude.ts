@@ -27,14 +27,20 @@ type Effort = "low" | "medium" | "high" | "xhigh" | "max";
 const FALLBACK_MODELS = new Set(["claude-opus-5-6", "claude-sonnet-5-6", "claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1", "claude-sonnet-5-5"]);
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
 const MAX_TOKENS = 64000;
-const CRITIQUE_MAX_TOKENS = 8000;
+const CRITIQUE_MAX_TOKENS = 16000; // thinking counts too, and must leave room for the notes
 /** The review doesn't need the artist's deepest effort. */
 const CRITIQUE_MAX_EFFORT = "high";
 
 export function hasClaudeCredentials(): boolean {
   if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_PROFILE) return true;
-  const base = process.env.ANTHROPIC_CONFIG_DIR || join(homedir(), ".config", "anthropic");
-  return existsSync(base);
+  return existsSync(claudeConfigDir());
+}
+
+/** Where `ant auth login` keeps what it was given, the way the SDK looks for it. */
+export function claudeConfigDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  if (env.ANTHROPIC_CONFIG_DIR) return env.ANTHROPIC_CONFIG_DIR;
+  if (platform === "win32") return join(env.APPDATA || join(homedir(), "AppData", "Roaming"), "Anthropic");
+  return join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "anthropic");
 }
 
 export class ClaudeProvider implements Provider {
@@ -56,13 +62,13 @@ export class ClaudeProvider implements Provider {
   info(): ProviderInfo {
     return {
       id: this.id,
-      label: "Claude",
+      label: "Claude (API)",
       effortLabel: "Effort",
       efforts: CLAUDE_EFFORTS,
       defaultEffort: this.defaultEffort,
       setupHint: hasClaudeCredentials()
         ? undefined
-        : "No Claude credentials found. In a terminal run <code>ant auth login</code> (or set <code>ANTHROPIC_API_KEY</code>), then restart Easel.",
+        : "No Claude credentials found. In a terminal run <code>ant auth login</code> (or set <code>ANTHROPIC_API_KEY</code>), then restart Easel. On a Claude Pro or Max plan, pick <strong>Claude Pro / Max (Claude Code CLI)</strong> instead.",
     };
   }
 
@@ -172,7 +178,7 @@ function usageOf(u: { input_tokens?: number | null; output_tokens?: number | nul
  */
 function rethrowKnown(err: unknown): never {
   if (err instanceof Anthropic.APIUserAbortError) throw err;
-  if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError) {
+  if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError || err instanceof Anthropic.CredentialsError) {
     throw new ProviderError("Claude could not be reached: no valid credentials. Run `ant auth login` (or set ANTHROPIC_API_KEY) in a terminal, restart Easel, and try again.");
   }
   if (err instanceof Anthropic.APIError) {

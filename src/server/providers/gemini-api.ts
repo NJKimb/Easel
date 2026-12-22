@@ -88,6 +88,8 @@ export interface GeminiTurn {
   content: BetaContentBlockParam[];
   rawParts: GeminiPart[];
   stopReason: string | null;
+  /** why Google refused, if it did */
+  explanation?: string;
   usage: { input: number; output: number; cacheRead: number };
 }
 
@@ -301,6 +303,7 @@ interface GeminiStreamChunk {
     content?: { parts?: GeminiPart[] };
     finishReason?: string;
   }[];
+  promptFeedback?: { blockReason?: string };
   usageMetadata?: {
     promptTokenCount?: number;
     candidatesTokenCount?: number;
@@ -312,7 +315,8 @@ interface GeminiStreamChunk {
 function buildThinkingConfig(model: string, thinkingLevel?: string): Record<string, unknown> | undefined {
   if (!thinkingLevel) return undefined;
   if (model.startsWith("gemini-2.5-")) {
-    const budget = THINKING_BUDGETS[thinkingLevel] ?? THINKING_BUDGETS.medium;
+    const least = model.startsWith("gemini-2.5-pro") ? 128 : 0; // Pro can't stop thinking altogether
+    const budget = Math.max(least, THINKING_BUDGETS[thinkingLevel] ?? THINKING_BUDGETS.medium!);
     return budget > 0 ? { thinkingBudget: budget, includeThoughts: true } : { thinkingBudget: 0 };
   }
   return { thinkingLevel, includeThoughts: true };
@@ -373,6 +377,15 @@ function extractApiError(body: string, fallback: string): string {
   }
 }
 
+/** How long Google asks to wait after a 429, which it says in the body ("retryDelay": "17s"). */
+export function parseRetryDelayMs(body: string): number | undefined {
+  const seconds = Number(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(body)?.[1]);
+  return seconds > 0 ? Math.min(60_000, Math.ceil(seconds * 1000)) : undefined;
+}
+
+/** Finish reasons that mean the model fumbled a tool call. Asked again, it usually gets it right. */
+const FUMBLED = new Set(["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MALFORMED_RESPONSE"]);
+
 let callSeq = 0;
 
 export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
@@ -408,7 +421,7 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
       throw new ProviderError(`Invalid or missing Gemini API key (${res.status}): ${msg}`, false);
     }
     if (res.status === 429 || res.status >= 500) {
-      throw new ProviderError(`Gemini returned HTTP ${res.status}: ${msg}`, true);
+      throw new ProviderError(`Gemini returned HTTP ${res.status}: ${msg}`, true, parseRetryDelayMs(text));
     }
     throw new ProviderError(`Gemini returned HTTP ${res.status}: ${msg}`, false);
   }
@@ -419,6 +432,7 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
   let pendingText = "";
   let hasToolCalls = false;
   let finishReason: string | null = null;
+  let blocked = "";
   const usage = { input: 0, output: 0, cacheRead: 0 };
 
   const flushThinking = () => {
@@ -445,10 +459,11 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
     }
     if (chunk.usageMetadata) {
       const u = chunk.usageMetadata;
-      usage.input = u.promptTokenCount ?? usage.input;
-      usage.output = (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0) || usage.output;
       usage.cacheRead = u.cachedContentTokenCount ?? usage.cacheRead;
+      if (u.promptTokenCount !== undefined) usage.input = Math.max(0, u.promptTokenCount - usage.cacheRead); // it counts the cached ones too
+      usage.output = (u.candidatesTokenCount ?? 0) + (u.thoughtsTokenCount ?? 0) || usage.output;
     }
+    if (chunk.promptFeedback?.blockReason) blocked = chunk.promptFeedback.blockReason;
     const candidate = chunk.candidates?.[0];
     if (candidate?.finishReason) finishReason = candidate.finishReason;
     for (const part of candidate?.content?.parts ?? []) {
@@ -485,8 +500,14 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
   flushThinking();
   flushText();
 
+  if (blocked) {
+    return { content, rawParts, stopReason: "refusal", explanation: `Google's filter blocked the request (${blocked.toLowerCase().replaceAll("_", " ")})`, usage };
+  }
   if (!finishReason) {
     throw new ProviderError("The stream from Gemini ended early.", true);
+  }
+  if (FUMBLED.has(finishReason) && !hasToolCalls) {
+    throw new ProviderError("Gemini garbled a tool call.", true);
   }
 
   return {

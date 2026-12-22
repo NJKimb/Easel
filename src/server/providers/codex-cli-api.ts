@@ -8,11 +8,10 @@
 // Arguments are kept free of spaces, quotes, and shell metacharacters so spawning
 // `codex` through `cmd.exe` on Windows is safe and predictable.
 
-import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { VisionImage } from "../vision.js";
+import { askCli, makeWorkspace, removeWorkspace, runCli } from "./cli-process.js";
 
 export const CODEX_CLI_PREFIX = "codex-cli:";
 export const CODEX_CLI_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
@@ -81,24 +80,8 @@ const MODEL_RE = /^[a-zA-Z0-9._:-]+$/;
 const RESUME_ID_RE = /^[a-zA-Z0-9._-]+$/;
 const MCP_URL_RE = /^https?:\/\/[a-zA-Z0-9.:_-]+(\/[a-zA-Z0-9._~/-]*)?$/;
 const REF_FILE_RE = /^reference\.(png|jpg|webp)$/;
-const STDERR_CAP = 4096;
 
 // ------------------------------------------------------------------ discovery
-
-function runExecFile(
-  cmd: string,
-  args: string[],
-  opts: { timeout: number; shell?: boolean },
-): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string; enoent: boolean }> {
-  return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: opts.timeout, shell: opts.shell ?? false, windowsHide: true }, (err, stdout, stderr) => {
-      const e = err as (NodeJS.ErrnoException & { code?: string | number }) | null;
-      const enoent = e?.code === "ENOENT";
-      const exitCode = !err ? 0 : typeof e?.code === "number" ? e.code : null;
-      resolve({ ok: !err, code: exitCode, stdout: String(stdout ?? ""), stderr: String(stderr ?? ""), enoent });
-    });
-  });
-}
 
 function tryParseCodexModelsJson(stdout: string): CodexCliModel[] | null {
   let parsed: {
@@ -143,16 +126,16 @@ export function parseCodexModelsJson(stdout: string): CodexCliModel[] {
 
 export async function discoverCodexCli(timeoutMs = 4000): Promise<CodexCliStatus> {
   const shell = process.platform === "win32";
-  const version = await runExecFile("codex", ["--version"], { timeout: timeoutMs, shell });
-  if (version.enoent || !version.ok) {
+  const version = await askCli("codex", ["--version"], { timeout: timeoutMs, shell });
+  if (!version.ok && !version.timedOut) {
     return { installed: false, signedIn: false, models: [...CODEX_CLI_FALLBACK_MODELS] };
   }
-  const login = await runExecFile("codex", ["login", "status"], { timeout: timeoutMs, shell });
-  const signedIn = login.ok || Boolean(process.env.CODEX_API_KEY?.trim());
-  const list = await runExecFile("codex", ["debug", "models"], { timeout: timeoutMs, shell });
+  const login = await askCli("codex", ["login", "status"], { timeout: timeoutMs, shell });
+  const signedIn = login.ok || login.timedOut || Boolean(process.env.CODEX_API_KEY?.trim());
+  const list = await askCli("codex", ["debug", "models"], { timeout: timeoutMs, shell });
   let models = list.ok ? tryParseCodexModelsJson(list.stdout) : null;
   if (!models) {
-    const bundled = await runExecFile("codex", ["debug", "models", "--bundled"], { timeout: timeoutMs, shell });
+    const bundled = await askCli("codex", ["debug", "models", "--bundled"], { timeout: timeoutMs, shell });
     if (bundled.ok) models = tryParseCodexModelsJson(bundled.stdout);
   }
   return { installed: true, signedIn, models: models ?? [...CODEX_CLI_FALLBACK_MODELS] };
@@ -317,28 +300,11 @@ function refExtension(mediaType: string): "png" | "webp" | "jpg" {
   return "jpg";
 }
 
-function killChildTree(pid: number | undefined, fallback: () => void): void {
-  if (!pid) {
-    fallback();
-    return;
-  }
-  if (process.platform === "win32") {
-    try {
-      spawn("taskkill", ["/pid", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).unref();
-      return;
-    } catch {
-      // fall through
-    }
-  }
-  fallback();
-}
-
 export async function runCodexCli(
   opts: CodexCliRunOptions,
 ): Promise<{ exitCode: number | null; stderr: string; sessionId: string | null }> {
-  const dir = mkdtempSync(join(tmpdir(), "easel-codex-"));
+  const dir = makeWorkspace("codex");
   let sessionId: string | null = opts.resumeId ?? null;
-  let stderr = "";
   let terminalError = "";
   let itemError = "";
 
@@ -363,35 +329,17 @@ export async function runCodexCli(
     const fullArgs = [...(opts.commandArgsPrefix ?? []), ...args];
     const shell = opts.useShell ?? (!opts.command && process.platform === "win32");
 
-    const exitCode = await new Promise<number | null>((resolve, reject) => {
-      if (opts.signal.aborted) {
-        const abortErr = new Error("Aborted");
-        abortErr.name = "AbortError";
-        reject(abortErr);
-        return;
-      }
-
-      const child = spawn(command, fullArgs, {
-        cwd: dir,
-        env,
-        shell,
-        windowsHide: true,
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-
-      const onAbort = () => {
-        killChildTree(child.pid, () => {
-          try {
-            child.kill();
-          } catch {}
-        });
-      };
-      opts.signal.addEventListener("abort", onAbort, { once: true });
-
-      let buf = "";
-      const emittedErrors = new Set<string>();
-      const handleLine = (raw: string) => {
-        const ev = parseCodexStreamLine(raw);
+    const emittedErrors = new Set<string>();
+    const { exitCode, stderr } = await runCli({
+      command,
+      args: fullArgs,
+      cwd: dir,
+      env,
+      shell,
+      input: opts.prompt,
+      signal: opts.signal,
+      onLine: (line) => {
+        const ev = parseCodexStreamLine(line);
         if (!ev) return;
         if (ev.sessionId && ev.sessionId !== sessionId) {
           sessionId = ev.sessionId;
@@ -408,52 +356,10 @@ export async function runCodexCli(
           opts.onError(ev.error);
         }
         if (ev.usage) opts.onUsage(ev.usage);
-      };
-
-      child.stdout?.setEncoding("utf8");
-      child.stdout?.on("data", (chunk: string) => {
-        buf += chunk;
-        let idx: number;
-        while ((idx = buf.indexOf("\n")) >= 0) {
-          handleLine(buf.slice(0, idx));
-          buf = buf.slice(idx + 1);
-        }
-      });
-
-      child.stderr?.setEncoding("utf8");
-      child.stderr?.on("data", (chunk: string) => {
-        if (stderr.length < STDERR_CAP) {
-          stderr = (stderr + chunk).slice(0, STDERR_CAP);
-        }
-      });
-
-      child.on("error", (err) => {
-        opts.signal.removeEventListener("abort", onAbort);
-        reject(err);
-      });
-
-      child.on("close", (code) => {
-        opts.signal.removeEventListener("abort", onAbort);
-        if (buf.trim()) handleLine(buf);
-        if (opts.signal.aborted) {
-          const abortErr = new Error("Aborted");
-          abortErr.name = "AbortError";
-          reject(abortErr);
-          return;
-        }
-        resolve(code);
-      });
-
-      child.stdin?.on("error", () => {});
-      child.stdin?.end(opts.prompt);
+      },
     });
-
-    return { exitCode, stderr: terminalError || stderr.trim() || itemError, sessionId };
+    return { exitCode, stderr: terminalError || stderr || itemError, sessionId };
   } finally {
-    try {
-      rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore temp cleanup errors on Windows
-    }
+    removeWorkspace(dir);
   }
 }

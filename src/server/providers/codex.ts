@@ -20,6 +20,7 @@ import {
   type CodexTool,
 } from "./codex-api.js";
 import {
+  Lookout,
   ProviderError,
   replyText,
   toolSpecs,
@@ -41,6 +42,9 @@ export class CodexProvider implements Provider {
   readonly efforts = CODEX_EFFORTS;
   readonly defaultEffort = "high";
   private available: string[] = [...CODEX_MODELS];
+  private readonly lookout = new Lookout(async () => {
+    this.available = await discoverCodex(codexApiKey(), codexBaseUrl());
+  });
   private readonly tools = toCodexTools(toolSpecs());
 
   owns(model: string): boolean {
@@ -51,8 +55,8 @@ export class CodexProvider implements Provider {
     return codexModelEfforts(codexName(model));
   }
 
-  async refresh(): Promise<void> {
-    this.available = await discoverCodex(codexApiKey(), codexBaseUrl());
+  refresh(): Promise<void> {
+    return this.lookout.refresh();
   }
 
   info(): ProviderInfo {

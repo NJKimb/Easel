@@ -3,8 +3,8 @@
 // Only when the pen lifts is the stroke dried onto the official canvas.
 
 import { hoverDuration, hoverPosition, strokeDuration } from "../shared/motion.js";
-import { packSample, round2, type PackedSample, type Rect, type Sample, type StrokeMark, type StrokeStyle } from "../shared/types.js";
-import { StoppedError, type StrokeEnds, type Studio } from "./studio.js";
+import { packSample, round2, unpackSample, type PackedSample, type Rect, type Sample, type StrokeMark, type StrokeStyle, type StrokeTarget } from "../shared/types.js";
+import { StoppedError, type StencilCut, type StrokeEnds, type Studio } from "./studio.js";
 
 const FRAME_MS = 16;
 
@@ -25,11 +25,25 @@ export class PenDriver {
 
   constructor(private readonly studio: Studio) {}
 
-  /** Queue one stroke. Strokes play strictly in the order they are queued. */
-  stroke(style: StrokeStyle, samples: Sample[], id = this.studio.allocId()): QueuedStroke {
-    const mark: StrokeMark = { kind: "stroke", id, style, samples };
-    const done = this.enqueue(() => this.play(mark));
+  /**
+   * Queue one stroke. Strokes play strictly in the order they are queued. With a `mask` (from
+   * cutMask, queued before it) the stroke stays inside; if there turns out to be no such area, it isn't drawn.
+   */
+  stroke(style: StrokeStyle, samples: Sample[], id = this.studio.allocId(), mask?: Promise<StencilCut>): QueuedStroke {
+    // draw from exactly the numbers that viewers and the recording get, so that everyone ends up with the same marks
+    const mark: StrokeMark = { kind: "stroke", id, style, samples: samples.map((s) => unpackSample(packSample(s))) };
+    const done = this.enqueue(async () => {
+      const cut = await mask;
+      if (cut && !cut.ok) throw new Error("there is no closed area for this stroke to stay inside of");
+      if (cut) mark.style = { ...style, stencil: cut.id };
+      return this.play(mark);
+    });
     return { id, done };
+  }
+
+  /** Cut a mask along the ink around `points` once everything queued so far has dried: that ink may still be on its way. */
+  cutMask(points: readonly (readonly [number, number])[], layer: StrokeTarget): Promise<StencilCut> {
+    return this.enqueue(async () => this.studio.cutStencil(points, layer));
   }
 
   /** Hover to a point and tap it (used before a fill). */
@@ -70,6 +84,7 @@ export class PenDriver {
     await this.hover(samples[0].x, samples[0].y);
 
     const { brush, color, size } = mark.style;
+    if (mark.style.stencil !== undefined) st.showStencil(mark.style.stencil);
     st.pen = { x: samples[0].x, y: samples[0].y, down: true, brush, color, size };
     st.active = { id: mark.id, style: mark.style, samples: [] };
     st.emit({ type: "stroke_begin", id: mark.id, style: mark.style });

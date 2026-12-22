@@ -101,6 +101,20 @@ describe("runner life cycle", () => {
     expect(studio.status.title).toBe("Carried on");
   });
 
+  it("stays paused, and can go on, whatever the artist does in the meantime", async () => {
+    const { studio, env } = setup([]);
+    studio.setStatus({ state: "thinking" });
+    studio.on((e) => e.type === "status" && e.status.state === "looking" && studio.pause());
+    await runTool("look", {}, env); // the pause comes while it is at it
+    studio.setStatus({ turn: 3 });
+    expect(studio.status).toMatchObject({ state: "paused", turn: 3 });
+    expect(studio.activity).toBe("thinking");
+    studio.setStatus({ state: "waiting" });
+    expect(studio.status.state).toBe("paused");
+    studio.resume();
+    expect(studio.status.state).toBe("waiting");
+  });
+
   it("lets go of a paused drawing when a new sheet replaces it", async () => {
     const { studio, env } = setup([]);
     studio.pause();

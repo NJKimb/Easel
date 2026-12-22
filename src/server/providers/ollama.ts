@@ -2,6 +2,7 @@
 
 import type { ModelChoice, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
 import {
+  Lookout,
   replyText,
   toolSpecs,
   type CritiqueTurnRequest,
@@ -47,6 +48,12 @@ export class OllamaProvider implements Provider {
   readonly efforts = OLLAMA_EFFORTS;
   readonly defaultEffort = "off";
   private status: OllamaStatus;
+  /** What each model can do. Kept when Ollama is too busy drawing to answer, so a turn's settings don't change halfway. */
+  private readonly known = new Map<string, OllamaModel>();
+  private readonly lookout = new Lookout(async () => {
+    this.status = await discoverOllama(this.opts.url, this.known);
+    for (const m of this.status.models) this.known.set(m.name, m);
+  });
   private readonly tools: NativeTool[] = toolSpecs().map((t) => ({ type: "function" as const, function: t }));
 
   constructor(private readonly opts: OllamaOptions) {
@@ -62,8 +69,13 @@ export class OllamaProvider implements Provider {
     return info && !info.thinking ? ["off"] : undefined;
   }
 
-  async refresh(): Promise<void> {
-    this.status = await discoverOllama(this.opts.url);
+  refresh(): Promise<void> {
+    return this.lookout.refresh();
+  }
+
+  /** Resolves once Ollama has been asked for its models at least once. */
+  ready(): Promise<void> {
+    return this.lookout.ready();
   }
 
   info(): ProviderInfo {
@@ -74,7 +86,9 @@ export class OllamaProvider implements Provider {
       effortLabel: "Thinking",
       efforts: OLLAMA_EFFORTS,
       defaultEffort: this.defaultEffort,
-      setupHint: !reachable
+      setupHint: !this.lookout.done
+        ? undefined
+        : !reachable
         ? `Local models: Ollama isn't running at <code>${url}</code>. Start it and reload to see them here.`
         : !models.length
           ? "Ollama is running but has no models yet. Try <code>ollama pull qwen3-vl:8b</code>, then reload."
@@ -92,14 +106,14 @@ export class OllamaProvider implements Provider {
       efforts: m.thinking ? undefined : ["off"],
     }));
     if (this.owns(defaultModel) && !models.some((m) => m.id === defaultModel)) {
-      models.push({ id: defaultModel, label: ollamaName(defaultModel), provider: this.id, note: "not found in Ollama" });
+      models.push({ id: defaultModel, label: ollamaName(defaultModel), provider: this.id, note: this.lookout.done ? "not found in Ollama" : undefined });
     }
     return models;
   }
 
   /** What Ollama said this model can do; looked up each turn, since a viewer connecting refreshes the list. */
   modelInfo(name: string): OllamaModel | undefined {
-    return this.status.models.find((m) => m.name === name);
+    return this.known.get(name);
   }
 
   open(model: string, effort: string): ProviderSession {
@@ -126,6 +140,7 @@ class OllamaSession implements TurnSession {
   }
 
   async turn(req: TurnRequest, on: TurnEvents): Promise<Turn> {
+    await this.provider.ready(); // whether the model can think decides how it is asked
     const canThink = this.provider.modelInfo(this.model)?.thinking ?? false;
     const built = buildMessages(req.system, this.tools, req.messages, this.window, this.opts.context);
     if (built.trimmed) on.note(`Dropped the earliest turns so the conversation fits the ${this.opts.context}-token context.`);

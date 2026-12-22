@@ -12,7 +12,7 @@ import {
   runCodexCli,
   type CodexCliStatus,
 } from "./codex-cli-api.js";
-import type { AgentEvents, AgentRunRequest, AgentSession, Provider } from "./common.js";
+import { Lookout, pickEffort, type AgentEvents, type AgentRunRequest, type AgentSession, type Provider } from "./common.js";
 
 export { CODEX_CLI_EFFORTS, CODEX_CLI_PREFIX };
 
@@ -24,7 +24,11 @@ export class CodexCliProvider implements Provider {
   readonly id = "codex-cli" as const;
   readonly efforts = CODEX_CLI_EFFORTS;
   readonly defaultEffort = "high";
-  private status: CodexCliStatus = { installed: false, signedIn: false, models: [...CODEX_CLI_FALLBACK_MODELS] };
+  /** until it has been looked for, take it to be there */
+  private status: CodexCliStatus = { installed: true, signedIn: true, models: [...CODEX_CLI_FALLBACK_MODELS] };
+  private readonly lookout = new Lookout(async () => {
+    this.status = await discoverCodexCli();
+  });
 
   owns(model: string): boolean {
     return isCodexCliModel(model);
@@ -35,8 +39,8 @@ export class CodexCliProvider implements Provider {
     return this.status.models.find((m) => m.id === name)?.efforts;
   }
 
-  async refresh(): Promise<void> {
-    this.status = await discoverCodexCli();
+  refresh(): Promise<void> {
+    return this.lookout.refresh();
   }
 
   info(): ProviderInfo {
@@ -73,7 +77,12 @@ export class CodexCliProvider implements Provider {
   }
 
   open(model: string, effort: string): AgentSession {
-    return new CodexCliSession(codexCliName(model), effort);
+    // which efforts a model takes is only known once Codex has listed its models
+    const settle = async () => {
+      if (codexCliName(model) !== "auto") await this.lookout.ready();
+      return pickEffort({ efforts: this.effortsFor(model) ?? this.efforts, defaultEffort: this.defaultEffort }, effort);
+    };
+    return new CodexCliSession(codexCliName(model), settle);
   }
 }
 
@@ -88,7 +97,7 @@ class CodexCliSession implements AgentSession {
 
   constructor(
     private readonly model: string,
-    private readonly effort: string,
+    private readonly effort: () => Promise<string>,
   ) {
     this.who = `Codex CLI (${model})`;
   }
@@ -100,7 +109,7 @@ class CodexCliSession implements AgentSession {
   async run(req: AgentRunRequest, on: AgentEvents): Promise<{ error?: string }> {
     const result = await runCodexCli({
       model: this.model,
-      effort: this.effort,
+      effort: await this.effort(),
       prompt: req.message,
       systemRules: `${req.system}\n\n${CODEX_SINGLE_CALL_RULE}`,
       mcpUrl: req.tools.url,

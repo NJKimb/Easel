@@ -7,7 +7,11 @@
 //  3. Each movement is timed with a minimum-jerk profile: the pen accelerates smoothly,
 //     peaks mid-movement and decelerates into the next corner.
 //  4. A seeded, slow wobble perpendicular to the path stands in for hand tremor.
-//  5. Pressure ramps in, tapers out and lightens at speed, unless the model gave it.
+//  5. Pressure ramps in, tapers out, lightens at speed and swells a little as the hand
+//     leans into the line, unless the model gave it.
+//
+// A steady stroke is drawn along a ruler or a template: the same motion, without the tremor,
+// the drift or the swell.
 
 import { Rng, wobble } from "./rng.js";
 import type { Pace, Sample, TaperMode } from "./types.js";
@@ -62,8 +66,11 @@ interface PathPoint {
   s: number;
 }
 
-/** `steady` leaves out the hand tremor, for tips whose straight edges it would tilt. */
-export function strokeSamples(input: Waypoint[], pace: Pace, seed: number, taper: TaperMode = "both", steady = false): Sample[] {
+/**
+ * `steady` is a line along a ruler or template (and for tips whose straight edges a tremor would
+ * tilt). `size` is the width of the tip: a broad one needs a longer run to taper.
+ */
+export function strokeSamples(input: Waypoint[], pace: Pace, seed: number, taper: TaperMode = "both", steady = false, size = 0): Sample[] {
   const pts = dedupe(input);
   if (pts.length === 0) return [];
   if (pts.length === 1) return dot(pts[0], seed, steady);
@@ -93,7 +100,7 @@ export function strokeSamples(input: Waypoint[], pace: Pace, seed: number, taper
   if (explicitPressure) {
     for (const s of out) s.p = clamp(s.p, 0.03, 1);
   } else {
-    applyNaturalPressure(out, speed, seed, taper);
+    applyNaturalPressure(out, speed, seed, taper, steady, size);
   }
   return out;
 }
@@ -118,16 +125,19 @@ export function hoverPosition(ax: number, ay: number, bx: number, by: number, t:
 
 // ---------------------------------------------------------------- shape gestures
 
-/** A hand-drawn ellipse: one continuous loop that starts near the top-left and slightly overshoots its start. */
-export function ellipseWaypoints(g: EllipseGesture, seed: number): Waypoint[] {
+/**
+ * A hand-drawn ellipse: one continuous loop that starts near the top-left and slightly overshoots
+ * its start. Drawn along a template (`steady`), it is exact and ends where it began.
+ */
+export function ellipseWaypoints(g: EllipseGesture, seed: number, steady = false): Waypoint[] {
   const rng = new Rng(seed ^ 0x2c1b3c6d);
   const rx = Math.max(1, g.rx);
   const ry = Math.max(1, g.ry);
   const perimeter = Math.PI * (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)));
-  const n = clamp(Math.ceil(perimeter / 20), 14, 72);
+  const n = steady ? clamp(Math.ceil(perimeter / 8), 32, 240) : clamp(Math.ceil(perimeter / 20), 14, 72);
   const dir = g.direction === "cw" ? 1 : -1;
   const start = deg(rng.range(-160, -100));
-  const sweep = deg(360 + rng.range(5, 14));
+  const sweep = deg(360 + (steady ? 0 : rng.range(5, 14)));
   const rot = deg(g.rotation ?? 0);
   const cos = Math.cos(rot);
   const sin = Math.sin(rot);
@@ -136,7 +146,7 @@ export function ellipseWaypoints(g: EllipseGesture, seed: number): Waypoint[] {
     const u = i / n;
     const a = start + dir * sweep * u;
     // the radius drifts a little, most noticeably where the loop closes
-    const drift = 1 + 0.012 * wobble(u * 3.2, seed) + 0.018 * u * u * (rng.next() - 0.5);
+    const drift = steady ? 1 : 1 + 0.012 * wobble(u * 3.2, seed) + 0.018 * u * u * (rng.next() - 0.5);
     const ex = Math.cos(a) * rx * drift;
     const ey = Math.sin(a) * ry * drift;
     pts.push({ x: g.cx + ex * cos - ey * sin, y: g.cy + ex * sin + ey * cos });
@@ -145,12 +155,12 @@ export function ellipseWaypoints(g: EllipseGesture, seed: number): Waypoint[] {
 }
 
 /** A hand-drawn arc from `from` to `to` degrees (0 = right, 90 = down), the short or long way as given. */
-export function arcWaypoints(g: ArcGesture, seed: number): Waypoint[] {
+export function arcWaypoints(g: ArcGesture, seed: number, steady = false): Waypoint[] {
   const rx = Math.max(1, g.r);
   const ry = Math.max(1, g.ry ?? g.r);
   const sweepDeg = g.to - g.from;
   const approxLen = (Math.abs(sweepDeg) / 360) * Math.PI * (rx + ry);
-  const n = clamp(Math.ceil(approxLen / 20), 3, 64);
+  const n = steady ? clamp(Math.ceil(approxLen / 8), 8, 240) : clamp(Math.ceil(approxLen / 20), 3, 64);
   const rot = deg(g.rotation ?? 0);
   const cos = Math.cos(rot);
   const sin = Math.sin(rot);
@@ -158,7 +168,7 @@ export function arcWaypoints(g: ArcGesture, seed: number): Waypoint[] {
   for (let i = 0; i <= n; i++) {
     const u = i / n;
     const a = deg(g.from + sweepDeg * u);
-    const drift = 1 + 0.01 * wobble(u * 2.5, seed);
+    const drift = steady ? 1 : 1 + 0.01 * wobble(u * 2.5, seed);
     const ex = Math.cos(a) * rx * drift;
     const ey = Math.sin(a) * ry * drift;
     pts.push({ x: g.cx + ex * cos - ey * sin, y: g.cy + ex * sin + ey * cos });
@@ -346,14 +356,14 @@ function applyTremor(samples: Sample[], amp: number, seed: number): void {
   }
 }
 
-function applyNaturalPressure(samples: Sample[], paceSpeed: number, seed: number, taper: TaperMode): void {
+function applyNaturalPressure(samples: Sample[], paceSpeed: number, seed: number, taper: TaperMode, steady: boolean, size: number): void {
   const cum: number[] = [0];
   for (let i = 1; i < samples.length; i++) {
     cum.push(cum[i - 1] + Math.hypot(samples[i].x - samples[i - 1].x, samples[i].y - samples[i - 1].y));
   }
   const total = cum[cum.length - 1];
-  const rampIn = Math.max(2, Math.min(total * 0.12, 14));
-  const rampOut = Math.max(2, Math.min(total * 0.18, 22));
+  const rampIn = Math.max(2, Math.min(total * 0.14, 20), Math.min(total * 0.3, size * 0.9));
+  const rampOut = Math.max(2, Math.min(total * 0.2, 32), Math.min(total * 0.4, size * 1.2));
   const taperStart = taper === "both" || taper === "start";
   const taperEnd = taper === "both" || taper === "end";
   for (let i = 0; i < samples.length; i++) {
@@ -363,8 +373,14 @@ function applyNaturalPressure(samples: Sample[], paceSpeed: number, seed: number
     const v = dt > 0 ? (Math.hypot(b.x - a.x, b.y - a.y) / dt) * 1000 : 0;
     const fin = taperStart ? 0.32 + 0.68 * smoothstep(cum[i] / rampIn) : 1;
     const fout = taperEnd ? 0.18 + 0.82 * smoothstep((total - cum[i]) / rampOut) : 1;
+    if (steady) {
+      samples[i].p = clamp(0.85 * fin * fout, 0.05, 1);
+      continue;
+    }
     const fspeed = 1 - 0.22 * clamp(v / (2 * paceSpeed), 0, 1);
-    const p = 0.92 * fin * fout * fspeed + 0.04 * wobble(cum[i] / 25, seed ^ 0x6a09e667);
+    // the hand leans in and lets up over the length of a line, and pulls harder than it pushes
+    const swell = taper === "none" ? 0 : 0.1 * wobble(cum[i] / 90, seed ^ 0x3c6ef372) + 0.05 * (Math.hypot(b.x - a.x, b.y - a.y) > 0 ? (b.y - a.y) / Math.hypot(b.x - a.x, b.y - a.y) : 0);
+    const p = 0.92 * fin * fout * fspeed * (1 + swell) + 0.04 * wobble(cum[i] / 25, seed ^ 0x6a09e667);
     samples[i].p = clamp(p, 0.05, 1);
   }
 }

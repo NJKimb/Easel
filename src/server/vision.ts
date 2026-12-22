@@ -1,15 +1,19 @@
-// What the model sees. Three views, all with rulers on the edges labelled in canvas
+// What the model sees of its canvas. All views have rulers on the edges labelled in canvas
 // coordinates, so the model can read positions straight off the image:
 //
 //   look        - the whole canvas at 1:1 (an image pixel IS a canvas pixel)
 //   closer      - a region, magnified
 //   glimpse     - a small view of what the last action touched
 //   preview     - planned strokes drawn as a ghost on a copy of the canvas
+//
+// look and closer can also be taken through a mirror, squinting, or as values (seeing.ts).
+// The views of the reference and the side-by-side are in compare.ts, with the same rulers.
 
 import { createCanvas, type Canvas } from "@napi-rs/canvas";
 import { drawLabel, GLYPH_H, textWidth } from "../shared/digits.js";
-import { ctxOf, surface, type Ctx2D } from "../shared/raster.js";
-import { unionRect, type LayerName, type Rect, type Sample, type StrokeStyle } from "../shared/types.js";
+import { ctxOf, surface, type Ctx2D, type Surface } from "../shared/raster.js";
+import { describeTones, lookThrough, type Way } from "./seeing.js";
+import { LAYERS, unionRect, type LayerName, type Rect, type Sample, type StrokeStyle } from "../shared/types.js";
 import type { Studio } from "./studio.js";
 
 export type ImageFormat = "png" | "webp" | "jpeg";
@@ -22,28 +26,53 @@ export interface VisionImage {
   height: number;
 }
 
-export interface RegionView {
-  image: VisionImage;
+/** The part of the canvas an image shows, at how many image pixels per canvas pixel, and whether it is flipped left-right. */
+export interface Frame {
   region: Rect;
   zoom: number;
+  mirrored?: boolean;
+}
+
+export interface RegionView extends Frame {
+  image: VisionImage;
+  /** how the tones are spread, in words, when looking at values */
+  tones?: string;
+}
+
+/** Other than a plain look: guide lines, and a way of looking. */
+export interface LookOptions {
+  grid?: boolean;
+  through?: Way;
 }
 
 const LABEL_SCALE = 2;
 const TICK_STEPS = [2, 4, 8, 16, 32, 64, 128, 256, 512];
 
-export async function look(studio: Studio, opts: { grid?: boolean; layers?: LayerName[] }, format: ImageFormat): Promise<VisionImage> {
-  const view = studio.view(opts.layers);
-  const ctx = ctxOf(surface(view));
+export async function look(studio: Studio, opts: LookOptions & { layers?: LayerName[] }, format: ImageFormat): Promise<RegionView> {
   const region = { x: 0, y: 0, w: studio.width, h: studio.height };
-  if (opts.grid) drawGrid(ctx, region, 1, 128);
-  drawRulers(ctx, studio.width, studio.height, region, 1);
-  return encode(view, format);
+  return renderRegion(studio.view(opts.layers), region, 1, format, false, opts, () => canvasTones(studio, region, opts.layers));
 }
 
-export async function closer(studio: Studio, want: Rect, format: ImageFormat, maxEdge = 768): Promise<RegionView> {
+export async function closer(studio: Studio, want: Rect, format: ImageFormat, opts: LookOptions = {}, maxEdge = 768): Promise<RegionView> {
   const region = fitRegion(want, studio.width, studio.height, 48);
   const zoom = Math.min(8, maxEdge / region.w, maxEdge / region.h);
-  return renderRegion(studio.view(), region, zoom, format, zoom >= 3);
+  return renderRegion(studio.view(), region, zoom, format, zoom >= 3, opts, () => canvasTones(studio, region));
+}
+
+/** How the tones of part of the canvas are spread, in words. */
+export function canvasTones(studio: Studio, region: Rect, layers?: LayerName[]): string {
+  const px = ctxOf(surface(studio.view(layers))).getImageData(region.x, region.y, region.w, region.h);
+  return describeTones(px, region, marksIn(studio, region, layers));
+}
+
+/** Which pixels of a region have marks on them (1) and which are bare paper (0). The faintest traces don't count. */
+export function marksIn(studio: Studio, region: Rect, layers: readonly LayerName[] = LAYERS): Uint8Array {
+  const mask = new Uint8Array(region.w * region.h);
+  for (const l of layers) {
+    const d = studio.ctx(l).getImageData(region.x, region.y, region.w, region.h).data;
+    for (let i = 0; i < mask.length; i++) if (d[i * 4 + 3]! > 48) mask[i] = 1;
+  }
+  return mask;
 }
 
 export async function glimpse(studio: Studio, touched: Rect, format: ImageFormat): Promise<RegionView> {
@@ -71,11 +100,14 @@ export async function preview(
   let touched: Rect | null = null;
   for (const s of strokes) {
     // a hard pen of the same width and the same kind of ends shows exactly where the stroke would go
-    const style: StrokeStyle = { ...s.style, brush: s.style.brush === "flat" ? "flat" : "ink", color: GHOST, opacity: 0.9, layer: "paint" };
-    touched = unionRect(touched, studio.raster.renderStroke([ctxOf(surface(ghost))], surface(wet), style, s.samples));
+    const { brush } = s.style;
+    const style: StrokeStyle = { ...s.style, brush: brush === "flat" || brush === "spatter" ? brush : "ink", color: GHOST, opacity: 0.9, layer: "paint", blend: undefined };
+    touched = unionRect(touched, studio.raster.renderStroke([ctxOf(surface(ghost))], surface(wet), style, s.samples, undefined, studio.stencilMask(style.stencil)));
   }
   if (!touched) return null;
   const ctx = ctxOf(surface(base));
+  const mask = studio.stencilMask(strokes[0]?.style.stencil);
+  if (mask) ctx.drawImage(maskingFilm(mask), 0, 0);
   ctx.globalAlpha = 0.85;
   ctx.drawImage(ghost, 0, 0);
   ctx.globalAlpha = 1;
@@ -93,7 +125,26 @@ export async function preview(
   return { ...(await renderRegion(base, region, zoom, format, false)), touched };
 }
 
-async function renderRegion(source: Canvas, region: Rect, zoom: number, format: ImageFormat, crisp: boolean): Promise<RegionView> {
+/** What a mask covers, as a gray film: everywhere the strokes will not land. */
+function maskingFilm(mask: Surface): Canvas {
+  const film = createCanvas(mask.width, mask.height);
+  const ctx = ctxOf(surface(film));
+  ctx.fillStyle = "rgba(96, 104, 120, 0.45)";
+  ctx.fillRect(0, 0, mask.width, mask.height);
+  ctx.globalCompositeOperation = "destination-out";
+  ctx.drawImage(mask, 0, 0);
+  return film;
+}
+
+async function renderRegion(
+  source: Canvas,
+  region: Rect,
+  zoom: number,
+  format: ImageFormat,
+  crisp: boolean,
+  opts: LookOptions = {},
+  tones?: () => string,
+): Promise<RegionView> {
   const w = Math.max(1, Math.round(region.w * zoom));
   const h = Math.max(1, Math.round(region.h * zoom));
   const out = createCanvas(w, h);
@@ -101,8 +152,39 @@ async function renderRegion(source: Canvas, region: Rect, zoom: number, format: 
   ctx.imageSmoothingEnabled = !crisp;
   ctx.drawImage(source, region.x, region.y, region.w, region.h, 0, 0, w, h);
   ctx.imageSmoothingEnabled = true;
-  drawRulers(ctx, w, h, region, zoom);
-  return { image: await encode(out, format), region, zoom };
+  if (opts.through) filterCanvas(ctx, { x: 0, y: 0, w, h }, opts.through);
+  const view = finishView(out, { region, zoom, mirrored: opts.through === "mirror" }, opts.grid);
+  return {
+    image: await encode(view, format),
+    region,
+    zoom,
+    ...(opts.through === "mirror" ? { mirrored: true } : {}),
+    ...(opts.through === "values" && tones ? { tones: tones() } : {}),
+  };
+}
+
+/** Squint at part of an image, or turn it into values, in place. */
+export function filterCanvas(ctx: Ctx2D, area: Rect, through: Way | undefined): void {
+  if ((through !== "squint" && through !== "values") || area.w < 1 || area.h < 1) return;
+  const px = ctx.getImageData(area.x, area.y, area.w, area.h);
+  lookThrough(px, through);
+  ctx.putImageData(px, area.x, area.y);
+}
+
+/** The last steps of every view: flip it if it is seen in the mirror, then add the grid and the rulers. */
+export function finishView(canvas: Canvas, frame: Frame, grid = false): Canvas {
+  let out = canvas;
+  if (frame.mirrored) {
+    out = createCanvas(canvas.width, canvas.height);
+    const flip = out.getContext("2d");
+    flip.setTransform(-1, 0, 0, 1, canvas.width, 0);
+    flip.drawImage(canvas, 0, 0);
+    flip.setTransform(1, 0, 0, 1, 0, 0);
+  }
+  const ctx = ctxOf(surface(out));
+  if (grid) drawGrid(ctx, out.width, out.height, frame);
+  drawRulers(ctx, out.width, out.height, frame);
+  return out;
 }
 
 /** Clamp a requested region to the canvas, growing it to at least `min` px a side around its center. */
@@ -120,15 +202,23 @@ export function fitRegion(r: Rect, width: number, height: number, min: number): 
   return { x, y, w: Math.round(w), h: Math.round(h) };
 }
 
-/**
- * Ticks along all four edges and numbers along the top and left. `region` is the part of
- * the canvas the image shows and `zoom` the image pixels per canvas pixel.
- */
-function drawRulers(ctx: Ctx2D, imgW: number, imgH: number, region: Rect, zoom: number): void {
+/** The spacing of the small ticks and of the numbered ones, in canvas px. */
+function rulerSteps(zoom: number): { tick: number; label: number } {
   const tick = TICK_STEPS.find((s) => s * zoom >= 24) ?? 512;
-  const labelEvery = tick * 4;
-  const toX = (cx: number) => (cx - region.x) * zoom;
-  const toY = (cy: number) => (cy - region.y) * zoom;
+  return { tick, label: tick * 4 };
+}
+
+/** The image column or row (its middle) where a canvas coordinate falls. In the mirror, x runs from right to left. */
+const columnOf = (f: Frame, cx: number) => (f.mirrored ? Math.round((f.region.x + f.region.w - cx) * f.zoom) - 0.5 : Math.round((cx - f.region.x) * f.zoom) + 0.5);
+const rowOf = (f: Frame, cy: number) => Math.round((cy - f.region.y) * f.zoom) + 0.5;
+
+/**
+ * Ticks along all four edges and numbers along the top and left. The numbers are always
+ * true canvas coordinates, also when the view is mirrored.
+ */
+function drawRulers(ctx: Ctx2D, imgW: number, imgH: number, frame: Frame): void {
+  const { region } = frame;
+  const { tick, label: labelEvery } = rulerSteps(frame.zoom);
 
   ctx.save();
   ctx.globalAlpha = 1;
@@ -150,7 +240,7 @@ function drawRulers(ctx: Ctx2D, imgW: number, imgH: number, region: Rect, zoom: 
 
   const firstX = Math.ceil(region.x / tick) * tick;
   for (let cx = firstX; cx <= region.x + region.w; cx += tick) {
-    const x = Math.round(toX(cx)) + 0.5;
+    const x = columnOf(frame, cx);
     const major = cx % labelEvery === 0;
     const len = major ? 10 : 5;
     line(x, 0, x, len);
@@ -164,7 +254,7 @@ function drawRulers(ctx: Ctx2D, imgW: number, imgH: number, region: Rect, zoom: 
   }
   const firstY = Math.ceil(region.y / tick) * tick;
   for (let cy = firstY; cy <= region.y + region.h; cy += tick) {
-    const y = Math.round(toY(cy)) + 0.5;
+    const y = rowOf(frame, cy);
     const major = cy % labelEvery === 0;
     const len = major ? 10 : 5;
     line(0, y, len, y);
@@ -176,26 +266,25 @@ function drawRulers(ctx: Ctx2D, imgW: number, imgH: number, region: Rect, zoom: 
   ctx.restore();
 }
 
-function drawGrid(ctx: Ctx2D, region: Rect, zoom: number, step: number): void {
+/** Faint guide lines at the numbered ruler marks. */
+function drawGrid(ctx: Ctx2D, imgW: number, imgH: number, frame: Frame): void {
+  const { region } = frame;
+  const step = rulerSteps(frame.zoom).label;
   ctx.save();
   ctx.setLineDash([4, 6]);
   ctx.strokeStyle = "rgba(214, 40, 120, 0.38)";
   ctx.lineWidth = 1;
-  for (let cx = Math.ceil(region.x / step) * step; cx < region.x + region.w; cx += step) {
-    if (cx === 0) continue;
-    const x = Math.round((cx - region.x) * zoom) + 0.5;
+  const line = (x0: number, y0: number, x1: number, y1: number) => {
     ctx.beginPath();
-    ctx.moveTo(x, 0);
-    ctx.lineTo(x, region.h * zoom);
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
     ctx.stroke();
+  };
+  for (let cx = Math.floor(region.x / step) * step + step; cx < region.x + region.w; cx += step) {
+    line(columnOf(frame, cx), 0, columnOf(frame, cx), imgH);
   }
-  for (let cy = Math.ceil(region.y / step) * step; cy < region.y + region.h; cy += step) {
-    if (cy === 0) continue;
-    const y = Math.round((cy - region.y) * zoom) + 0.5;
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(region.w * zoom, y);
-    ctx.stroke();
+  for (let cy = Math.floor(region.y / step) * step + step; cy < region.y + region.h; cy += step) {
+    line(0, rowOf(frame, cy), imgW, rowOf(frame, cy));
   }
   ctx.restore();
 }
@@ -216,8 +305,20 @@ export async function encode(canvas: Canvas, format: ImageFormat): Promise<Visio
   return { data: buf.toString("base64"), mediaType, width: canvas.width, height: canvas.height };
 }
 
-export function describeRegion(v: RegionView): string {
+export function describeRegion(v: Frame): string {
   const r = v.region;
-  const z = v.zoom >= 10 ? v.zoom.toFixed(0) : v.zoom.toFixed(2).replace(/\.?0+$/, "");
-  return `x ${r.x}–${r.x + r.w}, y ${r.y}–${r.y + r.h} at ${z}x`;
+  return `x ${r.x}–${r.x + r.w}, y ${r.y}–${r.y + r.h} at ${short(v.zoom)}x`;
 }
+
+/** How to turn a position in an image into canvas coordinates, for models that go by pixels. */
+export function describeFrame(f: Frame): string {
+  const { x, y, w } = f.region;
+  const z = short(f.zoom);
+  const down = f.zoom === 1 ? (y ? `${y} + image_y` : "image_y") : `${y} + image_y / ${z}`;
+  if (f.mirrored) {
+    return `It is flipped left-right, as in a mirror: x runs from right to left. The ruler numbers are still true canvas coordinates; canvas x = ${x + w} − image_x${f.zoom === 1 ? "" : ` / ${z}`}, canvas y = ${down}.`;
+  }
+  return `Canvas x = ${f.zoom === 1 ? (x ? `${x} + image_x` : "image_x") : `${x} + image_x / ${z}`}, canvas y = ${down}. Ruler numbers are canvas coordinates.`;
+}
+
+const short = (z: number) => (z >= 10 ? z.toFixed(0) : z.toFixed(2).replace(/\.?0+$/, ""));

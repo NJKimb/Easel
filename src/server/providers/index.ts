@@ -3,6 +3,7 @@
 
 import type { RunnerChoices } from "../../shared/protocol.js";
 import { ClaudeProvider } from "./claude.js";
+import { ClaudeCodeProvider } from "./claude-code.js";
 import { CodexCliProvider } from "./codex-cli.js";
 import { CodexProvider } from "./codex.js";
 import { pickEffort, type Provider } from "./common.js";
@@ -11,6 +12,7 @@ import { AntigravityProvider, GeminiCliProvider } from "./google-cli.js";
 import { OllamaProvider, type OllamaOptions } from "./ollama.js";
 
 export { CLAUDE_EFFORTS, CLAUDE_MODELS } from "./claude.js";
+export { CLAUDE_CODE_EFFORTS, CLAUDE_CODE_PREFIX } from "./claude-code.js";
 export { CODEX_CLI_EFFORTS, CODEX_CLI_PREFIX } from "./codex-cli.js";
 export { CODEX_EFFORTS, CODEX_PREFIX } from "./codex.js";
 export type { AgentSession, Provider, ProviderSession, ToolEndpoint, TurnSession } from "./common.js";
@@ -33,6 +35,7 @@ export class Providers {
     // in the order the start form lists them
     this.list = [
       new ClaudeProvider(),
+      new ClaudeCodeProvider(),
       new CodexCliProvider(),
       new CodexProvider(),
       new AntigravityProvider(),
@@ -74,9 +77,14 @@ export class Providers {
     return { model: norm.model, effort: this.resolveEffort(norm.model, norm.effort, fallbackEffort) };
   }
 
-  /** Ask the providers that discover models what is available now. */
-  async refresh(): Promise<void> {
-    await Promise.all(this.list.map((p) => p.refresh?.()));
+  /** Ask the providers that discover models what is available now. `heard` is called after each answer. */
+  async refresh(heard?: () => void): Promise<void> {
+    await Promise.all(
+      this.list.map(async (p) => {
+        await p.refresh?.();
+        heard?.();
+      }),
+    );
   }
 
   /** What the viewer's start form offers. */

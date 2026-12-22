@@ -1,8 +1,9 @@
 // Brush presets. Each brush is a recipe for stamping dabs along the pen's path.
 
+import type { Medium } from "./pigment.js";
 import { BRUSHES, type BlendMode, type BrushName, type StrokeTarget } from "./types.js";
 
-export type BrushTip = "round" | "flat" | "bristle" | "charcoal" | "rake" | "smudge";
+export type BrushTip = "round" | "flat" | "soft" | "stick" | "wash" | "rake" | "spatter" | "smudge";
 
 export interface BrushPreset {
   name: BrushName;
@@ -21,12 +22,16 @@ export interface BrushPreset {
   sizeFromPressure: number;
   /** how much pressure changes dab coverage */
   alphaFromPressure: number;
-  /** paper-grain texture strength, 0..1 */
+  /** paper-grain texture strength, 0..1, bitten out of a stamped stroke (a medium has its own way with the paper) */
   grain: number;
   /** how the dried stroke combines with its layer */
   composite: BlendMode;
   /** dab stamp shape (defaults to "round") */
   tip?: BrushTip;
+  /** lays its pigment into a film that is developed this way, instead of stamping the canvas (see pigment.ts) */
+  medium?: Medium;
+  /** how uneven the side of a stick is, 0..1 */
+  uneven?: number;
   /** a wide tip guided without hand tremor, which would tilt its straight edges */
   steady?: boolean;
 }
@@ -39,12 +44,15 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
     defaultSize: 3,
     defaultOpacity: 0.85,
     defaultLayer: "sketch",
-    spacing: 0.18,
-    hardness: 0.85,
+    spacing: 0.12,
+    hardness: 0.6,
     sizeFromPressure: 0.35,
     alphaFromPressure: 0.65,
-    grain: 0.55,
+    grain: 0,
     composite: "source-over",
+    tip: "stick",
+    medium: { kind: "dry", fill: 1.75, soft: 1.5, dust: 0.45 },
+    uneven: 0.25,
   },
   ink: {
     name: "ink",
@@ -77,7 +85,7 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
   brush: {
     name: "brush",
     brief: "soft round paint brush with feathered edges for skies, form modeling, and painterly blending.",
-    blurb: "soft round paint brush; feathered edges, builds up color. For painting, skies, blending.",
+    blurb: "soft round paint brush; feathered edges, covers what is under it, builds up color. For painting, skies, modeling form.",
     defaultSize: 26,
     defaultOpacity: 0.8,
     defaultLayer: "paint",
@@ -85,9 +93,10 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
     hardness: 0.3,
     sizeFromPressure: 0.5,
     alphaFromPressure: 0.45,
-    grain: 0.18,
+    grain: 0,
     composite: "source-over",
-    tip: "round",
+    tip: "soft",
+    medium: { kind: "paint", bite: 0.12 },
   },
   flat: {
     name: "flat",
@@ -107,6 +116,37 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
     tip: "flat",
     steady: true,
   },
+  watercolor: {
+    name: "watercolor",
+    brief: "transparent washes with a darker rim and settling pigment; each wash deepens the ones under it. For glazes, skies, water, petals and soft shadows on light color.",
+    blurb: "transparent watercolor; dries with a darker rim and fine granulation, and pressure makes it richer. One stroke is one even wash, however often it crosses itself, so zigzag to cover an area; another stroke over it glazes darker. It can't lighten paint on its own layer.",
+    defaultSize: 40,
+    defaultOpacity: 0.8,
+    defaultLayer: "paint",
+    spacing: 0.07,
+    hardness: 0.4,
+    sizeFromPressure: 0.4,
+    alphaFromPressure: 0,
+    grain: 0,
+    composite: "multiply",
+    tip: "wash",
+    medium: { kind: "wash", body: 0.5, rim: 0.75, granulate: 0.35 },
+  },
+  spatter: {
+    name: "spatter",
+    brief: "flicks fine droplets off a loaded brush, for stars, snow, spray, sparks, gravel and loose foliage.",
+    blurb: "droplets flicked off a loaded brush, at most 120 a stroke, scattered across size px around the path; press harder for more and bigger drops. The brush runs dry along the way (after about 400 px at size 80, 800 px at size 200), so cover a wide area with several strokes. For stars, snow, spray, sand, foliage.",
+    defaultSize: 80,
+    defaultOpacity: 0.95,
+    defaultLayer: "paint",
+    spacing: 0.022,
+    hardness: 1,
+    sizeFromPressure: 0,
+    alphaFromPressure: 0,
+    grain: 0,
+    composite: "source-over",
+    tip: "spatter",
+  },
   charcoal: {
     name: "charcoal",
     brief: "rich, toothy grain that darkens with pressure for tonal shading and textured drawing.",
@@ -114,28 +154,32 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
     defaultSize: 10,
     defaultOpacity: 0.85,
     defaultLayer: "paint",
-    spacing: 0.14,
-    hardness: 0.65,
-    sizeFromPressure: 0.45,
-    alphaFromPressure: 0.7,
-    grain: 0.78,
+    spacing: 0.1,
+    hardness: 0.6,
+    sizeFromPressure: 0.35,
+    alphaFromPressure: 0.75,
+    grain: 0,
     composite: "source-over",
-    tip: "charcoal",
+    tip: "stick",
+    medium: { kind: "dry", fill: 1.5, soft: 0.75, dust: 0.22 },
+    uneven: 0.6,
   },
   pastel: {
     name: "pastel",
-    brief: "soft dry chalk/bristle stroke for foliage, clouds, fur, and atmospheric texture.",
-    blurb: "soft dry pastel/chalk; broken textured stroke for foliage, clouds, fur, and atmospheric highlights.",
+    brief: "soft dry chalk that catches the paper's grain, for foliage, clouds, fur, and atmospheric texture. Scribble back and forth or dab for clumps such as bushes and clouds; a single stroke stays a streak.",
+    blurb: "soft dry chalk; catches the paper's grain, fuller with pressure. For foliage, clouds, fur, and atmospheric highlights.",
     defaultSize: 18,
     defaultOpacity: 0.75,
     defaultLayer: "paint",
-    spacing: 0.14,
+    spacing: 0.1,
     hardness: 0.5,
-    sizeFromPressure: 0.35,
-    alphaFromPressure: 0.55,
-    grain: 0.45,
+    sizeFromPressure: 0.15,
+    alphaFromPressure: 0.5,
+    grain: 0,
     composite: "source-over",
-    tip: "bristle",
+    tip: "stick",
+    medium: { kind: "dry", fill: 1.9, soft: 1.5, dust: 0.4 },
+    uneven: 0.5,
   },
   rake: {
     name: "rake",
@@ -144,33 +188,35 @@ export const BRUSH_PRESETS: Record<BrushName, BrushPreset> = {
     defaultSize: 16,
     defaultOpacity: 0.8,
     defaultLayer: "paint",
-    spacing: 0.15,
-    hardness: 0.7,
+    spacing: 0.05,
+    hardness: 0.3,
     sizeFromPressure: 0.4,
     alphaFromPressure: 0.4,
-    grain: 0.2,
+    grain: 0,
     composite: "source-over",
     tip: "rake",
+    medium: { kind: "paint", bite: 0.2 },
   },
   smudge: {
     name: "smudge",
     brief: "blends and softens existing paint along the stroke path without adding new color.",
     blurb: "blends and softens existing paint along the stroke path without adding new color.",
     defaultSize: 24,
-    defaultOpacity: 0.65,
+    defaultOpacity: 0.9,
     defaultLayer: "paint",
-    spacing: 0.12,
+    spacing: 0.08,
     hardness: 0.25,
     sizeFromPressure: 0.25,
-    alphaFromPressure: 0.35,
+    alphaFromPressure: 0,
     grain: 0,
     composite: "source-over",
     tip: "smudge",
+    medium: { kind: "smear" },
   },
   eraser: {
     name: "eraser",
-    brief: "removes marks.",
-    blurb: "removes marks. Erases every layer unless you name one.",
+    brief: "removes marks; at low opacity it only lifts some color, for soft lights.",
+    blurb: "removes marks, or lifts some of the color at low opacity. Erases every layer unless you name one.",
     defaultSize: 18,
     defaultOpacity: 1,
     defaultLayer: "all",
@@ -197,17 +243,29 @@ export const MIN_SIZE = 1;
 export const MAX_SIZE = 240;
 
 /** Dab radius for a pressure value. */
-export function dabRadius(preset: BrushPreset, size: number, p: number): number {
+export function dabRadius(preset: Pick<BrushPreset, "sizeFromPressure">, size: number, p: number): number {
   const k = 1 - preset.sizeFromPressure + preset.sizeFromPressure * p;
   return Math.max(0.35, (size / 2) * k);
 }
 
+/** The color that stands for a stroke in the log: its own, or eraser pink. */
+export const inkColor = (style: { brush: BrushName; color: string }): string => (style.brush === "eraser" ? "#f3b7c3" : style.color);
+
+/** The coverage a full pass aims for at this pressure, 0..1. */
+const passCoverage = (preset: Pick<BrushPreset, "alphaFromPressure">, p: number): number => Math.min(1, Math.max(0.02, 1 - preset.alphaFromPressure + preset.alphaFromPressure * p));
+
 /**
  * Per-dab coverage. Dabs overlap about 1/spacing times, so a dab's alpha is chosen so the
- * overlapped total lands near the target coverage for this pressure.
+ * overlapped total lands near the target coverage for this pressure. `share` is the part of a
+ * full pass this dab stands for.
  */
-export function dabAlpha(preset: BrushPreset, p: number): number {
-  const target = Math.min(1, Math.max(0.02, 1 - preset.alphaFromPressure + preset.alphaFromPressure * p));
+export function dabAlpha(preset: Pick<BrushPreset, "alphaFromPressure" | "spacing">, p: number, share = preset.spacing): number {
+  const target = passCoverage(preset, p);
   if (target >= 0.999) return 1;
-  return 1 - Math.pow(1 - target, preset.spacing);
+  return 1 - Math.pow(1 - target, share);
+}
+
+/** The same as optical depth, which simply adds up where dabs overlap: what a full pass lays down. */
+export function dabDepth(preset: BrushPreset, p: number): number {
+  return -Math.log(1 - Math.min(0.985, passCoverage(preset, p)));
 }

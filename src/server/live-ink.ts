@@ -7,10 +7,11 @@
 // ink queued and only draws what is left. If the turn fails (refusal, error, abort), the
 // strokes are taken back.
 
+import { inkColor } from "../shared/brushes.js";
 import type { PenDriver, QueuedStroke } from "./pen.js";
 import type { Studio } from "./studio.js";
 import type { LiveInkClaim } from "./tools.js";
-import { drawNote, planGesture, resolveStyle, strokeSchema, strokeSeed, type DrawInput } from "./validate.js";
+import { drawNote, insideSchema, pairs, planGesture, resolveStyle, strokeSchema, strokeSeed, type DrawInput } from "./validate.js";
 
 interface Pending extends LiveInkClaim {
   noted: boolean;
@@ -74,6 +75,12 @@ export class LiveInk {
     return c;
   }
 
+  /** How many of a call's strokes are on the paper already, so they aren't counted twice. */
+  landed(callId: string): number {
+    const ids = new Set(this.claims.get(callId)?.queued.map((q) => q.id));
+    return ids.size ? this.studio.marks.filter((m) => ids.has(m.id)).length : 0;
+  }
+
   /** Take back every stroke nobody claimed (the turn failed). Returns how many. */
   async rollback(): Promise<number> {
     const all = [...this.claims.values()];
@@ -87,48 +94,63 @@ export class LiveInk {
     return queued.length;
   }
 
+  /** Leave the rest of a call to the draw tool, and whatever comes after it too: that may build on it. */
+  private leave(cur: { live: boolean }): void {
+    cur.live = false;
+    this.sawOtherTool = true;
+  }
+
   private queueUpTo(cur: { id: string; live: boolean }, input: Partial<DrawInput>, upTo: number): void {
     if (this.studio.epoch !== this.epoch) return;
     if (!input.tool) {
       // the brush fields come after the strokes: wait for the finished call instead
-      cur.live = false;
+      this.leave(cur);
       return;
     }
     let claim = this.claims.get(cur.id);
     if (!claim) {
       const r = resolveStyle({ ...input, tool: input.tool });
       if (!r.ok) {
-        cur.live = false;
+        this.leave(cur);
         return;
       }
-      if (this.studio.marks.length + (input.strokes?.length ?? 0) > this.studio.limits.maxMarks) {
-        cur.live = false;
+      const drying = [...this.claims].reduce((n, [id, c]) => n + c.queued.length - this.landed(id), 0);
+      if (this.studio.marks.length + drying + (input.strokes?.length ?? 0) > this.studio.limits.maxMarks) {
+        this.leave(cur);
         return;
       }
-      claim = { style: r.style, inputs: [], queued: [], noted: false };
+      const inside = insideSchema.optional().safeParse(input.inside);
+      if (!inside.success) {
+        this.leave(cur);
+        return;
+      }
+      // the mask is cut on the pen's own queue: after the ink before it has dried, before the first stroke
+      const mask = inside.data && this.pen.cutMask(pairs(inside.data), r.style.layer);
+      mask?.catch(() => undefined);
+      claim = { style: r.style, inputs: [], queued: [], noted: false, ...(mask ? { inside: JSON.stringify(inside.data), mask } : {}) };
       this.claims.set(cur.id, claim);
     }
     const st = this.studio;
     for (let i = claim.inputs.length; i < upTo; i++) {
       const parsed = strokeSchema.safeParse(input.strokes![i]);
       if (!parsed.success) {
-        cur.live = false;
+        this.leave(cur);
         return;
       }
       const raw = parsed.data;
       const id = st.allocId();
       const seed = strokeSeed(id);
-      const p = planGesture(raw, i, st.width, st.height, seed, claim.style.brush);
+      const p = planGesture(raw, i, st.width, st.height, seed, claim.style);
       if (!p.ok) {
-        cur.live = false; // the draw tool will report the problem
+        this.leave(cur); // the draw tool will report the problem
         return;
       }
       if (!claim.noted) {
         claim.noted = true;
         st.setStatus({ state: "drawing" });
-        st.addFeed("note", drawNote(typeof input.note === "string" ? input.note : undefined, claim.style, "live"));
+        st.addFeed("note", drawNote(typeof input.note === "string" ? input.note : undefined, claim.style, "live"), undefined, inkColor(claim.style));
       }
-      const q: QueuedStroke = this.pen.stroke({ ...claim.style, seed }, p.samples, id);
+      const q: QueuedStroke = this.pen.stroke({ ...claim.style, seed }, p.samples, id, claim.mask);
       q.done.catch(() => undefined);
       claim.inputs.push(JSON.stringify(raw));
       claim.queued.push(q);

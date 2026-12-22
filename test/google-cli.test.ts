@@ -94,7 +94,7 @@ Available models:
     expect(
       parseCliStreamLine('{"type":"result","stats":{"input_tokens":100,"output_tokens":40,"cached_tokens":10}}'),
     ).toEqual({
-      usage: { input: 100, output: 40, cacheRead: 10 },
+      usage: { input: 90, output: 40, cacheRead: 10 }, // Google counts cached tokens as input too
     });
     expect(
       parseCliStreamLine('{"event":"result","result":{"usage":{"prompt_tokens":150,"completion_tokens":45}}}'),
@@ -185,7 +185,7 @@ describe("Streamable HTTP MCP endpoint", () => {
     const authHeaders = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      authorization: `Bearer ${handler.token}`,
+      authorization: `Bearer ${handler.token()}`,
     };
 
     // Initialize MCP session
@@ -270,6 +270,23 @@ describe("Streamable HTTP MCP endpoint", () => {
     expect(drawJson.result.isError).toBeFalsy();
     expect(studio.marks).toHaveLength(1);
     expect(studio.sampleColor(110, 100)).toMatch(/^#d[0-9a-f]{5}$/);
+
+    // the next drawing: this token was only good for the last one, on an open connection or a new one
+    studio.reset({ width: 300, height: 200, paper: "#fbf8f1" });
+    const post = (headers: Record<string, string>, method: string, params: object) =>
+      fetch(url, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 5, method, params }) });
+    const hello = { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "test-client", version: "1.0.0" } };
+    const drawCall = { name: "draw", arguments: { tool: "ink", strokes: [{ points: [[20, 100], [200, 100]] }] } };
+    const again = await post(authHeaders, "initialize", hello);
+    for (const id of [sessionId!, again.headers.get("mcp-session-id")!]) {
+      const late = await post({ ...authHeaders, "mcp-session-id": id }, "tools/call", drawCall);
+      expect(await late.text()).toContain("This drawing is over");
+    }
+    expect(studio.marks).toHaveLength(0);
+    const fresh = await post({ ...authHeaders, authorization: `Bearer ${handler.token()}` }, "initialize", hello);
+    expect(fresh.status).toBe(200);
+    // and nobody can make a token for another sheet out of theirs
+    expect((await post({ ...authHeaders, authorization: `Bearer ${handler.token().replace(/^\d+/, "99")}` }, "initialize", hello)).status).toBe(401);
   });
 
   it("keeps runner status in thinking after look/draw and restores it across pause/resume", async () => {

@@ -14,6 +14,9 @@
     "dev": "npm run build:viewer && tsx src/server/index.ts serve --open",
     "serve": "npm run build:viewer && tsx src/server/index.ts serve",
     "mcp": "tsx src/server/index.ts mcp",
+    "draw": "tsx src/server/index.ts draw",
+    "sessions": "tsx src/server/index.ts sessions",
+    "timelapse": "tsx src/server/index.ts timelapse",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"
   },

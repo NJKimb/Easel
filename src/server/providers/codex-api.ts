@@ -307,6 +307,9 @@ export function parseRetryAfterMs(header: string | null): number | undefined {
   return undefined;
 }
 
+/** Whether a failure the stream reports may go away by asking again. One without a code is a hiccup on their side. */
+const mayPass = (code: string) => !code || /rate_limit|server_error|overloaded|timeout|unavailable/i.test(code);
+
 interface ResponsesApiResponse {
   status?: string;
   incomplete_details?: { reason?: string } | null;
@@ -373,7 +376,7 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
       }
       throw new ProviderError(`OpenAI returned HTTP 429: ${msg}`, true, parseRetryAfterMs(res.headers.get("retry-after")));
     }
-    if (res.status >= 500) {
+    if (res.status >= 500 || res.status === 408 || res.status === 409) {
       throw new ProviderError(`OpenAI returned HTTP ${res.status}: ${msg}`, true, parseRetryAfterMs(res.headers.get("retry-after")));
     }
     throw new ProviderError(`OpenAI returned HTTP ${res.status}: ${msg}`, false);
@@ -516,8 +519,7 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
       const errObj = isRecord(ev.error) ? ev.error : ev;
       const msg = typeof errObj.message === "string" ? errObj.message : "stream error";
       const code = typeof errObj.code === "string" ? errObj.code : "";
-      const retryable = /rate_limit|server_error|overloaded|timeout/i.test(code);
-      throw new ProviderError(`OpenAI: ${msg}`, retryable);
+      throw new ProviderError(`OpenAI: ${msg}`, mayPass(code));
     }
   };
 
@@ -535,7 +537,7 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
   if (terminalEvent === "response.failed") {
     const code = resp?.error?.code ?? "";
     const msg = resp?.error?.message ?? "response failed";
-    throw new ProviderError(`OpenAI: ${msg}`, /rate_limit|server_error|overloaded|timeout/i.test(code));
+    throw new ProviderError(`OpenAI: ${msg}`, mayPass(code));
   }
 
   const rawInput = resp?.usage?.input_tokens ?? 0;
@@ -554,6 +556,9 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
     explanation = refusalText.trim();
   } else if (resp?.status === "incomplete" && resp.incomplete_details?.reason === "max_output_tokens") {
     stopReason = "max_tokens";
+  } else if (resp?.status === "incomplete" && resp.incomplete_details?.reason === "content_filter") {
+    stopReason = "refusal";
+    explanation = "OpenAI's content filter stopped the reply";
   } else if (hasToolCalls) {
     stopReason = "tool_use";
   } else {

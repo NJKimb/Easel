@@ -129,9 +129,9 @@ export interface Provider {
   normalize?(model: string, effort?: string): { model: string; effort?: string };
   /** Effort levels for a specific model, when they differ from the provider's list. */
   effortsFor?(model: string): readonly string[] | undefined;
-  /** Look for newly available models. Cheap; called whenever a viewer connects. */
+  /** Look for newly available models. Called whenever a viewer connects; a Lookout keeps it from piling up. */
   refresh?(): Promise<void>;
-  /** How the viewer's start form should present this provider. */
+  /** How the viewer's start form should present this provider. Until it has looked, it gives no setup hint. */
   info(): ProviderInfo;
   /** The models the viewer offers. `defaultModel` is listed even if discovery did not find it. */
   models(defaultModel: string): ModelChoice[];
@@ -151,6 +151,41 @@ export class ProviderError extends Error {
   }
 }
 
+/** How long after a look at a backend there is no point in looking again. */
+const JUST_LOOKED_MS = 5000;
+
+/**
+ * Looks for a provider's models without making anyone wait: finding out can take seconds (CLIs
+ * have to start), so it happens in the background, one look at a time. Until the first one is
+ * over, `done` is false and what the provider says about itself is only an assumption.
+ */
+export class Lookout {
+  done = false;
+  private looking: Promise<void> | null = null;
+  private lookedAt = 0;
+
+  constructor(private readonly look: () => Promise<void>) {}
+
+  /** Look again, unless a look is under way or has only just finished. */
+  refresh(): Promise<void> {
+    if (this.looking) return this.looking;
+    if (this.done && Date.now() - this.lookedAt < JUST_LOOKED_MS) return Promise.resolve();
+    this.looking = this.look()
+      .catch((err: unknown) => console.error("[easel] looking for models failed:", err))
+      .then(() => {
+        this.done = true;
+        this.lookedAt = Date.now();
+        this.looking = null;
+      });
+    return this.looking;
+  }
+
+  /** Wait for the first look, so a drawing started right away still gets settings its model takes. */
+  ready(): Promise<void> {
+    return this.done ? Promise.resolve() : this.refresh();
+  }
+}
+
 /** The tool definitions in a neutral shape (name, description, JSON Schema) for providers to wrap. */
 export function toolSpecs(): { name: string; description: string; parameters: Record<string, unknown> }[] {
   return TOOLS.map((t) => ({ name: t.name, description: t.description, parameters: jsonSchema(t.schema) }));
@@ -167,10 +202,10 @@ export function replyText(content: readonly { type: string; text?: string }[]): 
 }
 
 /** The lines of a streamed HTTP body (SSE and NDJSON alike), without their line endings. */
-export async function* streamLines(body: ReadableStream<Uint8Array>): AsyncGenerator<string> {
+export async function* streamLines(body: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buf = "";
-  for await (const chunk of body as unknown as AsyncIterable<Uint8Array>) {
+  for await (const chunk of body as AsyncIterable<Uint8Array>) {
     buf += decoder.decode(chunk, { stream: true });
     let i: number;
     while ((i = buf.indexOf("\n")) >= 0) {

@@ -259,9 +259,14 @@ describe("reference image helpers", () => {
 
     const ref = await normalizeReferenceImage(makePngBuffer(80, 60, 1), "ref.png");
     studio.setReference(ref.image);
-    const found = await runTool("look_reference", {}, env);
-    expect(found.isError).toBeFalsy();
-    expect(found.content.some((c) => c.type === "image" && c.data === ref.image.data)).toBe(true);
+    const plain = await runTool("look_reference", { plain: true }, env);
+    expect(plain.isError).toBeFalsy();
+    expect(plain.content.some((c) => c.type === "image" && c.data === ref.image.data)).toBe(true);
+
+    // by default it is laid on the sheet, with rulers
+    const fitted = await runTool("look_reference", {}, env);
+    expect(fitted.isError).toBeFalsy();
+    expect(fitted.content.find((c) => c.type === "image")).toMatchObject({ width: 300, height: 200 });
   });
 
   it("serves POST /api/reference (upload & URL) and GET /api/reference/:id with origin checks", async () => {

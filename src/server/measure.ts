@@ -7,6 +7,7 @@
 import { nearestName, rgbToHex } from "../shared/color.js";
 import { clampRect, LAYERS, type LayerName, type Rect } from "../shared/types.js";
 import type { Studio } from "./studio.js";
+import { marksIn } from "./vision.js";
 
 export interface MeasureRequest {
   region?: Rect;
@@ -21,7 +22,6 @@ export interface MeasureResult {
   summary: string;
 }
 
-const ALPHA = 48; // a pixel counts as marked above this alpha
 const SPECK = 16; // shapes smaller than this many px are only counted
 const LIST = 10; // shapes listed by name
 const RUNS = 24; // crossings listed per line
@@ -37,7 +37,7 @@ export function measure(st: Studio, req: MeasureRequest): MeasureResult {
     lines.push(`That region is off the canvas (0–${st.width}, 0–${st.height}).`);
     summary = "Measured nothing: the region was off the canvas.";
   } else {
-    const mask = maskOf(st, layers, r);
+    const mask = marksIn(st, r, layers);
     const view = viewData(st, r);
     const shapes = components(mask, r, view);
     const where = `x ${r.x}–${r.x + r.w}, y ${r.y}–${r.y + r.h}`;
@@ -68,15 +68,6 @@ export function measure(st: Studio, req: MeasureRequest): MeasureResult {
   if (req.column !== undefined) lines.push(crossings(st, layers, "column", req.column));
   lines.push("Shapes are groups of touching marked pixels; an outline and the color inside it count as one shape when they touch.");
   return { text: lines.join("\n"), summary };
-}
-
-function maskOf(st: Studio, layers: LayerName[], r: Rect): Uint8Array {
-  const mask = new Uint8Array(r.w * r.h);
-  for (const l of layers) {
-    const d = st.ctx(l).getImageData(r.x, r.y, r.w, r.h).data;
-    for (let i = 0; i < mask.length; i++) if (d[i * 4 + 3]! > ALPHA) mask[i] = 1;
-  }
-  return mask;
 }
 
 function viewData(st: Studio, r: Rect): Uint8ClampedArray {
@@ -162,7 +153,7 @@ function crossings(st: Studio, layers: LayerName[], axis: "row" | "column", at: 
   const name = axis === "row" ? `y = ${pos}` : `x = ${pos}`;
   if (pos < 0 || pos >= (axis === "row" ? st.height : st.width)) return `The line at ${name} is off the canvas.`;
   const r = axis === "row" ? { x: 0, y: pos, w: st.width, h: 1 } : { x: pos, y: 0, w: 1, h: st.height };
-  const mask = maskOf(st, layers, r);
+  const mask = marksIn(st, r, layers);
   const view = viewData(st, r);
   const runs: string[] = [];
   let count = 0;

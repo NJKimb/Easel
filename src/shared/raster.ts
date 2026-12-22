@@ -3,15 +3,18 @@
 // A stroke is stamped as dabs into a "wet" buffer in its own color. When the pen lifts,
 // paper grain is bitten out of the wet buffer and it "dries" onto its layer with the
 // brush's opacity and blend mode. Because the whole stroke dries at once, a translucent
-// stroke stays even where its own dabs overlap.
+// stroke stays even where its own dabs overlap. The soft and dry media add up their pigment
+// in a film first (see pigment.ts), which is developed into the wet buffer as it grows.
 
-import { BRUSH_PRESETS, dabAlpha, dabRadius, type BrushPreset, type BrushTip } from "./brushes.js";
-import { hashUnit } from "./rng.js";
+import { BRUSH_PRESETS, dabAlpha, dabDepth, dabRadius, type BrushPreset, type BrushTip } from "./brushes.js";
+import { develop, developMargin, Film, Smear, softProfile, type Profile } from "./pigment.js";
+import { hashUnit, noise1 } from "./rng.js";
 import { hexToRgb } from "./color.js";
-import { clampRect, LAYERS, SKETCH_OPACITY, type LayerName, type Rect, type Sample, type StrokeStyle } from "./types.js";
+import { clamp, clampRect, LAYERS, SKETCH_OPACITY, type BrushName, type LayerName, type Rect, type Sample, type StrokeStyle } from "./types.js";
 
 /** The subset of CanvasRenderingContext2D the engine uses. Both canvas backends satisfy it. */
 export interface Ctx2D {
+  readonly canvas: { readonly width: number; readonly height: number };
   globalAlpha: number;
   globalCompositeOperation: string;
   fillStyle: unknown;
@@ -29,6 +32,7 @@ export interface Ctx2D {
   lineTo(x: number, y: number): void;
   fill(): void;
   stroke(): void;
+  ellipse(x: number, y: number, rx: number, ry: number, rotation: number, a0: number, a1: number): void;
   clip(): void;
   fillRect(x: number, y: number, w: number, h: number): void;
   clearRect(x: number, y: number, w: number, h: number): void;
@@ -38,6 +42,7 @@ export interface Ctx2D {
     addColorStop(offset: number, color: string): void;
   };
   getImageData(x: number, y: number, w: number, h: number): { data: Uint8ClampedArray; width: number; height: number };
+  createImageData(w: number, h: number): { data: Uint8ClampedArray; width: number; height: number };
   putImageData(data: unknown, x: number, y: number): void;
 }
 
@@ -67,21 +72,42 @@ const GRAIN_TILE = 256;
 const FLAT_OVERLAP = 1.5;
 /** Flat strokes keep pointed corners up to this ratio of corner reach to half-width (3 = a 141° turn); sharper ones are cut off. */
 const FLAT_MITER = 3;
+/** The most droplets one flick of the spatter brush throws. */
+export const SPATTER_DROPLETS = 120;
+
+/** Draws one stroke into the wet buffer: feed it samples as the pen moves, then call done(). */
+export interface Pen {
+  /** Returns the rect touched by these samples, or null. */
+  add(samples: Sample[]): Rect | null;
+  done(): void;
+}
 
 export class Raster {
   private sprites = new Map<string, Surface>();
   private grainTile: Surface | null = null;
-  private smudgeScratch: Surface | null = null;
+  /** films waiting for their next stroke; two strokes can be wet at once (one drying while the next is drawn) */
+  private films: Film[] = [];
 
-  constructor(private readonly makeSurface: SurfaceFactory) {}
+  constructor(protected readonly makeSurface: SurfaceFactory) {}
 
-  /** Reusable scratch surface for smudge dabs, grown as needed. */
-  smudgeBuffer(minSize: number): Surface {
-    if (!this.smudgeScratch || this.smudgeScratch.width < minSize || this.smudgeScratch.height < minSize) {
-      const size = Math.max(64, Math.ceil(minSize / 64) * 64);
-      this.smudgeScratch = this.makeSurface(size, size);
-    }
-    return this.smudgeScratch;
+  /** A pen for one stroke; see StrokeRenderer for what it takes. */
+  pen(wet: Ctx2D, style: StrokeStyle, color?: string, smudgeSource?: Surface): Pen {
+    return new StrokeRenderer(this, wet, style, color, smudgeSource);
+  }
+
+  protected grainOf(brush: BrushName): number {
+    return BRUSH_PRESETS[brush].grain;
+  }
+
+  /** A clean film the size of the sheet. Give it back when the stroke is done. */
+  takeFilm(width: number, height: number): Film {
+    this.films = this.films.filter((f) => f.width === width && f.height === height);
+    return this.films.pop() ?? new Film(width, height);
+  }
+
+  returnFilm(film: Film): void {
+    film.clear();
+    if (this.films.length < 2) this.films.push(film);
   }
 
   /** A soft round dab in one color, cached per (color, hardness). */
@@ -215,40 +241,78 @@ export class Raster {
     layer.restore();
   }
 
-  /** Render a whole stroke straight onto its target layers (server commit, undo replay, late join). */
+  /** The last thing to happen to wet paint in `rect`: the paper's grain bites it, and the masking film keeps it in. */
+  settle(ctx: Ctx2D, rect: Rect, style: StrokeStyle, stencil?: Surface): void {
+    this.applyGrain(ctx, rect, this.grainOf(style.brush));
+    if (stencil) this.applyStencil(ctx, rect, stencil);
+  }
+
+  /** Take away whatever in `rect` lies under the masking film: only what the stencil's alpha lets through stays. */
+  applyStencil(ctx: Ctx2D, rect: Rect, stencil: Surface): void {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "destination-in";
+    ctx.drawImage(stencil, rect.x, rect.y, rect.w, rect.h, rect.x, rect.y, rect.w, rect.h);
+    ctx.restore();
+  }
+
+  /**
+   * Render a whole stroke straight onto its target layers (server commit, undo replay, late join).
+   * With a `stencil` (a full-canvas mask), paint lands only where the mask lets it. A smudge
+   * works from `smudgeSource`, a copy of its layer; under a stencil, only from what the mask shows.
+   */
   renderStroke(
     targets: Ctx2D[],
     wet: Surface,
     style: StrokeStyle,
     samples: Sample[],
     smudgeSource?: Surface,
+    stencil?: Surface,
   ): Rect | null {
-    const wctx = ctxOf(wet);
-    const pen = new StrokeRenderer(this, wctx, style, undefined, smudgeSource);
+    if (smudgeSource && stencil) this.applyStencil(ctxOf(smudgeSource), { x: 0, y: 0, w: wet.width, h: wet.height }, stencil);
+    const pen = this.pen(ctxOf(wet), style, undefined, smudgeSource);
     const rect = pen.add(samples);
-    if (!rect) return null;
+    pen.done();
+    return rect && this.dryWet(targets, wet, style, rect, stencil);
+  }
+
+  /** Dry what a pen has left on the wet buffer, all of it within `rect`, and leave the buffer clean. */
+  dryWet(targets: Ctx2D[], wet: Surface, style: StrokeStyle, rect: Rect, stencil?: Surface): Rect | null {
+    const wctx = ctxOf(wet);
     const clipped = clampRect(rect, wet.width, wet.height);
     if (!clipped) return null;
-    this.applyGrain(wctx, clipped, BRUSH_PRESETS[style.brush].grain);
+    this.settle(wctx, clipped, style, stencil);
     for (const t of targets) this.dry(t, wet, style, clipped);
     wctx.clearRect(clipped.x, clipped.y, clipped.w, clipped.h);
     return clipped;
   }
 }
 
-/** One dab to stamp: where, how big, how opaque, and which dab of the stroke it is (for repeatable texture). */
+/** One dab to stamp: where, how big, how much paint, and which dab of the stroke it is (for repeatable texture). */
 interface Dab {
   x: number;
   y: number;
   r: number;
-  a: number;
+  p: number;
+  /** its share of the paint a full pass lays down */
+  share: number;
   idx: number;
   seed: number;
   color: string;
 }
 
-/** Stamps dabs for one stroke, incrementally: feed it samples as the pen moves. */
-export class StrokeRenderer {
+/** A pen resting on one spot makes a dot: each sample presses down this share of a full pass. */
+const REST = 1 / 6;
+/** Moving off, a loaded tip leaves this much of a full pass where it touched down. */
+const TOUCH = 0.18;
+/** Dabs of the film media are at most this far apart, in px. */
+const FILM_STEP = 7;
+
+/** Stamps dabs for one stroke, incrementally: feed it samples as the pen moves, then call done(). */
+export class StrokeRenderer implements Pen {
   private readonly preset: BrushPreset;
   private last: Sample | null = null;
   private toNext = 0;
@@ -256,9 +320,17 @@ export class StrokeRenderer {
   private dirY = 0;
   private hasMoved = false;
   private dabIndex = 0;
+  /** how far the pen has travelled, in px */
+  private travel = 0;
   /** where a flat stroke started, and which way it first went */
   private flatStart: { x: number; y: number; dirX: number; dirY: number } | null = null;
   private flatDotted = false;
+  /** where the pigment of a soft or dry medium adds up */
+  private film: Film | null = null;
+  private profile: Profile | null = null;
+  private streaks: Float32Array | null = null;
+  private smear: Smear | null = null;
+  private droplets = 0;
 
   constructor(
     private readonly raster: Raster,
@@ -270,6 +342,13 @@ export class StrokeRenderer {
     private readonly smudgeSource?: Surface,
   ) {
     this.preset = BRUSH_PRESETS[style.brush];
+    if (this.preset.medium) this.film = raster.takeFilm(wet.canvas.width, wet.canvas.height);
+  }
+
+  /** The stroke is over (or dropped): hand its film back for the next one. */
+  done(): void {
+    if (this.film) this.raster.returnFilm(this.film);
+    this.film = null;
   }
 
   /** Stamp dabs for new samples. Returns the rect touched by this call, or null. */
@@ -279,8 +358,8 @@ export class StrokeRenderer {
     let y0 = Infinity;
     let x1 = -Infinity;
     let y1 = -Infinity;
-    const stamp = (x: number, y: number, p: number) => {
-      const r = this.stamp(x, y, p);
+    const stamp = (x: number, y: number, p: number, share?: number) => {
+      const r = this.stamp(x, y, p, share);
       if (r < 0) return;
       x0 = Math.min(x0, x - r - 1);
       y0 = Math.min(y0, y - r - 1);
@@ -289,15 +368,23 @@ export class StrokeRenderer {
     };
     for (const s of samples) {
       if (!this.last) {
-        stamp(s.x, s.y, s.p);
+        // a film stroke waits to see which way the pen goes before it lays anything down
+        if (!this.preset.medium) {
+          stamp(s.x, s.y, s.p);
+          this.toNext = this.spacing(s.p);
+        }
         this.last = s;
-        this.toNext = this.spacing(s.p);
         continue;
       }
       const a = this.last;
       const dx = s.x - a.x;
       const dy = s.y - a.y;
       const dist = Math.hypot(dx, dy);
+      if (!this.hasMoved && dist < 1) {
+        // resting where it landed: the paint soaks in and makes a dot
+        stamp(a.x, a.y, s.p, REST);
+        continue;
+      }
       if (dist < 1e-6) {
         this.last = s;
         continue;
@@ -308,6 +395,7 @@ export class StrokeRenderer {
         this.dirX = ux;
         this.dirY = uy;
         this.hasMoved = true;
+        if (this.preset.medium && this.preset.tip !== "rake") stamp(a.x, a.y, a.p, TOUCH);
       } else {
         const sx = this.dirX * 0.35 + ux * 0.65;
         const sy = this.dirY * 0.35 + uy * 0.65;
@@ -324,14 +412,30 @@ export class StrokeRenderer {
       while (pos <= dist) {
         const u = pos / dist;
         const p = a.p + (s.p - a.p) * u;
-        stamp(a.x + dx * u, a.y + dy * u, p);
-        pos += this.spacing(p);
+        const step = this.spacing(p);
+        this.travel += step;
+        stamp(a.x + dx * u, a.y + dy * u, p, step / (2 * dabRadius(this.preset, this.style.size, p)));
+        pos += step;
       }
       this.toNext = pos - dist;
       this.last = s;
     }
     if (x0 === Infinity) return null;
-    return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    const rect = { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    return this.film ? this.developInto(this.film, rect) : rect;
+  }
+
+  /** Turn the film in `rect` into wet paint. Returns the area whose look changed. */
+  private developInto(film: Film, rect: Rect): Rect | null {
+    const medium = this.preset.medium!;
+    const m = developMargin(medium, this.style.size);
+    const area = clampRect({ x: rect.x - m, y: rect.y - m, w: rect.w + 2 * m, h: rect.h + 2 * m }, film.width, film.height);
+    if (!area) return null;
+    const img = this.wet.createImageData(area.w, area.h);
+    if (medium.kind === "smear") this.smear?.develop(film, area, img.data);
+    else develop(film, area, medium, this.style.size, this.style.seed, img.data, hexToRgb(this.colorOverride ?? this.style.color));
+    this.wet.putImageData(img, area.x, area.y);
+    return area;
   }
 
   /**
@@ -425,16 +529,21 @@ export class StrokeRenderer {
   }
 
   private spacing(p: number): number {
-    return Math.max(0.35, 2 * dabRadius(this.preset, this.style.size, p) * this.preset.spacing);
+    const step = Math.max(0.35, 2 * dabRadius(this.preset, this.style.size, p) * this.preset.spacing);
+    if (this.preset.tip === "spatter") return Math.max(2.5, step);
+    if (this.preset.tip === "rake") return Math.min(1, step); // its strands are narrow, and would break up into beads
+    if (this.preset.tip === "smudge") return Math.min(Math.max(3, this.style.size * 0.03), Math.max(1, step)); // it must not skip along
+    return this.preset.medium ? Math.min(FILM_STEP, step) : step;
   }
 
   /** Stamp one dab of this brush's tip. Returns how far it reaches from (x, y), or -1 if it stamped nothing. */
-  private stamp(x: number, y: number, p: number): number {
+  private stamp(x: number, y: number, p: number, share = this.preset.spacing): number {
     const dab: Dab = {
       x,
       y,
       r: dabRadius(this.preset, this.style.size, p),
-      a: dabAlpha(this.preset, p),
+      p,
+      share,
       idx: this.dabIndex++,
       seed: this.style.seed,
       // eraser strokes are drawn in black on the wet buffer; only their alpha matters
@@ -449,126 +558,147 @@ export class StrokeRenderer {
   /** How each tip lays down a dab. A new tip is one more entry here (and in BrushTip). Flat strokes go through addFlat. */
   private readonly tips: Record<Exclude<BrushTip, "flat">, (d: Dab) => number> = {
     round: (d) => this.roundDab(d),
-    bristle: (d) => this.bristleDab(d),
-    charcoal: (d) => this.charcoalDab(d),
+    soft: (d) => this.softDab(d),
+    stick: (d) => this.stickDab(d),
+    wash: (d) => this.washDab(d),
     rake: (d) => this.rakeDab(d),
+    spatter: (d) => this.spatterDab(d),
     smudge: (d) => this.smudgeDab(d),
   };
 
-  /** A single soft or hard round dab. */
-  private roundDab({ x, y, r, a, color }: Dab): number {
-    const ctx = this.wet;
-    ctx.globalAlpha = a;
-    if (this.preset.hardness >= 0.95) {
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(x, y, r, 0, Math.PI * 2);
-      ctx.fill();
-    } else {
-      ctx.drawImage(this.raster.sprite(color, this.preset.hardness), x - r, y - r, r * 2, r * 2);
-    }
+  /** A single soft or hard round dab, stamped on the canvas. */
+  private roundDab({ x, y, r, p, share, color }: Dab): number {
+    return stampRound(this.raster, this.wet, color, this.preset.hardness, x, y, r, dabAlpha(this.preset, p, share));
+  }
+
+  /** The soft round brush. The wider it is, the more gradual its edge, so broad passes melt together. */
+  private softDab({ x, y, r, p, share }: Dab): number {
+    const wide = clamp((this.style.size - 30) / 90, 0, 1);
+    this.profile ??= softProfile(this.preset.hardness * (1 - wide));
+    this.film!.press(x, y, r, dabDepth(this.preset, p) * share * (1 + 0.35 * wide), this.profile);
     return r;
   }
 
-  /** Five jittered sub-dabs spread across the stroke, like loose bristles. */
-  private bristleDab({ x, y, r, a, idx, seed, color }: Dab): number {
-    const ctx = this.wet;
-    const sprite = this.raster.sprite(color, this.preset.hardness);
+  /** The side of a charcoal or pastel stick: broad, with streaks that run along the stroke where the stick is uneven. */
+  private stickDab({ x, y, r, p, share, seed }: Dab): number {
+    this.profile ??= softProfile(this.preset.hardness);
+    const bins = Math.max(6, Math.min(72, Math.round(this.style.size * 0.8)));
+    this.streaks ??= new Float32Array(bins + 1);
+    const along = this.travel / (18 + this.style.size * 1.2);
+    const uneven = this.preset.uneven ?? 0;
+    // the streaks are about 4 px wide, whatever the size of the stick
+    const cell = Math.max(1.6, (4 * bins) / this.style.size);
+    for (let i = 0; i <= bins; i++) {
+      const across = i / cell;
+      const lane = Math.floor(across);
+      const u = across - lane;
+      const ease = u * u * (3 - 2 * u);
+      const v = noise1(along + lane * 7.3, seed + lane * 31) * (1 - ease) + noise1(along + (lane + 1) * 7.3, seed + (lane + 1) * 31) * ease;
+      this.streaks[i] = Math.max(0.05, 1 + uneven * v * 1.5);
+    }
+    this.film!.press(x, y, r, dabDepth(this.preset, p) * share, this.profile, this.streaks, -this.dirY, this.dirX);
+    return r;
+  }
+
+  /** A loaded wash brush. Each side of it wanders on its own, so the edge of the wash is never quite parallel. */
+  private washDab({ x, y, r, p, share, seed }: Dab): number {
+    this.profile ??= softProfile(this.preset.hardness);
+    const film = this.film!;
+    const depth = dabDepth(this.preset, p) * share;
+    const rich = 0.4 + 0.6 * p;
+    const s = this.travel / (10 + this.style.size * 0.7);
+    for (const side of [-1, 1]) {
+      const wander = noise1(s, seed + 40 + side);
+      const reach = r * (0.8 + 0.12 * wander);
+      const off = side * r * 0.16;
+      film.press(x - this.dirY * off, y + this.dirX * off, reach, depth, this.profile, undefined, 0, 0, rich);
+    }
+    return r * 1.1;
+  }
+
+  /** Strands side by side across the stroke, each keeping its width and tone along it; a wide rake has more of them. */
+  private rakeDab({ x, y, r, p, share, seed }: Dab): number {
+    this.profile ??= softProfile(this.preset.hardness);
     const nx = -this.dirY;
     const ny = this.dirX;
-    const count = 5;
+    const count = Math.max(5, Math.min(15, Math.round(3 + this.style.size / 8)));
+    const depth = 0.7 * dabDepth(this.preset, p) * share;
     let maxExtent = r;
     for (let i = 0; i < count; i++) {
       const frac = (i / (count - 1)) * 2 - 1;
-      const jn = (hashUnit(seed, idx, i * 3 + 1) - 0.5) * 0.42 * r;
-      const jt = (hashUnit(seed, idx, i * 3 + 2) - 0.5) * 0.48 * r;
-      const across = frac * 0.65 * r + jn;
-      const ox = x + this.dirX * jt + nx * across;
-      const oy = y + this.dirY * jt + ny * across;
-      const sr = Math.max(0.5, r * (0.34 + 0.24 * hashUnit(seed, idx, i * 3 + 3)));
-      ctx.globalAlpha = Math.min(1, a * (0.55 + 0.75 * hashUnit(seed, idx, i * 5 + 7)));
-      ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
-      maxExtent = Math.max(maxExtent, Math.hypot(ox - x, oy - y) + sr);
-    }
-    return maxExtent;
-  }
-
-  /** A random cluster of small grainy specks. */
-  private charcoalDab({ x, y, r, a, idx, seed, color }: Dab): number {
-    const ctx = this.wet;
-    const sprite = this.raster.sprite(color, 0.75);
-    const count = 5 + Math.floor(hashUnit(seed, idx, 99) * 3);
-    let maxExtent = r;
-    for (let i = 0; i < count; i++) {
-      const ang = hashUnit(seed, idx, i * 4 + 1) * Math.PI * 2;
-      const dist = Math.sqrt(hashUnit(seed, idx, i * 4 + 2)) * r * 0.78;
-      const ox = x + Math.cos(ang) * dist;
-      const oy = y + Math.sin(ang) * dist;
-      const sr = Math.max(0.45, r * (0.24 + 0.34 * hashUnit(seed, idx, i * 4 + 3)));
-      ctx.globalAlpha = Math.min(1, a * (0.45 + 0.85 * hashUnit(seed, idx, i * 4 + 4)));
-      ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
-      maxExtent = Math.max(maxExtent, dist + sr);
-    }
-    return maxExtent;
-  }
-
-  /** Five evenly spaced strands across the stroke, each keeping its width and tone along it. */
-  private rakeDab({ x, y, r, a, idx, seed, color }: Dab): number {
-    const ctx = this.wet;
-    const sprite = this.raster.sprite(color, this.preset.hardness);
-    const nx = -this.dirY;
-    const ny = this.dirX;
-    const count = 5;
-    let maxExtent = r;
-    for (let i = 0; i < count; i++) {
-      const frac = (i / (count - 1)) * 2 - 1;
-      // Per-bristle width/alpha hashed by (seed, i) so strands stay coherent along the stroke.
-      const widthFactor = 0.78 + 0.44 * hashUnit(seed, i, 17);
-      const alphaFactor = 0.65 + 0.55 * hashUnit(seed, i, 29);
-      const drift = (hashUnit(seed, idx, i * 2 + 1) - 0.5) * 0.08 * r;
-      const across = frac * 0.85 * r + drift;
-      const ox = x + nx * across;
-      const oy = y + ny * across;
-      const sr = Math.max(0.4, r * 0.2 * widthFactor);
-      ctx.globalAlpha = Math.min(1, a * alphaFactor);
-      ctx.drawImage(sprite, ox - sr, oy - sr, sr * 2, sr * 2);
+      // Per-strand width and tone hashed by (seed, i) so strands stay coherent along the stroke.
+      const width = 0.5 + 0.9 * hashUnit(seed, i, 17);
+      const tone = 0.4 + 0.9 * hashUnit(seed, i, 29);
+      const lane = (0.86 / (count - 1)) * r;
+      const drift = noise1(this.travel / 60, seed + i * 13) * lane * 0.5 + (hashUnit(seed, i, 41) - 0.5) * lane * 1.3;
+      // a strand runs dry in places, sooner under a light hand
+      const wetness = clamp(1.25 + noise1(this.travel / 34 + i * 5.1, seed + i * 7) * (1.5 - p), 0, 1);
+      const across = frac * 0.86 * r + drift;
+      const sr = Math.max(0.95, lane * 0.86 * width);
+      // a thin strand passes over each spot for a shorter time than the whole tip does: lay it on thicker
+      this.film!.press(x + nx * across, y + ny * across, sr, depth * tone * wetness * (r / sr), this.profile);
       maxExtent = Math.max(maxExtent, Math.abs(across) + sr);
     }
     return maxExtent;
   }
 
-  /** Picks up paint from just behind the pen (from the layer as it was) and lays it down here. */
-  private smudgeDab({ x, y, r, a }: Dab): number {
-    if (!this.smudgeSource || !this.hasMoved) return -1;
+  /**
+   * A flick of a loaded brush: droplets thrown along the stroke, mostly near its line, mostly
+   * tiny. The brush holds only so many, so a long flick runs dry.
+   */
+  private spatterDab({ x, y, r, p, idx, seed }: Dab): number {
     const ctx = this.wet;
+    const resting = !this.hasMoved;
+    // harder pressure throws more; a tap throws a small burst
+    const throws = resting ? (idx ? 3 : 0) : hashUnit(seed, idx, 1) < 0.25 + 0.75 * p ? 1 : 0;
+    let maxExtent = -1;
+    for (let k = 0; k < throws && this.droplets < SPATTER_DROPLETS; k++) {
+      const h = (n: number) => hashUnit(seed, idx * 4 + k, n);
+      this.droplets++;
+      const stray = h(2) < 0.08 ? 1.5 : 1;
+      const out = ((h(3) + h(4) + h(5)) / 1.5 - 1) * r * stray;
+      const ahead = resting ? ((h(6) + h(7) + h(8)) / 1.5 - 1) * r : (h(6) - 0.5) * r * 0.8;
+      const cx = x - this.dirY * out + this.dirX * ahead;
+      const cy = y + this.dirX * out + this.dirY * ahead;
+      const big = Math.pow(h(9), 6);
+      const dr = (0.4 + (0.6 + this.style.size * 0.014) * big + 0.5 * h(10)) * (0.8 + 0.4 * p);
+      // the larger ones stretch a little the way they fly
+      const stretch = dr > 1.4 ? 1 + 0.3 * h(11) : 1;
+      const angle = Math.atan2(this.dirY, this.dirX) + (h(12) - 0.5) * 0.9;
+      ctx.globalAlpha = dr > 1.4 ? 1 : 0.6 + 0.4 * h(13);
+      ctx.fillStyle = this.colorOverride ?? this.style.color;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, dr * stretch, dr, angle, 0, Math.PI * 2);
+      ctx.fill();
+      maxExtent = Math.max(maxExtent, Math.hypot(cx - x, cy - y) + dr * stretch);
+    }
+    return maxExtent;
+  }
+
+  /** A fingertip that drags paint along (from the layer as it was before the stroke). */
+  private smudgeDab({ x, y, r, p, share }: Dab): number {
     const src = this.smudgeSource;
-    const diam = r * 2;
-    const cx = x - this.dirX * 0.45 * r;
-    const cy = y - this.dirY * 0.45 * r;
-    const sx = cx - r;
-    const sy = cy - r;
-    const sx0 = Math.max(0, sx);
-    const sy0 = Math.max(0, sy);
-    const sx1 = Math.min(src.width, sx + diam);
-    const sy1 = Math.min(src.height, sy + diam);
-    if (sx1 <= sx0 || sy1 <= sy0) return -1;
-    const px = Math.max(2, Math.ceil(diam));
-    const scratch = this.raster.smudgeBuffer(px);
-    const sctx = ctxOf(scratch);
-    const scale = px / diam;
-    sctx.save();
-    sctx.globalAlpha = 1;
-    sctx.globalCompositeOperation = "source-over";
-    sctx.clearRect(0, 0, px, px);
-    sctx.imageSmoothingEnabled = true;
-    sctx.drawImage(src, sx0, sy0, sx1 - sx0, sy1 - sy0, (sx0 - sx) * scale, (sy0 - sy) * scale, (sx1 - sx0) * scale, (sy1 - sy0) * scale);
-    sctx.globalCompositeOperation = "destination-in";
-    sctx.drawImage(this.raster.sprite("#000000", this.preset.hardness), 0, 0, px, px);
-    sctx.restore();
-    ctx.globalAlpha = a;
-    ctx.drawImage(scratch, 0, 0, px, px, x - r, y - r, diam, diam);
+    if (!src || !this.hasMoved) return -1;
+    this.profile ??= softProfile(this.preset.hardness);
+    this.smear ??= new Smear(ctxOf(src).getImageData(0, 0, src.width, src.height).data, src.width, src.height);
+    this.smear.rub(x, y, r, 0.35 + 0.5 * p, Math.min(1, share * 2.2), this.profile, this.style.size / 2);
+    this.film!.press(x, y, r, 6 * share, this.profile);
     return r;
   }
+}
+
+/** Stamp one round dab on the canvas, hard or soft. Returns how far it reaches. */
+export function stampRound(raster: Raster, ctx: Ctx2D, color: string, hardness: number, x: number, y: number, r: number, alpha: number): number {
+  ctx.globalAlpha = alpha;
+  if (hardness >= 0.95) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  } else {
+    ctx.drawImage(raster.sprite(color, hardness), x - r, y - r, r * 2, r * 2);
+  }
+  return r;
 }
 
 /** Layers to dry a stroke onto. */

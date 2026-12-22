@@ -14,6 +14,8 @@ export interface FeedItem {
   image?: string;
   /** ms since the session started */
   at: number;
+  /** the color a note's strokes are drawn in; recordings from an earlier Easel lack it */
+  tint?: string;
 }
 
 export type ActivityState =
@@ -55,7 +57,7 @@ export interface PenState {
   size: number;
 }
 
-export type ProviderId = "claude" | "codex-cli" | "codex" | "antigravity" | "gemini-cli" | "gemini" | "ollama";
+export type ProviderId = "claude" | "claude-code" | "codex-cli" | "codex" | "antigravity" | "gemini-cli" | "gemini" | "ollama";
 
 export interface ModelChoice {
   id: string;
@@ -92,6 +94,8 @@ export interface RunnerChoices {
   providers: ProviderInfo[];
   defaultModel: string;
   defaultEffort: string;
+  /** the paper Easel was started with */
+  sheet?: CanvasSpec;
 }
 
 /** A recorded session, as listed for replay. */
@@ -107,6 +111,18 @@ export interface SessionMeta {
   title: string | null;
   statement: string | null;
   marks: number;
+  // recordings made before Easel kept these lack them
+  /** model turns so far (MCP: tool calls) */
+  turns?: number;
+  tokens?: TokenUsage;
+  /** ms from the start to the last thing that happened */
+  elapsedMs?: number;
+  /** URL of the reference image it was drawn from, if any */
+  reference?: string | null;
+  /** the recording it carried on from, if any */
+  continuedFrom?: string | null;
+  /** the generation of brushes that drew it (see generations.ts); recordings of the first don't say */
+  brushes?: number;
 }
 
 export type ServerMsg =
@@ -119,10 +135,20 @@ export type ServerMsg =
       status: Status;
       feed: FeedItem[];
       active: { id: number; style: StrokeStyle; samples: PackedSample[] } | null;
+      /** the mask that is on the paper right now, if any (see "stencil" below) */
+      stencil?: { id: number; png: string } | null;
       speed: number;
+      /** ms since the drawing began, on the same clock as the feed's times */
+      elapsed?: number;
       runner: RunnerChoices | null;
       viewerUrl: string;
     }
+  /**
+   * A full-canvas mask: its alpha says where paint may land. It always comes before the strokes
+   * whose style names it, and again if another mask was on the paper in between, so the last one
+   * sent is the one in use. `png` is a data URL live, and a file URL in recordings.
+   */
+  | { type: "stencil"; id: number; png: string }
   | { type: "stroke_begin"; id: number; style: StrokeStyle }
   | { type: "pen"; x: number; y: number; down: boolean; id?: number; samples?: PackedSample[] }
   | { type: "stroke_end"; id: number }
@@ -135,10 +161,12 @@ export type ServerMsg =
   | { type: "status"; status: Status }
   | { type: "speed"; speed: number }
   | { type: "finished"; title: string; statement: string | null }
+  /** the models on offer changed: looking for them goes on after the hello */
+  | { type: "choices"; runner: RunnerChoices }
   | { type: "start_reply"; requestId?: string; ok: boolean; error?: string };
 
 export type ClientMsg =
-  | { type: "start"; requestId?: string; prompt: string; model?: string; effort?: string; canvas?: string; paper?: string; referenceId?: string }
+  | { type: "start"; requestId?: string; prompt: string; model?: string; effort?: string; canvas?: string; paper?: string; referenceId?: string; /** id of a recording to carry on with, on its own sheet */ continueFrom?: string }
   | { type: "nudge"; text: string }
   | { type: "control"; action: "pause" | "resume" | "stop" }
   | { type: "speed"; speed: number };
