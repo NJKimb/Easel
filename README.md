@@ -27,7 +27,8 @@ Each kind of model needs a little setup first:
 
 | Model | What you need |
 |---|---|
-| **Claude** | `ant auth login`, or an `ANTHROPIC_API_KEY` |
+| **Claude Pro or Max** | [Claude Code](https://code.claude.com), signed in with `claude auth login`. No API key needed |
+| **Claude API** | `ant auth login`, or an `ANTHROPIC_API_KEY` |
 | **Codex (CLI)** | [Codex CLI](https://developers.openai.com/codex/cli) (`codex login`) — works with a ChatGPT plan |
 | **Codex / OpenAI API** | an `OPENAI_API_KEY` |
 | **Google AI Pro** | the Antigravity CLI (`agy login`) or the Gemini CLI, signed in. No API key needed |
@@ -39,26 +40,48 @@ Step-by-step setup for each is in **[Setting up a model](docs/models.md)**.
 
 ## While it draws
 
-- **Nudge** the artist with a message; it reads it before its next move.
-- **Pause**, **resume** or **stop** it.
-- **Speed up** the pen, all the way to instant.
-- **Download** the picture.
-- **Replay** any past drawing as a timelapse. Every session is recorded.
+- **Talk to it.** The artist reads your message before its next move.
+- **Pause**, **resume** or **stop** it, and set the pen's speed, all the way to instant.
+- **Look around.** Zoom in, follow the pen up close, or show one layer at a time.
+- **Listen.** Turn on the sound to hear pencil, ink and brush on the paper.
+- **Save** the picture, or its layers for Krita or GIMP.
 
-The log beside the canvas shows what the artist is doing and thinking as it works.
+The log beside the canvas shows what the artist is doing and thinking as it works. The page follows your system's light or dark theme. Press `?` for the keyboard shortcuts.
+
+## Afterwards
+
+Every drawing is recorded, stroke by stroke. Open **Drawings** to:
+
+- **Replay** one, and jump to any moment of it.
+- **Compare** two to four side by side, for example the same prompt drawn by different models.
+- **Carry on** with one: put it back on the easel and ask for more, even from another model.
+- **Save** a timelapse as a video or a GIF, the picture, or its layers.
+
+## From the command line
+
+Give several models the same prompt, and get their pictures and a table of marks, turns, tokens and time:
+
+```
+npm run draw -- "a fox in the snow" --model claude-opus-5-6 --model ollama:qwen3-vl:8b --out pictures
+```
+
+`npm run sessions` lists the recordings, and `npm run timelapse -- latest` saves the newest one as a GIF. All the options are in the **[Reference](docs/reference.md#command-line-options)**.
 
 ## How it draws
 
 - **By hand.** Each stroke is a few waypoints. Easel turns them into real pen motion, with a slight tremor and natural pressure, and plays it out in real time.
-- **With a real kit.** Ten tools, from pencil, ink and marker to brush, flat brush, charcoal, pastel, rake and smudge, on four layers: paint, lines, highlights and a faded sketch layer.
-- **By looking.** The model can step back to see the whole sheet, lean in on a detail, and measure exactly where its marks are.
+- **With a real kit.** Twelve tools, from pencil, ink and marker to watercolor, charcoal, pastel and spatter, on four layers: paint, lines, highlights and a faded sketch layer. It can lay a ruler, and mask an outlined shape to paint boldly inside it.
+- **By looking.** The model can step back to see the whole sheet, lean in on a detail, and measure exactly where its marks are. It also checks its work the way painters do: in a mirror, squinting, and in black and white.
+- **From a reference.** Give it a picture and it sees it laid out on its own sheet, holds the two side by side, and hears where it is too light, off in color or out of place.
 - **With a second opinion.** Before it signs, a fresh pair of eyes reviews the piece and the artist gets a chance to fix things.
+
+Easel never draws for the model. The looking and measuring only help it see; every mark is a stroke it made.
 
 More in **[How Easel works](docs/how-it-works.md)**.
 
 ## Learn more
 
-- [Setting up a model](docs/models.md): Claude, Codex, Google AI Pro, Gemini API, Ollama and MCP clients
+- [Setting up a model](docs/models.md): Claude, Claude Code, Codex, Google AI Pro, Gemini API, Ollama and MCP clients
 - [How Easel works](docs/how-it-works.md): the hand, the kit, the eyes, the review, and what keeps it hand-made
 - [Reference](docs/reference.md): the tools, command-line options and recordings
 - [Development](docs/development.md): building, testing, the code layout, and adding a model or a brush

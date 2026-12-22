@@ -1,8 +1,11 @@
 # Setting up a model
 
-Easel can be drawn with by eight kinds of model. Pick one, set it up below, then run `npm run serve -- --open` and choose it in the viewer. The viewer shows a hint under the start form when the model you picked still needs setting up.
+Easel can be drawn with by nine kinds of model. Pick one, set it up below, then run `npm run serve -- --open` and choose it in the viewer. The viewer shows a hint under the start form when the model you picked still needs setting up.
 
-- [Claude](#claude)
+To see how several models handle the same prompt, set each one up and name them all: `npm run draw -- "a fox in the snow" --model <id> --model <id>`. See [drawing from the command line](reference.md#drawing-from-the-command-line).
+
+- [Claude, with an API account](#claude)
+- [Claude Code (Claude Pro or Max plan)](#claude-code-claude-pro-or-max-plan)
 - [Codex CLI (ChatGPT login)](#codex-cli-chatgpt-login)
 - [Codex / OpenAI API](#codex--openai-api)
 - [Google AI Pro, through the Antigravity CLI or the Gemini CLI](#google-ai-pro-no-api-key)
@@ -19,13 +22,33 @@ ant auth login                 # browser sign-in to a Claude Console account, or
 set ANTHROPIC_API_KEY=sk-...   # an API key (PowerShell: $env:ANTHROPIC_API_KEY="sk-...")
 ```
 
-The default is `claude-opus-5-5` at `high` effort.
+In the viewer, these are under **Claude (API)**. The default is `claude-opus-5-6` at `high` effort.
 
 Good to know:
 - Each request streams with adaptive thinking, and summaries of the reasoning appear in the studio log.
 - Requests use automatic prompt caching.
 - On models that support it, a refused turn can be retried on a fallback model (Anthropic's server-side refusal fallback).
 - If you run Easel from Claude Code and it warns that its own `/login` is expiring or has ended, run `/login` first. Otherwise Claude Code can switch to the Console sign-in above without asking, which bills the Console organization.
+
+## Claude Code (Claude Pro or Max plan)
+
+Draws on your Claude plan, through the Claude Code CLI. No API key is needed.
+
+1. Install Claude Code (2.1.41 or newer) and sign in:
+   ```
+   npm install -g @anthropic-ai/claude-code
+   claude auth login
+   ```
+2. In the viewer, pick a model under **Claude Pro / Max (Claude Code CLI)**: Opus, Sonnet, Haiku, Fable, or **Auto** for the one Claude Code picks for your plan. **Effort** goes from `low` to `max`.
+
+To make it the default: `npm run serve -- --model claude-code:opus`. A full model name works too, such as `claude-code:claude-opus-5-5`.
+
+Good to know:
+- A drawing counts toward your plan's usage limits, the same ones you work with in Claude Code. The studio log warns you once when 90% of a limit is used, and says when it resets if you run out. Fable may need extra usage credits.
+- If `ANTHROPIC_API_KEY` is set, Claude Code bills that key instead of your plan. The start form says so. Remove the variable and restart Easel to use the plan.
+- Claude Code keeps its own copy of each conversation, pictures included, in `~/.claude/projects`, in folders with `easel-claude` in their name. It normally clears them after 30 days.
+
+How it works: Easel runs `claude -p` in an empty temporary folder, connected only to Easel's local MCP endpoint (`/mcp`). Claude Code's own tools are off, so it can't run commands or read and write files. Your settings, hooks, plugins, skills and `CLAUDE.md` files are left out too. If a version of Claude Code ever starts with tools of its own, Easel stops it before it draws.
 
 ## Codex CLI (ChatGPT login)
 
@@ -108,6 +131,7 @@ To make one the default: `npm run serve -- --model ollama:qwen3-vl:8b`. If Ollam
   - A model that stops talking instead of drawing is told to carry on, twice at most.
   - A reply that runs past 2,048 tokens (usually a tool call that never closes) is dropped and asked again.
   - A reply Ollama can't read is retried.
+- **Patience.** Easel waits as long as the model needs, even when a slow computer takes many minutes for a reply.
 
 ### Running Claude Code itself on an Ollama model
 
@@ -133,7 +157,7 @@ claude --model qwen3-vl:8b
 
 ## MCP clients
 
-Easel is also an MCP server. In this mode the client's own model does the drawing, and no API key is needed. Run `npm run build` first.
+Easel is also an MCP server. In this mode the client's own model does the drawing, and no API key is needed. (To start drawings from Easel's own page with your Claude plan, see [Claude Code](#claude-code-claude-pro-or-max-plan) above.) Run `npm run build` first.
 
 **Claude Code:** start Claude Code in the Easel folder; the `.mcp.json` here offers the `easel` server. From anywhere else:
 
