@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
-import { startHub, type Hub } from "../src/server/http.js";
+import { isLoopback, startHub, type Hub, type HubOptions } from "../src/server/http.js";
 import { Recorder } from "../src/server/recorder.js";
 import { Studio } from "../src/server/studio.js";
 
@@ -131,5 +131,62 @@ describe("the viewer's server", () => {
       ws.close();
       await quick.close();
     }
+  });
+});
+
+describe("a viewer that other computers can reach", () => {
+  const studio = () => new Studio({ width: 64, height: 64, paper: "#ffffff" }, "runner", { maxMarks: 10, maxTurns: 10 });
+  const open = async (over: Partial<HubOptions> = {}) => {
+    const s = studio();
+    const hub = await startHub(s, {
+      host: "0.0.0.0", port: 4890, viewerDir: dir, recorder: new Recorder(s, join(dir, "sessions")), runnerChoices: () => null, onClientMessage: () => undefined,
+      mcpHandler: async (_req, res) => void res.writeHead(418).end(), ...over,
+    });
+    return { hub, s, ws: `${hub.url.replace("http", "ws")}/ws` };
+  };
+  const connect = (url: string, headers = {}) =>
+    new Promise<string>((resolve) => {
+      const ws = new WebSocket(url, { headers });
+      ws.on("open", () => (ws.close(), resolve("open")));
+      ws.on("error", (err) => resolve(err.message));
+    });
+
+  it("asks for the key in the link", async () => {
+    const { hub, s, ws } = await open();
+    try {
+      expect(hub.openUrl).toMatch(/\/\?key=[\w-]{32}$/);
+      expect(hub.url + s.viewerUrl).not.toContain("key="); // these go to the models
+      for (const path of ["/", "/index.html", "/api/sessions", "/api/canvas.png", "/?key=", "/?key=guess", "/api/sessions?key=guess"]) expect((await fetch(hub.url + path)).status, path).toBe(401);
+      expect((await fetch(`${hub.url}/api/reference`, { method: "POST" })).status).toBe(401);
+      expect(await connect(ws)).toContain("401");
+      expect((await fetch(`${hub.url}/mcp`, { method: "POST" })).status).toBe(418); // it checks a token of its own
+
+      const res = await fetch(hub.openUrl, { redirect: "manual" });
+      expect([res.status, res.headers.get("location")]).toEqual([303, "/"]);
+      const given = res.headers.get("set-cookie")!;
+      expect(given).toMatch(/; HttpOnly; SameSite=Lax$/);
+      expect(given).not.toContain(new URL(hub.openUrl).searchParams.get("key"));
+      const cookie = `other=1; ${given.split(";")[0]}`;
+      expect((await fetch(`${hub.url}/api/sessions`, { headers: { cookie } })).status).toBe(200);
+      expect(await connect(ws, { cookie })).toBe("open");
+      expect(await connect(ws, { cookie, origin: "https://evil.example" })).toContain("403");
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it("takes a key of the person's own", async () => {
+    const { hub } = await open({ port: 4910, accessKey: "correct horse & battery" });
+    try {
+      expect((await fetch(hub.openUrl, { redirect: "manual" })).status).toBe(303);
+      expect((await fetch(`${hub.url}/?key=correct`, { redirect: "manual" })).status).toBe(401);
+    } finally {
+      await hub.close();
+    }
+  });
+
+  it("knows which hosts are this computer only", () => {
+    for (const h of ["127.0.0.1", "127.9.9.9", "localhost", "::1"]) expect(isLoopback(h), h).toBe(true);
+    for (const h of ["0.0.0.0", "::", "192.168.1.5", "127.evil.example", "my-pc", ""]) expect(isLoopback(h), h).toBe(false);
   });
 });

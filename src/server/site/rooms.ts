@@ -46,6 +46,8 @@ export interface RoomOptions {
   maxDrawing: number;
   /** recordings a user may keep */
   maxRecordings: number;
+  /** what a user's recordings may take on the disk together, in MB */
+  maxStorageMb: number;
   /** the model backends for a user (stand-ins, in tests) */
   providers?: (user: User) => Providers;
 }
@@ -136,7 +138,14 @@ export class Rooms {
     const studio = new Studio(SHEET, "runner", { maxMarks: MAX_MARKS, maxTurns: MAX_TURNS });
     studio.viewerUrl = opts.publicUrl;
     const pen = new PenDriver(studio);
-    const recorder = new Recorder(studio, sessionsDir, { keepTrash: false });
+    const recorder: Recorder = new Recorder(studio, sessionsDir, { keepTrash: false, maxBytes: opts.maxStorageMb * 1024 * 1024 }, () => {
+      // a connected tool hears of it at its next call, and may still sign what it has
+      if (guests.onEasel()) return void studio.addFeed("system", noSpace);
+      studio.stop(noSpace);
+      runner.halt();
+      recorder.saveFinal();
+    });
+    const noSpace = `Your drawings take up ${opts.maxStorageMb} MB, which is as much as this site keeps for one person. Delete some under Drawings first.`;
     const references = new ReferenceStore();
     const env: ToolEnv = { studio, pen, mode: "runner", imageFormat: "webp", glimpses: true, critique: true };
     const runner = new Runner(studio, pen, env, providers, { model: DEFAULT_MODEL, effort: DEFAULT_EFFORT, maxTurns: MAX_TURNS, liveInk: true });
@@ -149,7 +158,9 @@ export class Rooms {
     const noMore = (): string | null =>
       recorder.list().length >= opts.maxRecordings
         ? `You have ${opts.maxRecordings} drawings, which is as many as this site keeps. Delete some under Drawings first.`
-        : this.full(user.id);
+        : recorder.isFull()
+          ? noSpace
+          : this.full(user.id);
     const guests: Guests = new Guests({
       studio,
       pen,
@@ -157,6 +168,7 @@ export class Rooms {
       sheet: SHEET,
       publicUrl: opts.publicUrl,
       full: () => this.full(user.id),
+      noSpace: () => (recorder.isFull() ? noSpace : null),
       refusal: () => (runnerAtWork() || starting ? "The site is drawing for this person right now. Let it finish, or ask them to press Stop there." : noMore()),
       makeRoom: async () => {
         runner.halt();
@@ -202,7 +214,7 @@ export class Rooms {
         const wakes = msg.type === "nudge" ? !guests.onEasel() && !studio.stopped && !studio.paused : msg.type === "control" && msg.action === "resume";
         if (wakes && guests.isStarting()) return; // the easel is being cleared for it
         if (msg.type === "nudge" && studio.nudges.length >= NUDGES_WAITING) return;
-        const full = wakes && !atWork() ? this.full(user.id) : null;
+        const full = !wakes ? null : !guests.onEasel() && recorder.isFull() ? noSpace : !atWork() ? this.full(user.id) : null;
         if (full) return void studio.addFeed("system", full);
         return guests.onEasel() ? guestControls(msg) : controls(msg);
       },

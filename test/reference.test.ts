@@ -87,6 +87,12 @@ describe("reference image helpers", () => {
     await expect(assertSafePublicUrl("not a url")).rejects.toThrow(/valid/i);
   });
 
+  it("goes on to the next picture after one that can't be opened", async () => {
+    const broken = makePngBuffer(320, 200).subarray(0, 60);
+    const all = await Promise.allSettled([normalizeReferenceImage(broken, "broken.png"), ...[1, 2, 3].map((n) => normalizeReferenceImage(makePngBuffer(100 * n, 50), `${n}.png`))]);
+    expect(all.map((r) => (r.status === "fulfilled" ? r.value.image.width : "refused"))).toEqual(["refused", 100, 200, 300]);
+  });
+
   it("normalizes opaque images to JPEG, transparent images to PNG, downscales large images, and rejects invalid bytes", async () => {
     const opaque = await normalizeReferenceImage(makePngBuffer(320, 200, 1), "sketch.png");
     expect(opaque.image.mediaType).toBe("image/jpeg");
@@ -105,6 +111,10 @@ describe("reference image helpers", () => {
 
     await expect(normalizeReferenceImage(Buffer.alloc(0), "empty.png")).rejects.toThrow(/empty/i);
     await expect(normalizeReferenceImage(Buffer.from("not an image"), "bad.png")).rejects.toThrow(/image/i);
+
+    // An SVG is a program for the decoder to run, for as long as it likes
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>';
+    for (const text of [svg, `<?xml version="1.0"?>${svg}`, `GIF89a ${svg}`]) await expect(normalizeReferenceImage(Buffer.from(text), "drawing.png"), text).rejects.toThrow(/image/i);
 
     // Pre-decode header check rejects decompression bombs before calling loadImage
     const bombPng = Buffer.alloc(32);

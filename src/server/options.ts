@@ -48,7 +48,8 @@ Usage:
 
 Options for serve, mcp and draw:
   --port <n>            viewer port (default 4777; the next free port is used if taken)
-  --host <addr>         interface to bind (default 127.0.0.1)
+  --host <addr>         interface to bind (default 127.0.0.1). With any other, the viewer opens only with
+                        the link Easel prints, or with the key in $EASEL_ACCESS_KEY (16 characters or more)
   --open                open the viewer in your browser (mcp: on the first tool call)
   --canvas <preset>     landscape (1024x768), portrait (768x1024) or square (896x896)
   --paper <color>       paper color (default ${DEFAULT_PAPER})
@@ -103,6 +104,7 @@ site takes these, and needs EASEL_SECRET_KEY in the environment:
   --proxy-hops <n>      proxies in front that add an address to X-Forwarded-For (default $EASEL_PROXY_HOPS, or 0)
   --max-drawing <n>     drawings in the making at once, over all users (default 8)
   --max-recordings <n>  drawings a user can keep (default 200)
+  --max-storage <MB>    disk space for the drawings of one user (default 2048)
 `;
 
 // ---------------------------------------------------------------------- the settings
@@ -151,6 +153,7 @@ export interface SiteCommand {
   proxyHops: number;
   maxDrawing: number;
   maxRecordings: number;
+  maxStorageMb: number;
 }
 
 export interface ResetPasswordCommand {
@@ -246,6 +249,7 @@ export function parseCommand(argv: readonly string[]): Command {
         "proxy-hops": { type: "string" },
         "max-drawing": { type: "string" },
         "max-recordings": { type: "string" },
+        "max-storage": { type: "string" },
       });
       const port = integer("--port", v.port ?? (process.env.PORT || undefined), 4777, 1, 65535);
       return {
@@ -258,6 +262,7 @@ export function parseCommand(argv: readonly string[]): Command {
         proxyHops: integer("--proxy-hops", v["proxy-hops"] ?? (process.env.EASEL_PROXY_HOPS || undefined), 0, 0, 10),
         maxDrawing: integer("--max-drawing", v["max-drawing"], 8, 1, 1000),
         maxRecordings: integer("--max-recordings", v["max-recordings"], 200, 1, 100_000),
+        maxStorageMb: integer("--max-storage", v["max-storage"], 2048, 10, 10_000_000),
       };
     }
     case "reset-password": {
@@ -336,6 +341,7 @@ function appOptions(mode: Mode, v: SheetValues & ModelValues, defaultSpeed: numb
     mode,
     host: v.host?.trim() || "127.0.0.1",
     port: integer("--port", v.port, 4777, 1, 65535),
+    accessKey: accessKey(process.env.EASEL_ACCESS_KEY),
     sheet,
     speed: v.speed === undefined ? defaultSpeed : number("--speed", v.speed, 0, 64),
     maxMarks: integer("--max-marks", v["max-marks"], 1500, 1, 100_000),
@@ -354,6 +360,13 @@ function appOptions(mode: Mode, v: SheetValues & ModelValues, defaultSpeed: numb
       },
     },
   };
+}
+
+function accessKey(given: string | undefined): string | undefined {
+  const key = given?.trim();
+  if (!key) return undefined;
+  if (key.length < 16) throw new UsageError("EASEL_ACCESS_KEY is too easy to guess; use 16 characters or more");
+  return key;
 }
 
 function ollamaAddress(given: string | undefined): string {

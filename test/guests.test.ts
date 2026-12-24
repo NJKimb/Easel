@@ -13,6 +13,7 @@ import { PenDriver } from "../src/server/pen.js";
 import { clientName } from "../src/server/site/guests.js";
 import { startSite, type Site, type SiteOptions } from "../src/server/site/site.js";
 import { Studio } from "../src/server/studio.js";
+import { nearlyFill } from "./helpers/recordings.js";
 import { toSamples } from "./helpers/samples.js";
 
 let dir: string;
@@ -37,7 +38,7 @@ beforeEach(async () => {
   origin = `http://localhost:${port}`;
   options = {
     host: "127.0.0.1", port, publicUrl: new URL(origin), dataDir: join(dir, "data"), viewerDir: dir, secret: Buffer.alloc(32, 7), signupCode: null,
-    proxyHops: 0, maxDrawing: 8, maxRecordings: 200, checkKey: async (_p, key) => key,
+    proxyHops: 0, maxDrawing: 8, maxRecordings: 200, maxStorageMb: 2048, checkKey: async (_p, key) => key,
   };
   site = await startSite(options);
 });
@@ -270,6 +271,23 @@ describe("a user's own tool", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("a user whose drawings take up all their space", () => {
+  it("has the tool sign the drawing, and start no other", async () => {
+    await site.close();
+    site = await startSite({ ...options, maxStorageMb: 1 });
+    const ann = await person("ann");
+    const claude = await tool(ann.token);
+    nearlyFill(options.dataDir);
+    expect(await use(claude, "start_drawing", { request: "a line" })).toMatchObject({ isError: false });
+    expect(await use(claude, "draw", LINE)).toMatchObject({ isError: false });
+    await vi.waitFor(async () => expect(await use(claude, "draw", LINE)).toMatchObject({ isError: true, text: expect.stringContaining("call finish") }), { timeout: 5000 });
+    let signed = await use(claude, "finish", { title: "A line" });
+    if (!signed.text.includes("saved")) signed = await use(claude, "finish", { title: "A line" });
+    expect(signed.isError).toBe(false);
+    expect(await use(claude, "start_drawing", { request: "another" })).toMatchObject({ isError: true, text: expect.stringContaining("1 MB") });
   });
 });
 

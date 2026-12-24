@@ -95,7 +95,9 @@ A Google AI Pro subscription doesn't come with a key for the Gemini REST API, so
 
 To make one the default: `npm run serve -- --model antigravity:auto` (or `gemini-cli:auto`).
 
-How it works: Easel runs the CLI you chose in an empty temporary folder, set up to load only Easel's tools from a local MCP endpoint (`/mcp`) that needs a random token. Easel never reads the CLI's sign-in tokens.
+How it works: Easel runs the CLI you chose in an empty temporary folder, set up to load only Easel's tools from a local MCP endpoint (`/mcp`) that needs a random token. Easel never reads the CLI's sign-in tokens, and doesn't pass on the API keys and other secrets in its own environment, except Google's.
+
+Easel starts `agy` with settings that let it use Easel's tools and refuse it commands, files and web pages, whatever your own `agy` settings allow. They hold for that run only and are never saved. Two things they don't cover: `agy` has no setting yet that turns off its web search, and MCP servers that you have allowed in your own settings may stay allowed.
 
 ## Gemini API
 

@@ -5,7 +5,7 @@
 // (without upscaling), and are re-encoded as PNG (when any pixel is translucent) or JPEG
 // q90 (when opaque) so every model backend accepts them reliably.
 
-import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { createCanvas, loadImage, type Image } from "@napi-rs/canvas";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
@@ -230,6 +230,28 @@ function sanitizeLabel(label: string): string {
   return clean || "reference image";
 }
 
+const NOT_AN_IMAGE = "Could not read that file as an image. Try a PNG, JPEG, WebP, or GIF.";
+
+/** The smallest GIF there is, to put in the place of a picture that is done with. */
+const NOTHING = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+
+/** Let go of a decoded picture now. The garbage collector only sees a small object, and may take its time over 270 MB. */
+function release(img: Image): Promise<void> {
+  return new Promise((resolve) => {
+    img.onload = img.onerror = () => resolve();
+    img.src = NOTHING;
+  });
+}
+
+let decoding: Promise<unknown> = Promise.resolve();
+
+/** Open pictures one at a time, whoever they come from: a large one takes some 270 MB while it is open. */
+function oneAtATime<T>(job: () => Promise<T>): Promise<T> {
+  const done = decoding.then(job);
+  decoding = done.catch(() => undefined);
+  return done;
+}
+
 /** Decode, proportionally resize (<= MAX_REF_EDGE), and re-encode a reference image buffer. */
 export async function normalizeReferenceImage(
   buf: Buffer,
@@ -240,29 +262,30 @@ export async function normalizeReferenceImage(
   if (buf.length > MAX_REF_BYTES) {
     throw new Error(`The reference image is too large (max ${Math.round(MAX_REF_BYTES / (1024 * 1024))} MB).`);
   }
+  // Only these four kinds get as far as the decoder. It also knows others, and an SVG among them can
+  // hold drawing work without end, which would hold up everybody.
   const headerDims = readImageHeaderDimensions(buf);
-  if (
-    headerDims &&
-    (headerDims.width < 1 ||
-      headerDims.height < 1 ||
-      headerDims.width > MAX_DIMENSION ||
-      headerDims.height > MAX_DIMENSION ||
-      headerDims.width * headerDims.height > MAX_PIXELS)
-  ) {
-    throw new Error("The reference image has unsupported dimensions.");
-  }
+  if (!headerDims) throw new Error(NOT_AN_IMAGE);
+  if (!isSupportedSize(headerDims.width, headerDims.height)) throw new Error("The reference image has unsupported dimensions.");
+  return oneAtATime(async () => {
+    const img = await loadImage(buf).catch(() => {
+      throw new Error(NOT_AN_IMAGE);
+    });
+    try {
+      return await redraw(img, label, sourceUrl);
+    } finally {
+      await release(img);
+    }
+  });
+}
 
-  let img;
-  try {
-    img = await loadImage(buf);
-  } catch {
-    throw new Error("Could not read that file as an image. Try a PNG, JPEG, WebP, or GIF.");
-  }
+const isSupportedSize = (width: number, height: number) => width >= 1 && height >= 1 && width <= MAX_DIMENSION && height <= MAX_DIMENSION && width * height <= MAX_PIXELS;
+
+/** A decoded picture at the size and in the format every backend takes. */
+async function redraw(img: Image, label: string, sourceUrl: string | undefined): Promise<Omit<StoredReference, "id">> {
   const srcW = Math.round(img.width);
   const srcH = Math.round(img.height);
-  if (srcW < 1 || srcH < 1 || srcW > MAX_DIMENSION || srcH > MAX_DIMENSION || srcW * srcH > MAX_PIXELS) {
-    throw new Error("The reference image has unsupported dimensions.");
-  }
+  if (!isSupportedSize(srcW, srcH)) throw new Error("The reference image has unsupported dimensions.");
 
   const scale = Math.min(1, MAX_REF_EDGE / Math.max(srcW, srcH));
   const width = Math.max(1, Math.round(srcW * scale));

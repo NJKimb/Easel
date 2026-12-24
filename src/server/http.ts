@@ -1,7 +1,8 @@
 // Serves the viewer and pushes studio events to every open viewer over a WebSocket.
-// Bound to 127.0.0.1 unless told otherwise. The socket only accepts viewer controls
+// Bound to 127.0.0.1 unless told otherwise, and then it asks for a key. The socket only accepts viewer controls
 // (start, nudge, pause, speed); nothing a browser sends can draw on the canvas.
 
+import { createHash, randomBytes } from "node:crypto";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
@@ -17,6 +18,7 @@ import { openRaster } from "./ora.js";
 import { Playback } from "./playback.js";
 import type { Recorder } from "./recorder.js";
 import { fetchReferenceUrl, MAX_REF_BYTES, normalizeReferenceImage, type ReferenceStore } from "./reference.js";
+import { sameText } from "./same-text.js";
 import type { Studio } from "./studio.js";
 import { NothingDrawnError, timelapseProblem } from "./timelapse.js";
 import { BusyError, Timelapses } from "./timelapses.js";
@@ -39,6 +41,8 @@ export interface DeskOptions {
 export interface HubOptions extends DeskOptions {
   host: string;
   port: number;
+  /** what a browser has to bring; left out, one is made up if other computers can reach the host */
+  accessKey?: string;
 }
 
 /** The part of a hub that doesn't mind which server it is on. Whoever calls it has checked where the request comes from. */
@@ -55,6 +59,8 @@ export interface Desk {
 
 export interface Hub {
   url: string;
+  /** the address to open in a browser: with the access key, if there is one */
+  openUrl: string;
   close(): Promise<void>;
 }
 
@@ -78,12 +84,29 @@ const HELLO_IMAGES = 24;
 /** How long to gather news about the models before telling the viewers. */
 const CHOICES_PAUSE_MS = 250;
 
+const LOCKED = "This Easel can be reached from other computers, so it needs its key. Open the link it printed when it started, the one with ?key= in it.";
+
 export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
   const desk = createDesk(studio, opts);
+  const key = opts.accessKey ?? (isLoopback(opts.host) ? null : randomBytes(24).toString("base64url"));
+  // the cookie holds something made from the key, not the key: browsers send it to every port of this computer
+  const pass = key && createHash("sha256").update(`easel viewer ${key}`).digest("base64url");
+  /** Cookies don't mind the port, so its name says which Easel it is for. */
+  const cookieName = () => `easel-access-${port}`;
+  const letIn = (req: IncomingMessage) => pass === null || sameText(cookie(req, cookieName()) ?? "", pass);
+
   const server = createServer((req, res) => {
-    if (!parseTarget(req.url)) return reply(res, 400, "bad request");
+    const target = parseTarget(req.url);
+    if (!target) return reply(res, 400, "bad request");
     if (!trustedHost(req, opts.host)) return reply(res, 403, "forbidden");
     if (req.method !== "GET" && req.method !== "HEAD" && req.url !== "/mcp" && !sameOrigin(req)) return reply(res, 403, "forbidden");
+    const given = target.path === "/" ? target.query.get("key") : null;
+    if (key !== null && given !== null && sameText(given, key)) {
+      res.writeHead(303, { location: "/", "set-cookie": `${cookieName()}=${pass}; Path=/; HttpOnly; SameSite=Lax`, "cache-control": "no-store" });
+      return void res.end();
+    }
+    // /mcp has a token of its own, which the CLIs that Easel starts bring along
+    if (target.path !== "/mcp" && !letIn(req)) return reply(res, 401, LOCKED);
     void desk.handle(req, res);
   });
   const port = await listen(server, opts.host, opts.port);
@@ -93,10 +116,12 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
 
   server.on("upgrade", (req, socket, head) => {
     if (req.url !== "/ws" || !trustedHost(req, opts.host) || !sameOrigin(req)) return refuseUpgrade(socket, "403 Forbidden");
+    if (!letIn(req)) return refuseUpgrade(socket, "401 Unauthorized");
     desk.upgrade(req, socket, head);
   });
   return {
     url,
+    openUrl: key === null ? url : `${url}/?key=${encodeURIComponent(key)}`,
     close: () =>
       new Promise((resolve) => {
         desk.close();
@@ -295,6 +320,19 @@ function trustedHost(req: IncomingMessage, bound: string): boolean {
   if (!name) return false;
   const self = hostname().toLowerCase();
   return isIP(name) !== 0 || ["localhost", bound.toLowerCase(), self, `${self}.local`].includes(name);
+}
+
+/** Whether only this computer can reach a server on that host. */
+export function isLoopback(host: string): boolean {
+  return host.toLowerCase() === "localhost" || host === "::1" || (isIP(host) === 4 && host.startsWith("127."));
+}
+
+function cookie(req: IncomingMessage, name: string): string | undefined {
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const [k, v] = part.trim().split("=", 2);
+    if (k === name) return v;
+  }
+  return undefined;
 }
 
 /** Whether a request comes from Easel's own page, or from something that isn't a browser page at all. */

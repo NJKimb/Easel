@@ -1,9 +1,9 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ANTIGRAVITY_MODELS,
   antigravityName,
@@ -13,9 +13,11 @@ import {
   isGoogleCliModel,
   parseAgyModels,
   parseCliStreamLine,
+  runGoogleCli,
   writeAntigravityWorkspace,
   writeGeminiCliWorkspace,
 } from "../src/server/providers/google-cli-api.js";
+import { toolSpecs } from "../src/server/providers/common.js";
 import { createHttpMcpHandler } from "../src/server/mcp.js";
 import { PenDriver } from "../src/server/pen.js";
 import { Studio } from "../src/server/studio.js";
@@ -123,6 +125,11 @@ Available models:
       headers: { Authorization: "Bearer tok-agy" },
     });
     expect(readFileSync(join(agyDir, ".agents", "plugins", "easel", "rules", "AGENTS.md"), "utf8")).toBe("Use easel only.");
+    // agy's model would look this up in a file, which it isn't allowed to read
+    const guide = readFileSync(join(agyDir, ".agents", "plugins", "easel", "rules", "tools.md"), "utf8");
+    for (const { name, description } of toolSpecs()) expect(guide).toContain(`## ${name}\n\n${description}`);
+    expect(guide).toContain('"strokes"');
+    expect(Buffer.byteLength(guide)).toBeLessThan(24_000); // agy cuts off longer ones
 
     writeGeminiCliWorkspace(gemDir, { mcpUrl: "http://127.0.0.1:4777/mcp", mcpToken: "tok-gem" });
     const gemCfg = JSON.parse(readFileSync(join(gemDir, ".gemini", "settings.json"), "utf8"));
@@ -133,6 +140,35 @@ Available models:
     });
     expect(gemCfg.tools.exclude).toContain("run_shell_command");
     expect(gemCfg.tools.exclude).toContain("write_file");
+  });
+});
+
+describe("what a Google CLI may do", () => {
+  it("has agy draw and nothing else, without skipping permissions", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easel-test-agy-"));
+    writeFileSync(join(dir, "stub.mjs"), `import { writeFileSync } from "node:fs"; writeFileSync("seen.json", JSON.stringify({ argv: process.argv.slice(2), env: process.env }));`);
+    vi.stubEnv("ANTHROPIC_API_KEY", "sk-ant-not-for-google");
+    vi.stubEnv("GEMINI_API_KEY", "for-google");
+    const nothing = () => undefined;
+    try {
+      await runGoogleCli({
+        kind: "antigravity", dir, model: "auto", effort: "high", prompt: "draw", systemRules: "Draw.", mcpUrl: "http://127.0.0.1:1/mcp", mcpToken: "t",
+        signal: new AbortController().signal, command: { command: process.execPath, args: [join(dir, "stub.mjs")] },
+        onSessionId: nothing, onThinking: nothing, onText: nothing, onToolUse: nothing, onError: nothing, onUsage: nothing,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+    const seen = readFileSync(join(dir, "seen.json"), "utf8");
+    rmSync(dir, { recursive: true, force: true });
+    const { argv, env } = JSON.parse(seen) as { argv: string[]; env: Record<string, string> };
+    expect(argv.join(" ")).not.toMatch(/dangerously|skip-permissions/);
+    const { permissions } = JSON.parse(argv[argv.indexOf("--settings") + 1]);
+    expect(permissions.allow).toEqual(["mcp(easel_easel/*)"]);
+    expect(permissions.deny).toEqual(expect.arrayContaining(["command(*)", "read_file(*)", "write_file(*)"]));
+    expect(env.ANTHROPIC_API_KEY).toBeUndefined();
+    expect(env.GEMINI_API_KEY).toBe("for-google");
+    expect(env.PATH ?? env.Path).toBeTruthy();
   });
 });
 

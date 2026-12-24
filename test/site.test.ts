@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import type { ServerMsg } from "../src/shared/protocol.js";
+import { nearlyFill } from "./helpers/recordings.js";
 import { parseCommand } from "../src/server/options.js";
 import { CodexProvider } from "../src/server/providers/codex.js";
 import { ClaudeProvider } from "../src/server/providers/claude.js";
@@ -93,7 +94,7 @@ async function artist(name: string) {
 async function start(over: Partial<SiteOptions> = {}): Promise<Site> {
   return startSite({
     host: "127.0.0.1", port: 0, publicUrl: new URL(ORIGIN), dataDir: join(dir, "data"), viewerDir, secret, signupCode: "come in",
-    proxyHops: 0, maxDrawing: 8, maxRecordings: 200, checkKey: async (_p, key) => key, ...over,
+    proxyHops: 0, maxDrawing: 8, maxRecordings: 200, maxStorageMb: 2048, checkKey: async (_p, key) => key, ...over,
   });
 }
 
@@ -276,6 +277,25 @@ describe("the website", () => {
     ann.send({ type: "control", action: "resume" });
     await vi.waitFor(() => expect(ann.heard.some((m) => m.type === "feed" && m.item.text.includes("in use"))).toBe(true));
     expect(states().at(-1)).toBe("stopped");
+  });
+
+  it("keeps only so much of a user's drawings", async () => {
+    await site.close();
+    site = await start({ maxStorageMb: 1 });
+    vi.stubGlobal("fetch", thinking);
+    const ann = await artist("ann");
+    nearlyFill(join(dir, "data"));
+    const bob = await artist("bob");
+    expect(await ann.draw()).toMatchObject({ ok: true });
+    const said = (who: typeof ann) => JSON.stringify(who.heard.filter((m) => m.type === "feed"));
+    for (let i = 0; i < 8; i++) ann.send({ type: "nudge", text: "more red ".repeat(100) });
+    await vi.waitFor(() => expect(said(ann)).toContain("Delete some under Drawings"), { timeout: 5000 });
+    await vi.waitFor(() => expect(ann.heard.findLast((m) => m.type === "status")).toMatchObject({ status: { state: "stopped" } }));
+    ann.heard.length = 0;
+    expect(await ann.draw()).toMatchObject({ ok: false, error: expect.stringContaining("1 MB") });
+    ann.send({ type: "control", action: "resume" });
+    await vi.waitFor(() => expect(said(ann)).toContain("Delete some under Drawings"));
+    expect(await bob.draw()).toMatchObject({ ok: true }); // it is each user's own
   });
 
   it("lets go of a paused drawing when its user leaves, and leaves nothing behind", async () => {
@@ -473,6 +493,8 @@ describe("the site command", () => {
   it("wants an address that is safe to send passwords to", () => {
     expect(parseCommand(["site", "--public-url", "https://easel.example.com"])).toMatchObject({ command: "site", openSignup: false, publicUrl: new URL("https://easel.example.com") });
     expect(parseCommand(["site", "--port", "5000", "--public-url", "http://localhost:5000"])).toMatchObject({ port: 5000 });
+    expect(parseCommand(["site", "--max-storage", "500"])).toMatchObject({ maxStorageMb: 500 });
+    expect(() => parseCommand(["site", "--max-storage", "0"])).toThrow(/max-storage/);
     for (const bad of ["http://easel.example.com", "easel.example.com", "https://example.com/easel"]) expect(() => parseCommand(["site", "--public-url", bad]), bad).toThrow(/public-url/);
   });
 });

@@ -88,7 +88,7 @@ To update, get the new code and run the same command again. A drawing in the mak
 
 ### Settings
 
-All the options are in `easel --help`. By default at most 8 drawings are in the making at once, and a user can keep 200.
+All the options are in `easel --help`. By default at most 8 drawings are in the making at once, and a user can keep 200, which may take up 2048 MB together (`--max-storage`). An ordinary drawing takes a few MB. Easel doesn't watch the disk as a whole, so choose a limit that leaves room for all your users.
 
 ## Looking after it
 
@@ -102,6 +102,7 @@ All the options are in `easel --help`. By default at most 8 drawings are in the 
 - Linked keys are encrypted with AES-256-GCM, each tied to its user and service. They are opened only to call that service, never sent back to a browser, and never written to a recording.
 - A user's drawings use that user's keys only, never one from the server's environment.
 - Passwords are stored as scrypt hashes, and sign-ins and connection tokens as hashes. A sign-in lasts 30 days, or until the user signs out or changes the password.
+- Reference images have to be PNG, JPEG, WebP or GIF, and are opened one at a time, so nobody can take up all the memory with them.
 - In a browser, changes are only accepted from the site's own pages. A user's own tools need the connection token, and repeated wrong passwords are held off.
 
 Whoever runs the server can still read its memory and its secret, so users have to trust you with their keys. Suggest that they make a key just for Easel, with a spending limit.

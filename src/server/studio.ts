@@ -292,9 +292,9 @@ export class Studio {
     this.setStatus({ state: next });
   }
 
-  stop(): void {
+  stop(why = "Stopped by the person watching."): void {
     this.letGo();
-    this.addFeed("system", "Stopped by the person watching.");
+    this.addFeed("system", why);
     this.setStatus({ state: "stopped" });
   }
 

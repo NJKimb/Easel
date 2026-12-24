@@ -20,15 +20,19 @@ export const isSessionId = (id: string) => SESSION_ID.test(id);
 export interface ArchiveOptions {
   /** false erases a deleted recording instead of keeping it in .trash, where its owner couldn't get at it */
   keepTrash?: boolean;
+  /** how many bytes all the recordings together may take; left out, there is no limit */
+  maxBytes?: number;
 }
 
 export class Archive {
   /** session.json files already read, and the file time and size they were read at */
   private readonly known = new Map<string, { stamp: string; meta: SessionMeta | null }>();
+  /** sizes that had to be measured: of recordings that don't say, or that were cut short */
+  private readonly measured = new Map<string, number>();
 
   constructor(
     readonly root: string,
-    private readonly options: ArchiveOptions = {},
+    protected readonly options: ArchiveOptions = {},
   ) {}
 
   /** The recording being written right now, if any. */
@@ -50,6 +54,28 @@ export class Archive {
     }
     for (const id of this.known.keys()) if (!seen.has(id)) this.known.delete(id);
     return out.sort((a, b) => (a.startedAt < b.startedAt ? 1 : a.startedAt > b.startedAt ? -1 : 0));
+  }
+
+  /** What the recordings take on the disk, in bytes, leaving out the one that is being written. */
+  storedBytes(): number {
+    if (!existsSync(this.root)) return 0;
+    let total = 0;
+    const seen = new Set<string>();
+    for (const id of readdirSync(this.root)) {
+      if (!isSessionId(id) || id === this.current?.id) continue;
+      seen.add(id);
+      // one that wasn't ended properly has grown since it was last saved
+      const said = existsSync(join(this.root, id, IN_PROGRESS)) ? undefined : this.readMeta(id)?.bytes;
+      if (typeof said === "number") {
+        total += said;
+        continue;
+      }
+      let size = this.measured.get(id);
+      if (size === undefined) this.measured.set(id, (size = folderBytes(join(this.root, id))));
+      total += size;
+    }
+    for (const id of this.measured.keys()) if (!seen.has(id)) this.measured.delete(id);
+    return total;
   }
 
   /** One recording's session.json, or null if there is no such recording. */
@@ -126,6 +152,20 @@ export class Archive {
       return { ok: false, reason: "failed", error: `Could not move it to the trash: ${(err as Error).message}` };
     }
   }
+}
+
+/** The files in a folder and the folders in it. */
+function folderBytes(dir: string): number {
+  let total = 0;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      total += entry.isDirectory() ? folderBytes(path) : statSync(path).size;
+    }
+  } catch {
+    /* it is being deleted */
+  }
+  return total;
 }
 
 /** A session.json as the rest of Easel expects it, or null if it isn't one. The folder's name is the id. */

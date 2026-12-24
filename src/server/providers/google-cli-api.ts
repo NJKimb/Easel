@@ -9,6 +9,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { askCli, runCli } from "./cli-process.js";
+import { toolSpecs } from "./common.js";
 
 export const ANTIGRAVITY_PREFIX = "antigravity:";
 export const ANTIGRAVITY_MODELS = ["auto", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon", "gemini-4-hydrogen", "gemini-helium"];
@@ -89,6 +90,25 @@ const GEMINI_EXCLUDED_TOOLS = [
   "web_fetch",
 ];
 
+/**
+ * What Antigravity may do in a run for Easel: draw, and nothing else. A refusal holds whatever the
+ * person's own settings allow. Reading files has to be refused by name, or it goes ahead without
+ * asking. There is no rule yet that stops its web search.
+ */
+const ANTIGRAVITY_SETTINGS = {
+  toolPermission: "request-review",
+  permissions: {
+    allow: ["mcp(easel_easel/*)"],
+    deny: ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"],
+  },
+};
+
+/** The environment for a CLI, without the secrets of other programs: it has no use for them. */
+export function googleCliEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const secret = (name: string) => /KEY|TOKEN|SECRET|PASSW|CREDENTIAL/i.test(name) && !/^(GEMINI|GOOGLE|ANTIGRAVITY)_/i.test(name);
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !secret(name)));
+}
+
 // ------------------------------------------------------------------ discovery
 
 /** Parse model IDs printed by `agy models`, always keeping `"auto"` first. */
@@ -153,6 +173,19 @@ export function writeAntigravityWorkspace(dir: string, opts: { mcpUrl: string; m
     ),
   );
   writeFileSync(join(rulesDir, "AGENTS.md"), opts.rules);
+  writeFileSync(join(rulesDir, "tools.md"), toolGuide());
+}
+
+/** The tools and what they take. Antigravity has its model look that up in a file, and it can't read files here. */
+function toolGuide(): string {
+  const written = new Map<string, string>();
+  const tools = toolSpecs().map(({ name, description, parameters }) => {
+    const schema = JSON.stringify(parameters);
+    const same = written.get(schema);
+    if (!same) written.set(schema, name);
+    return `## ${name}\n\n${description}\n\nArguments: ${same ? `the same as for ${same}.` : `\n${schema}`}`;
+  });
+  return `# The tools of the easel_easel MCP server\n\nThis is all there is to know about them. Don't look for their descriptions in files: reading files is refused here.\n\n${tools.join("\n\n")}\n`;
 }
 
 /** Populate a temporary workspace so Gemini CLI connects only to Easel and excludes built-in shell/file tools. */
@@ -390,16 +423,16 @@ type Command = { command: string; args: string[]; env: NodeJS.ProcessEnv; shell?
 
 function antigravityCommand(opts: CliRunOptions): Command {
   writeAntigravityWorkspace(opts.dir, { mcpUrl: opts.mcpUrl, mcpToken: opts.mcpToken, rules: opts.systemRules });
-  const args = ["-p", opts.prompt, "--output-format", "stream-json", "--dangerously-skip-permissions", "--disable-slash-commands"];
+  const args = ["-p", opts.prompt, "--output-format", "stream-json", "--settings", JSON.stringify(ANTIGRAVITY_SETTINGS), "--disable-slash-commands"];
   if (opts.model && opts.model !== "auto") args.push("--model", opts.model);
   if (ANTIGRAVITY_EFFORTS.includes(opts.effort)) args.push("--effort", opts.effort);
   if (opts.resumeId) args.push("--resume", opts.resumeId);
-  return { command: opts.command?.command ?? "agy", args: [...(opts.command?.args ?? []), ...args], env: process.env };
+  return { command: opts.command?.command ?? "agy", args: [...(opts.command?.args ?? []), ...args], env: googleCliEnv(process.env) };
 }
 
 function geminiCommand(opts: CliRunOptions): Command {
   writeGeminiCliWorkspace(opts.dir, { mcpUrl: opts.mcpUrl, mcpToken: opts.mcpToken, rules: opts.systemRules });
-  const env = { ...process.env };
+  const env = googleCliEnv(process.env);
   if (!env.GEMINI_API_KEY?.trim()) delete env.GEMINI_API_KEY;
   const windows = process.platform === "win32";
   const args = ["--output-format", "stream-json", "--approval-mode", "yolo", "--allowed-mcp-server-names", "easel"];

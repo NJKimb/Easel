@@ -53,10 +53,10 @@ export async function runDrawCommand(cmd: DrawCommand): Promise<number> {
   const results: DrawResult[] = [];
   try {
     await app.runner!.refreshModels().catch(() => undefined); // each backend explains itself when it is asked to draw
-    say(`Watch at ${app.url}`);
+    say(`Watch at ${app.openUrl}`);
     if (cmd.watch) {
       checkViewerBuilt();
-      openBrowser(app.url);
+      openBrowser(app.openUrl);
     }
     const names = new Set<string>();
     for (const [i, model] of cmd.models.entries()) {

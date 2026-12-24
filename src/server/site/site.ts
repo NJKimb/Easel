@@ -15,7 +15,7 @@ import { Limiter, network } from "./limits.js";
 import { checkKey, SERVICES } from "./links.js";
 import { Rooms } from "./rooms.js";
 import { Vault } from "./vault.js";
-import { sameText } from "./same-text.js";
+import { sameText } from "../same-text.js";
 
 export interface SiteOptions {
   host: string;
@@ -31,6 +31,7 @@ export interface SiteOptions {
   proxyHops: number;
   maxDrawing: number;
   maxRecordings: number;
+  maxStorageMb: number;
   /** stand-ins for tests */
   providers?: (user: User) => Providers;
   checkKey?: typeof checkKey;
@@ -72,6 +73,7 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
     publicUrl: opts.publicUrl.origin,
     maxDrawing: opts.maxDrawing,
     maxRecordings: opts.maxRecordings,
+    maxStorageMb: opts.maxStorageMb,
     providers: opts.providers,
   });
   const limiter = new Limiter(WINDOW_MS);

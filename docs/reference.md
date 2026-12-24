@@ -39,12 +39,14 @@ From the Easel folder, run them with npm and put the options after `--`, e.g. `n
 | Option | Default | |
 |---|---|---|
 | `--port <n>` | 4777 | the next free port is used if it's taken |
-| `--host <addr>` | 127.0.0.1 | interface to bind |
+| `--host <addr>` | 127.0.0.1 | interface to bind; see below before you change it |
 | `--open` | off | open the viewer in your browser (MCP mode: on the first tool call) |
 | `--canvas <preset>` | landscape | `landscape` 1024×768, `portrait` 768×1024 or `square` 896×896 |
 | `--paper <color>` | #fbf8f1 | paper color |
 | `--speed <x>` | 1 (draw: 0) | pen speed multiplier; 0 is instant |
 | `--sessions-dir <dir>` | sessions/ in the Easel folder | where recordings go |
+
+With `--host 0.0.0.0`, other devices on your network can open the viewer too. They need the link Easel prints when it starts, which has a key in it; put your computer's address in place of `127.0.0.1`. The key is new at each start unless you set one of 16 characters or more in `EASEL_ACCESS_KEY`. Whoever has the link can start drawings on your accounts, and it isn't encrypted on the way, so use this only on a network you trust. For anything more, there is [the website](hosting.md).
 
 **The model** (serve and draw)
 

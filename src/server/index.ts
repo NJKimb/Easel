@@ -11,7 +11,7 @@
 // This is only the front door: options.ts reads the command line and app.ts wires the
 // pieces together.
 
-import { checkViewerBuilt, log, openBrowser, serveStdio, startApp } from "./app.js";
+import { checkViewerBuilt, explainAccess, log, openBrowser, serveStdio, startApp } from "./app.js";
 import { checkModels, parseCommand, USAGE, UsageError, type ServeCommand } from "./options.js";
 import { Providers } from "./providers/index.js";
 
@@ -54,20 +54,21 @@ async function serve({ command, app: opts, open }: ServeCommand): Promise<number
   if (providers) checkModels(providers, [opts.model], opts.effort);
   checkViewerBuilt();
   const app = await startApp({ ...opts, providers });
-  log(`viewer: ${app.url}`);
+  log(`viewer: ${app.openUrl}`);
+  explainAccess(opts, app);
 
   let stop!: () => void;
   const stopped = new Promise<void>((r) => (stop = r));
   for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] as const) process.on(signal, stop);
 
   if (command === "mcp") {
-    await serveStdio(app, opts.sheet, open ? () => openBrowser(app.url) : undefined);
+    await serveStdio(app, opts.sheet, open ? () => openBrowser(app.openUrl) : undefined);
     log("MCP server ready on stdio");
     process.stdin.on("end", stop);
     process.stdin.on("close", stop);
   } else {
-    if (open) openBrowser(app.url);
-    log(`open ${app.url} and give the artist something to draw`);
+    if (open) openBrowser(app.openUrl);
+    log(`open ${app.openUrl} and give the artist something to draw`);
   }
 
   await stopped;

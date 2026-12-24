@@ -123,6 +123,8 @@ export interface SessionMeta {
   continuedFrom?: string | null;
   /** the generation of brushes that drew it (see generations.ts); recordings of the first don't say */
   brushes?: number;
+  /** what the recording takes on the disk, in bytes, as of the last save */
+  bytes?: number;
 }
 
 export type ServerMsg =

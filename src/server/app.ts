@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import type { Mode } from "../shared/protocol.js";
 import type { CanvasSpec } from "../shared/types.js";
 import { viewerControls } from "./controls.js";
-import { startHub, type Hub } from "./http.js";
+import { isLoopback, startHub, type Hub } from "./http.js";
 import { createHttpMcpHandler, startMcp } from "./mcp.js";
 import { PenDriver } from "./pen.js";
 import { DEFAULT_EFFORT, DEFAULT_MODEL, Providers, type ProviderOptions } from "./providers/index.js";
@@ -32,6 +32,8 @@ export interface AppOptions {
   mode: Mode;
   host: string;
   port: number;
+  /** what a browser has to bring to see the viewer; left out, one is made up when `host` is not this computer only */
+  accessKey?: string;
   sheet: CanvasSpec;
   /** pen speed multiplier; 0 is instant */
   speed: number;
@@ -61,6 +63,8 @@ export interface App {
   /** null in MCP mode, where the MCP client does the drawing */
   readonly runner: Runner | null;
   readonly url: string;
+  /** the address to open in a browser: with the access key, if there is one */
+  readonly openUrl: string;
   /** Stop drawing, save the recording, and let go of the port. */
   close(): Promise<void>;
 }
@@ -95,6 +99,7 @@ export async function startApp(opts: AppOptions): Promise<App> {
   const hub: Hub = await startHub(studio, {
     host: opts.host,
     port: opts.port,
+    accessKey: opts.accessKey,
     viewerDir: join(ROOT, "dist", "viewer"),
     recorder,
     references,
@@ -112,6 +117,7 @@ export async function startApp(opts: AppOptions): Promise<App> {
     env,
     runner,
     url: hub.url,
+    openUrl: hub.openUrl,
     close: async () => {
       runner?.halt();
       recorder.end();
@@ -125,7 +131,14 @@ export async function startApp(opts: AppOptions): Promise<App> {
 
 /** Offer the tools to an MCP client over stdio. Each new sheet it starts looks like `sheet`. */
 export function serveStdio(app: App, sheet: CanvasSpec, openViewer?: () => void): Promise<void> {
-  return startMcp(app.studio, app.env, { version: VERSION, recorder: app.recorder, sheet, viewerUrl: app.url, openViewer });
+  return startMcp(app.studio, app.env, { version: VERSION, recorder: app.recorder, sheet, viewerUrl: app.openUrl, openViewer });
+}
+
+/** Say how other computers get in, when they can, and what that means. */
+export function explainAccess({ host }: AppOptions, app: App): void {
+  if (isLoopback(host)) return;
+  log("Other computers on your network can reach this Easel, but only with the key in that link. Put this computer's name or address in place of the one in the link.");
+  if (app.runner) log("Whoever has the link can start drawings on your accounts, and it travels unencrypted, so use it only on a network you trust.");
 }
 
 /** Say so when the viewer hasn't been built: everything works but the page to watch on. */

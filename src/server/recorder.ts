@@ -20,6 +20,8 @@ export type NewSession = Pick<SessionMeta, "id" | "mode" | "prompt" | "model" | 
 
 /** How often a drawing in progress is saved, so a crash loses little of how it stood. */
 const AUTOSAVE_MS = 15_000;
+/** Past the limit there is still room for the last words of a drawing. After that nothing more is written down. */
+const LAST_WORDS_BYTES = 4 * 1024 * 1024;
 /** The runner has let go of the drawing, at least for now. */
 const RESTING: readonly ActivityState[] = ["waiting", "stopped", "error"];
 
@@ -36,10 +38,19 @@ export class Recorder extends Archive {
 
   private closed = false;
 
+  /** bytes in events.jsonl and files/, and in final.png */
+  private written = 0;
+  private pictureBytes = 0;
+  private toldFull = false;
+  /** what the other recordings take; counted when this one began */
+  private others = 0;
+
   constructor(
     private readonly studio: Studio,
     root: string,
     options?: ArchiveOptions,
+    /** called when the recordings have reached the limit in the options, once for each drawing */
+    private readonly onFull?: () => void,
   ) {
     super(root, options);
     studio.on((e) => this.onEvent(e));
@@ -47,6 +58,22 @@ export class Recorder extends Archive {
 
   override get current(): SessionMeta | null {
     return this.meta;
+  }
+
+  /** Whether the recordings have reached the limit. Looks again at what is on the disk: some may have been deleted. */
+  isFull(): boolean {
+    const { maxBytes } = this.options;
+    if (maxBytes === undefined) return false;
+    // while one is being recorded the others don't grow
+    if (this.meta && this.usedBytes() < maxBytes) return false;
+    this.others = this.storedBytes();
+    const full = this.usedBytes() >= maxBytes;
+    if (!full) this.toldFull = false;
+    return full;
+  }
+
+  private usedBytes(): number {
+    return this.others + (this.meta ? this.written + this.pictureBytes : 0);
   }
 
   static newId(label: string): string {
@@ -98,6 +125,9 @@ export class Recorder extends Archive {
       brushes: BRUSH_GENERATION,
     };
     this.dir = join(this.root, meta.id);
+    this.written = this.pictureBytes = 0;
+    this.toldFull = false;
+    this.others = this.options.maxBytes === undefined ? 0 : this.storedBytes();
     this.fileCount = 0;
     this.stencilFiles.clear();
     this.settleTimer();
@@ -127,7 +157,7 @@ export class Recorder extends Archive {
     this.saves++;
     this.settleTimer();
     try {
-      writeWhole(join(this.dir, "final.png"), this.studio.view().encodeSync("png"));
+      this.savePicture(this.dir, this.studio.view().encodeSync("png"));
     } catch (err) {
       console.error("[easel] could not save the final picture:", err);
     }
@@ -145,10 +175,15 @@ export class Recorder extends Archive {
     this.saveMeta();
     try {
       const png = await this.studio.view().encode("png");
-      if (this.saves === save) writeWhole(join(dir, "final.png"), png);
+      if (this.saves === save) this.savePicture(dir, png);
     } catch (err) {
       console.error("[easel] could not save the picture so far:", err);
     }
+  }
+
+  private savePicture(dir: string, png: Uint8Array): void {
+    writeWhole(join(dir, "final.png"), png);
+    this.pictureBytes = png.byteLength;
   }
 
   /** The picture is being saved: nothing is waiting to be. */
@@ -159,6 +194,7 @@ export class Recorder extends Archive {
 
   private saveMeta(): void {
     if (!this.meta) return;
+    this.meta.bytes = this.written + this.pictureBytes;
     try {
       writeWhole(join(this.dir, "session.json"), JSON.stringify(this.meta, null, 2));
     } catch (err) {
@@ -169,27 +205,8 @@ export class Recorder extends Archive {
   private onEvent(e: StudioEvent): void {
     if (!this.meta || e.type === "reset") return;
     const t = this.studio.elapsed();
-    let rec: Record<string, unknown> = e;
-    try {
-      if (e.type === "feed" && e.item.image?.startsWith("data:")) {
-        const image = this.saveDataUrl(e.item.image);
-        rec = { ...e, item: { ...e.item, image } };
-        if (e.item.kind === "prompt" && !image.startsWith("data:")) {
-          this.meta.reference = image;
-          this.saveMeta();
-        }
-      } else if (e.type === "layer_snapshot") {
-        rec = { ...e, png: this.saveDataUrl(e.png) };
-      } else if (e.type === "stencil") {
-        // the same mask may come out again later: it is one file
-        const url = this.stencilFiles.get(e.id) ?? this.saveDataUrl(e.png);
-        this.stencilFiles.set(e.id, url);
-        rec = { ...e, png: url };
-      }
-      appendFileSync(join(this.dir, "events.jsonl"), JSON.stringify({ t, ...rec }) + "\n");
-    } catch (err) {
-      console.error("[easel] could not record an event:", err);
-    }
+    const { maxBytes = Infinity } = this.options;
+    if (this.usedBytes() < maxBytes + LAST_WORDS_BYTES) this.write(e, t);
 
     if (e.type !== "speed") this.meta.elapsedMs = t;
     if (e.type !== "speed" && e.type !== "pen") this.timer ??= setTimeout(() => void this.autosave(), AUTOSAVE_MS).unref();
@@ -206,6 +223,41 @@ export class Recorder extends Archive {
       this.meta.finishedAt = new Date().toISOString();
       this.saveFinal();
     }
+    if (!this.toldFull && this.usedBytes() >= maxBytes) {
+      this.toldFull = true;
+      // not from in here: whoever hears of it stops the drawing, which is an event too
+      const { meta } = this;
+      setImmediate(() => {
+        if (this.meta === meta && this.isFull()) this.onFull?.();
+      });
+    }
+  }
+
+  /** Add an event to events.jsonl, with the images in it as files of their own. */
+  private write(e: StudioEvent, t: number): void {
+    let rec: Record<string, unknown> = e;
+    try {
+      if (e.type === "feed" && e.item.image?.startsWith("data:")) {
+        const image = this.saveDataUrl(e.item.image);
+        rec = { ...e, item: { ...e.item, image } };
+        if (this.meta && e.item.kind === "prompt" && !image.startsWith("data:")) {
+          this.meta.reference = image;
+          this.saveMeta();
+        }
+      } else if (e.type === "layer_snapshot") {
+        rec = { ...e, png: this.saveDataUrl(e.png) };
+      } else if (e.type === "stencil") {
+        // the same mask may come out again later: it is one file
+        const url = this.stencilFiles.get(e.id) ?? this.saveDataUrl(e.png);
+        this.stencilFiles.set(e.id, url);
+        rec = { ...e, png: url };
+      }
+      const line = Buffer.from(JSON.stringify({ t, ...rec }) + "\n");
+      appendFileSync(join(this.dir, "events.jsonl"), line);
+      this.written += line.byteLength;
+    } catch (err) {
+      console.error("[easel] could not record an event:", err);
+    }
   }
 
   /** Write a data URL to files/ and return the URL the viewer can load it from. */
@@ -214,7 +266,9 @@ export class Recorder extends Archive {
     if (!m || !this.meta) return url;
     const ext = m[1] === "jpeg" ? "jpg" : m[1];
     const name = `${String(++this.fileCount).padStart(5, "0")}.${ext}`;
-    writeFileSync(join(this.dir, "files", name), Buffer.from(m[2], "base64"));
+    const bytes = Buffer.from(m[2], "base64");
+    writeFileSync(join(this.dir, "files", name), bytes);
+    this.written += bytes.byteLength;
     return `/api/sessions/${encodeURIComponent(this.meta.id)}/files/${name}`;
   }
 }

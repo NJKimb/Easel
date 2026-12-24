@@ -63,6 +63,8 @@ export interface GuestDeps {
   refusal(): string | null;
   /** why the site has no place for a drawing now, if it has none */
   full(): string | null;
+  /** why nothing more of this user's can be kept, if it can't */
+  noSpace(): string | null;
   /** the easel is about to be taken: whoever is winding down there lets go first */
   makeRoom(): Promise<void>;
 }
@@ -243,6 +245,8 @@ export class Guests {
     if (c.epoch === null) return START_FIRST;
     if (c.epoch !== studio.epoch) return REPLACED;
     if (studio.stopped) return STOPPED;
+    const noSpace = tool === "finish" ? null : this.deps.noSpace();
+    if (noSpace) return `${noSpace} Tell the person, and call finish to sign the drawing as it is.`;
     return this.calls > MAX_CALLS + (tool === "finish" ? SIGNING_CALLS : 0) ? USED_UP : null;
   }
 
