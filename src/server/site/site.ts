@@ -135,6 +135,8 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       const links = new Map(accounts.links(user.id).map((l) => [l.provider, l]));
       const info: AccountInfo = {
         email: user.email,
+        mcpUrl: `${origin}/mcp`,
+        toolsSince: accounts.toolTokenSince(user.id),
         services: LINKABLE.map((id) => ({ id, label: SERVICES[id].label, keysPage: SERVICES[id].keysPage, ending: links.get(id)?.ending ?? null, linkedAt: links.get(id)?.linkedAt ?? null })),
       };
       return replyJson(res, 200, info);
@@ -153,6 +155,12 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       rooms.peek(user.id)?.desk.refreshChoices();
       return replyJson(res, 200, { ok: true });
     }
+    if (path === "/api/account/tools" && (method === "POST" || method === "DELETE")) {
+      const token = method === "POST" ? accounts.newToolToken(user.id) : null;
+      if (!token) accounts.dropToolToken(user.id);
+      await rooms.peek(user.id)?.guests.close(); // whatever is connected used the old one
+      return replyJson(res, 200, token ? { token } : { ok: true });
+    }
     /** Changing the password and deleting the account ask for the password again. */
     const confirm = async (password: string) => {
       countTry(req, user.email);
@@ -164,6 +172,7 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       await confirm(text(body, "current"));
       await accounts.setPassword(user.id, text(body, "next"));
       signIn(res, user); // everybody is signed out, but whoever changed it may stay
+      await rooms.peek(user.id)?.guests.close();
       return hangUp();
     }
     if (path === "/api/account/delete" && method === "POST") {
@@ -175,6 +184,18 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       return replyJson(res, 200, { ok: true });
     }
     replyJson(res, 404, { error: "There is no such thing here." });
+  };
+
+  // -------------------------------------------------------------- the users' own tools
+
+  /** Requests of Claude Code, Codex and the like. They come with a token and never with a cookie. */
+  const tools = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+    // a browser says where a request comes from, and no page has any business here
+    if (req.headers.origin !== undefined && req.headers.origin !== origin) return replyJson(res, 403, { error: "forbidden" });
+    const token = /^Bearer (\S{1,200})$/i.exec(req.headers.authorization ?? "")?.[1];
+    const user = token ? accounts.whoseTool(token) : null;
+    if (!user) return replyJson(res, 401, { error: `This connection token is missing or no longer works. Make a new one at ${origin} under Account.` });
+    await rooms.for(user).guests.handle(req, res);
   };
 
   // -------------------------------------------------------------- the front door
@@ -189,6 +210,7 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
     if (path === "/healthz") return reply(res, 200, "ok"); // the hosting service asks by its own name
     for (const [name, value] of Object.entries(headers)) res.setHeader(name, value);
     if (!ours(req)) return reply(res, 403, "forbidden");
+    if (path === "/mcp") return tools(req, res);
     // another site can make a browser send a request here with its cookie, but not with our origin
     if (req.method !== "GET" && req.method !== "HEAD" && req.headers.origin !== origin) return replyJson(res, 403, { error: "forbidden" });
     if (PUBLIC_FILES.includes(path) && req.method === "GET") return serveFile(res, join(opts.viewerDir, path));

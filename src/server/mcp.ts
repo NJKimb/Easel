@@ -25,6 +25,10 @@ export interface McpHooks {
   beforeCall?: (tool: string) => string | null;
   /** why this connection may no longer draw (its drawing has been replaced), if so */
   refuse?: () => string | null;
+  /** after every tool call that beforeCall heard of, however it ended */
+  afterCall?: () => void;
+  /** what the client is told about the server, in place of the artist's briefing */
+  instructions?: string;
   /** the artist signed the piece */
   onFinish?: (finished: { title: string; statement: string | null }) => void;
 }
@@ -35,7 +39,7 @@ export interface McpHooks {
  * left as it is.
  */
 export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHooks, version: string, samplingCritic = true): McpServer {
-  const server = new McpServer({ name: "easel", version }, { instructions: artistBriefing(studio.width, studio.height, "mcp", Boolean(studio.reference)) });
+  const server = new McpServer({ name: "easel", version }, { instructions: hooks.instructions ?? artistBriefing(studio.width, studio.height, "mcp", Boolean(studio.reference)) });
 
   if (samplingCritic) {
     // without sampling, the finish tool asks the artist to review the piece itself
@@ -87,11 +91,15 @@ export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHoo
         let refused = hooks.refuse?.();
         if (refused) return no(refused);
         const note = hooks.beforeCall?.(tool.name) ?? null;
-        refused = hooks.refuse?.(); // this may have been one call too many
-        if (refused) return no(refused);
-        const r = await runTool(tool.name, args, env);
-        if (r.finished) hooks.onFinish?.(r.finished);
-        return toMcp(note ? { ...r, content: [{ type: "text", text: note }, ...r.content] } : r);
+        try {
+          refused = hooks.refuse?.(); // this may have been one call too many
+          if (refused) return no(refused);
+          const r = await runTool(tool.name, args, env);
+          if (r.finished) hooks.onFinish?.(r.finished);
+          return toMcp(note ? { ...r, content: [{ type: "text", text: note }, ...r.content] } : r);
+        } finally {
+          hooks.afterCall?.();
+        }
       },
     );
   }

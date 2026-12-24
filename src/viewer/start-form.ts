@@ -252,7 +252,7 @@ $("start-close").addEventListener("click", closeStartForm);
 /** A fresh connection: offer the server's models, or hide the form when an MCP client does the drawing. */
 export function setupStartForm(msg: Extract<ServerMsg, { type: "hello" }>): void {
   status = msg.status;
-  if (msg.mode !== "runner" || !msg.runner) {
+  if ((msg.mode !== "runner" && !msg.hosted) || !msg.runner) {
     choices = null;
     place();
     return;

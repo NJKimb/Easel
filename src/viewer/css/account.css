@@ -152,3 +152,27 @@ body.door {
 .account-body details button {
   justify-self: start;
 }
+
+.tools-setup,
+#tools-commands,
+.tool-step {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tool-step {
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.tool-step pre {
+  margin: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--tint);
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

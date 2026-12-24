@@ -40,6 +40,8 @@ const stage = new Stage({ area: $("stage-area"), frame: $("stage-frame"), sheet:
 const feed = new Feed($("feed"));
 let ws: WebSocket | null = null;
 let mode: "runner" | "mcp" = "runner";
+/** a hosted Easel starts drawings itself, also after one by the person's own tool */
+let hosted = false;
 let status: Status | null = null;
 let speed = 1;
 /** a hello has arrived on the connection that is open now */
@@ -149,8 +151,9 @@ function hello(msg: Extract<ServerMsg, { type: "hello" }>): void {
   const another = status?.sessionId !== msg.status.sessionId;
   connected = true;
   mode = msg.mode;
-  showAccount(msg.hosted === true);
-  $("mode").textContent = msg.hosted ? "" : msg.mode === "mcp" ? "MCP" : "Built-in runner";
+  hosted = msg.hosted === true;
+  showAccount(hosted);
+  $("mode").textContent = hosted ? "" : msg.mode === "mcp" ? "MCP" : "Built-in runner";
   $("mode").title = msg.mode === "mcp" ? "Your MCP client is the artist" : "Easel runs the model you pick";
   if (another) viewport.fit();
   stage.setup(msg.canvas);
@@ -467,7 +470,7 @@ initReplays({
   showCounters,
   showTitle,
   backToLive: reconnect,
-  canStart: () => mode === "runner",
+  canStart: () => mode === "runner" || hosted,
   carryOn: startForm.continueFrom,
 });
 initGallery();

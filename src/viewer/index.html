@@ -288,6 +288,16 @@
         <h3>Linked services</h3>
         <p class="account-note">Link an API key to draw with that service's models. The service bills your drawings to you, separately from any Claude, ChatGPT or Google AI plan. Keys are stored encrypted, and only used for your own drawings.</p>
         <div id="account-keys"></div>
+        <h3>Your own tools</h3>
+        <p class="account-note">Draw with Claude Code, Codex or the Antigravity CLI on your computer, on the plan you use it with. Connect it once, then ask it to draw something with Easel, and watch here.</p>
+        <div id="account-tools" class="service">
+          <div class="service-head"><b id="tools-state"></b><button type="button" id="tools-new"></button><button type="button" id="tools-drop">Disconnect</button></div>
+          <div id="tools-setup" class="tools-setup hidden">
+            <p class="account-note">Follow the step for your tool. It holds a token that lets anybody who has it draw on your easel, and it is shown only this once.</p>
+            <div id="tools-commands"></div>
+          </div>
+          <p id="tools-message" class="hint hidden" role="alert"></p>
+        </div>
         <details>
           <summary>Change your password</summary>
           <form id="account-password" class="fields">

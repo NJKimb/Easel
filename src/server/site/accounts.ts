@@ -26,6 +26,8 @@ export class AccountError extends Error {}
 export const SESSION_DAYS = 30;
 export const PASSWORD_LENGTH = { min: 10, max: 200 } as const;
 const DAY_MS = 86_400_000;
+/** So that a token found in a file or a log says what it is. */
+const TOOL_TOKEN = "easel_";
 
 const SCHEMA = `
   CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
@@ -41,6 +43,11 @@ const SCHEMA = `
     expires_at INTEGER NOT NULL
   ) STRICT;
   CREATE INDEX IF NOT EXISTS sessions_by_user ON sessions(user_id);
+  CREATE TABLE IF NOT EXISTS tool_tokens (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+  ) STRICT;
   CREATE TABLE IF NOT EXISTS links (
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     provider TEXT NOT NULL,
@@ -100,12 +107,13 @@ export class Accounts {
     return row && right ? { id: row.id, email: row.email } : null;
   }
 
-  /** Set a new password and sign the user out everywhere. */
+  /** Set a new password, sign the user out everywhere, and disconnect their tools. */
   async setPassword(userId: string, password: string): Promise<void> {
     checkPassword(password);
     const hash = await hashPassword(password);
     this.db.prepare("UPDATE users SET password = ? WHERE id = ?").run(hash, userId);
     this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+    this.dropToolToken(userId);
   }
 
   /** Forget the user, with their sign-ins and linked keys. Their drawings are files, and somebody else's job. */
@@ -141,6 +149,30 @@ export class Accounts {
 
   closeSession(token: string): void {
     this.db.prepare("DELETE FROM sessions WHERE token_hash = ?").run(tokenHash(token));
+  }
+
+  // -------------------------------------------------------------- the user's own tools
+
+  /** A new token for the user's tools to connect with. The one before it stops working. */
+  newToolToken(userId: string): string {
+    const token = TOOL_TOKEN + randomBytes(32).toString("base64url");
+    this.db.prepare("INSERT OR REPLACE INTO tool_tokens (user_id, token_hash, created_at) VALUES (?, ?, ?)").run(userId, tokenHash(token), new Date().toISOString());
+    return token;
+  }
+
+  dropToolToken(userId: string): void {
+    this.db.prepare("DELETE FROM tool_tokens WHERE user_id = ?").run(userId);
+  }
+
+  /** When the user's token was made, or null if there is none. */
+  toolTokenSince(userId: string): string | null {
+    const row = this.db.prepare("SELECT created_at FROM tool_tokens WHERE user_id = ?").get(userId) as { created_at: string } | undefined;
+    return row?.created_at ?? null;
+  }
+
+  whoseTool(token: string): User | null {
+    const row = this.db.prepare("SELECT users.id, users.email FROM tool_tokens JOIN users ON users.id = tool_tokens.user_id WHERE token_hash = ?").get(tokenHash(token)) as User | undefined;
+    return row ? { id: row.id, email: row.email } : null;
   }
 
   // -------------------------------------------------------------- linked keys

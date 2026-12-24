@@ -17,6 +17,7 @@ import { Runner } from "../runner.js";
 import { Studio } from "../studio.js";
 import type { ToolEnv } from "../tools.js";
 import type { Accounts, User } from "./accounts.js";
+import { Guests } from "./guests.js";
 import { keySource } from "./links.js";
 
 const SHEET: CanvasSpec = { ...CANVAS_PRESETS.landscape, paper: DEFAULT_PAPER };
@@ -44,6 +45,8 @@ export interface RoomOptions {
 export interface Room {
   readonly desk: Desk;
   readonly runner: Runner;
+  /** the user's own tools, which draw here too */
+  readonly guests: Guests;
   readonly atWork: () => boolean;
   close(): Promise<void>;
 }
@@ -113,15 +116,34 @@ export class Rooms {
     const references = new ReferenceStore();
     const env: ToolEnv = { studio, pen, mode: "runner", imageFormat: "webp", glimpses: true, critique: true };
     const runner = new Runner(studio, pen, env, providers, { model: DEFAULT_MODEL, effort: DEFAULT_EFFORT, maxTurns: MAX_TURNS, liveInk: true });
-    const atWork = () => AT_WORK.includes(studio.status.state);
+    const runnerAtWork = () => !guests.onEasel() && AT_WORK.includes(studio.activity);
+    const atWork = () => runnerAtWork() || guests.atWork();
+    /** Why the user can't have another drawing now, whoever is to draw it. */
+    const noMore = (): string | null =>
+      recorder.list().length >= opts.maxRecordings
+        ? `You have ${opts.maxRecordings} drawings, which is as many as this site keeps. Delete some under Drawings first.`
+        : this.full(user.id);
+    const guests: Guests = new Guests({
+      studio,
+      pen,
+      recorder,
+      sheet: SHEET,
+      publicUrl: opts.publicUrl,
+      refusal: () => (runnerAtWork() ? "The site is drawing for this person right now. Let it finish, or ask them to press Stop there." : noMore()),
+      makeRoom: async () => {
+        runner.halt();
+        await runner.settled();
+      },
+    });
 
     const controls = viewerControls({ studio, recorder, references, runner, sheet: SHEET });
+    /** for a drawing by a connected tool: the runner has no part in it, and must not wake up over it */
+    const guestControls = viewerControls({ studio, recorder, runner: null, sheet: SHEET });
     const refusal = (msg: Extract<ClientMsg, { type: "start" }>): string | null => {
       const { model } = runner.resolve(msg.model, msg.effort);
       const info = providers.for(model)!.info();
       if (info.setupHint) return `There is no API key linked for ${info.label}. Open Account to link one, or pick another model.`;
-      if (recorder.list().length >= opts.maxRecordings) return `You have ${opts.maxRecordings} drawings, which is as many as this site keeps. Delete some under Drawings first.`;
-      return this.full(user.id);
+      return noMore();
     };
     const desk = createDesk(studio, {
       viewerDir: opts.viewerDir,
@@ -139,16 +161,18 @@ export class Rooms {
       onClientMessage: (msg): StartResult | Promise<StartResult> | void => {
         const error = msg.type === "start" ? refusal(msg) : null;
         if (error) return { ok: false, error };
-        return controls(msg);
+        return msg.type !== "start" && guests.onEasel() ? guestControls(msg) : controls(msg);
       },
     });
 
     return {
       desk,
       runner,
+      guests,
       atWork,
       close: async () => {
         desk.close();
+        await guests.close();
         runner.halt();
         await Promise.race([runner.settled(), new Promise((r) => setTimeout(r, GOODBYE_MS).unref())]);
         recorder.end();

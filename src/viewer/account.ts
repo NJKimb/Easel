@@ -30,7 +30,7 @@ export async function checkSignedIn(): Promise<void> {
 /** A new user has nothing to draw with yet, so begin with linking a key. */
 async function greet(): Promise<void> {
   const info = await load().catch(() => null);
-  if (info && !info.services.some((s) => s.ending) && !dialog.open) open(info);
+  if (info && !info.toolsSince && !info.services.some((s) => s.ending) && !dialog.open) open(info);
 }
 
 async function ask(path: string, method: string, body?: object): Promise<Response> {
@@ -45,6 +45,7 @@ const load = async () => (await (await ask("/api/account", "GET")).json()) as Ac
 function open(info: AccountInfo): void {
   $("account-email").textContent = info.email;
   $("account-keys").replaceChildren(...info.services.map(serviceRow));
+  showTools(info);
   if (!dialog.open) dialog.showModal();
 }
 
@@ -70,6 +71,75 @@ async function busy(form: HTMLElement, message: HTMLElement, job: () => Promise<
     message.className = "hint";
   }
   for (const b of buttons) b.disabled = false;
+}
+
+// ---------------------------------------------------------------- the person's own tools
+
+let mcpUrl = "";
+
+function showTools(info: AccountInfo): void {
+  mcpUrl = info.mcpUrl;
+  const on = info.toolsSince !== null;
+  $("tools-state").textContent = on ? "Token made" : "Not set up";
+  if (on) $("tools-state").textContent += ` on ${new Date(info.toolsSince!).toLocaleDateString()}`;
+  $("tools-new").textContent = on ? "Make a new token" : "Set up";
+  $("tools-drop").classList.toggle("hidden", !on);
+}
+
+/** What to type for each tool. The token has only letters, digits, - and _, so it needs no quoting. */
+export function toolCommands(url: string, token: string): { tool: string; how: string; text: string }[] {
+  return [
+    { tool: "Claude Code", how: "In a terminal:", text: `claude mcp add --transport http --scope user easel ${url} --header "Authorization: Bearer ${token}"` },
+    { tool: "Codex", how: "Add to ~/.codex/config.toml:", text: `[mcp_servers.easel]\nurl = "${url}"\nhttp_headers = { "Authorization" = "Bearer ${token}" }\ntool_timeout_sec = 300` },
+    { tool: "Antigravity CLI (agy)", how: "In a terminal:", text: `agy mcp add --type http -H "Authorization: Bearer ${token}" easel ${url}` },
+  ];
+}
+
+function setupSteps(token: string): HTMLElement[] {
+  return toolCommands(mcpUrl, token).map(({ tool, how, text }) => {
+    const step = el("div", "tool-step");
+    const head = el("div", "service-head");
+    const copy = el("button", "", "Copy");
+    copy.type = "button";
+    copy.setAttribute("aria-label", `Copy the setup for ${tool}`);
+    copy.addEventListener("click", () => {
+      navigator.clipboard.writeText(text).then(
+        () => (copy.textContent = "Copied"),
+        () => getSelection()?.selectAllChildren(code), // not allowed to: select it, so the person can
+      );
+    });
+    head.append(el("b", "", tool), copy);
+    const code = el("pre", "", text);
+    code.tabIndex = 0;
+    step.append(head, el("p", "account-note", how), code);
+    return step;
+  });
+}
+
+function initTools(): void {
+  const box = $("account-tools");
+  const setup = $("tools-setup");
+  $("tools-new").addEventListener("click", () => {
+    void busy(box, $("tools-message"), async () => {
+      const { token } = (await (await ask("/api/account/tools", "POST")).json()) as { token: string };
+      $("tools-commands").replaceChildren(...setupSteps(token));
+      setup.classList.remove("hidden");
+      showTools(await load());
+    });
+  });
+  $("tools-drop").addEventListener("click", () => {
+    void busy(box, $("tools-message"), async () => {
+      await ask("/api/account/tools", "DELETE");
+      hideSetup();
+      showTools(await load());
+    });
+  });
+}
+
+/** The token doesn't stay on the page once the person is done with it. */
+function hideSetup(): void {
+  $("tools-setup").classList.add("hidden");
+  $("tools-commands").replaceChildren();
 }
 
 /** One service: the key that is linked, or a box to paste one in. */
@@ -119,6 +189,7 @@ function serviceRow(s: LinkedService): HTMLElement {
 }
 
 export function initAccount(): void {
+  initTools();
   $("account-btn").addEventListener("click", () => void openFresh());
   $("account-close").addEventListener("click", () => dialog.close());
   // the start form's hints link here
@@ -138,7 +209,7 @@ export function initAccount(): void {
     void busy(password, $("account-password-message"), async () => {
       await ask("/api/account/password", "POST", { current, next });
       password.reset();
-      return "Your password is changed, and you are signed out everywhere else.";
+      return "Your password is changed, and you are signed out everywhere else. Tools you had connected need a new token.";
     });
   });
 
@@ -151,6 +222,7 @@ export function initAccount(): void {
     });
   });
   dialog.addEventListener("close", () => {
+    hideSetup();
     for (const form of [password, remove]) form.reset();
     for (const more of dialog.querySelectorAll("details")) more.open = false;
     for (const id of ["account-password-message", "account-delete-message"]) $(id).classList.add("hidden");

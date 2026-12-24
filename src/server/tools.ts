@@ -65,6 +65,8 @@ export interface ToolEnv {
   mode: Mode;
   imageFormat: ImageFormat;
   glimpses: boolean;
+  /** how long a call of an MCP client waits while the person has paused the drawing (default a minute) */
+  pauseLimitMs?: number;
   claimLiveInk?: (callId: string) => LiveInkClaim | null;
   /** how many of a draw call's strokes live ink has already put among the marks */
   liveMarks?: (callId: string) => number;
@@ -328,7 +330,7 @@ export async function runTool(name: string, rawInput: unknown, env: ToolEnv, cal
   const { epoch } = st;
   const run = st.exclusive(async () => {
     try {
-      const ok = await st.waitWhilePaused(env.mode === "mcp" ? 60_000 : Infinity);
+      const ok = await st.waitWhilePaused(env.mode === "mcp" ? (env.pauseLimitMs ?? 60_000) : Infinity);
       if (!ok) {
         return withFooter({ content: [text("The person watching has paused you. Wait a little, then call look to continue.")] }, env);
       }

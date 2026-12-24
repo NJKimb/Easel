@@ -13,4 +13,8 @@ export interface LinkedService {
 export interface AccountInfo {
   email: string;
   services: LinkedService[];
+  /** where the user's own tools connect */
+  mcpUrl: string;
+  /** when the token for them was made, or null if there is none */
+  toolsSince: string | null;
 }

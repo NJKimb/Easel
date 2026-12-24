@@ -118,6 +118,7 @@ export function beginDrawing({ studio, recorder, runner }: Easel, start: Drawing
   const { model, effort } = runner.resolve(start.model, start.effort);
   recorder.end();
   const id = recorder.freshId(prompt);
+  studio.mode = "runner";
   studio.reset(start.sheet, id);
   recorder.begin({ id, mode: studio.mode, prompt, model, effort, canvas: studio.spec, continuedFrom: earlier?.id ?? null });
   if (earlier) studio.layBase(earlier.layers);

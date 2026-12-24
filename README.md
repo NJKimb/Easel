@@ -69,7 +69,7 @@ npm run draw -- "a fox in the snow" --model claude-opus-5-6 --model ollama:qwen3
 
 ## As a website
 
-Easel can also run on a server, where people sign in, link their own Anthropic, OpenAI or Google API keys, and draw without installing anything. Each user has an easel and drawings of their own. See **[Hosting Easel](docs/hosting.md)**.
+Easel can also run on a server, where people sign in, link their own Anthropic, OpenAI or Google API keys, and draw without installing anything. They can also connect the Claude Code, Codex or Antigravity CLI on their computer and draw on the plan they have. Each user has an easel and drawings of their own. See **[Hosting Easel](docs/hosting.md)**.
 
 ## How it draws
 

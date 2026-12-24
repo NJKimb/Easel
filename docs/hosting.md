@@ -17,6 +17,23 @@ Each service bills its API to the user who owns the key, separately from any Cla
 
 Check each provider's current terms before you open the site to the public.
 
+## Drawing with one's own Claude Code, Codex or agy
+
+Users can also draw on the plan they already have. Their tool runs on their own computer, signed in as usual, and connects to the site over MCP. Under **Account**, **Your own tools**, the site makes a connection token and shows what to type for each tool:
+
+| Tool | Set up with |
+|---|---|
+| Claude Code | `claude mcp add --transport http --scope user easel https://easel.example.com/mcp --header "Authorization: Bearer <token>"` |
+| Codex | in `~/.codex/config.toml`, a `[mcp_servers.easel]` table with `url`, `http_headers` and `tool_timeout_sec` |
+| Antigravity CLI | `agy mcp add --type http -H "Authorization: Bearer <token>" easel https://easel.example.com/mcp` |
+
+Then they ask the tool for a drawing, such as "draw a fox in the snow with Easel", and watch it on the site. Any other MCP client that speaks Streamable HTTP and can send a header works the same way.
+
+- Drawings start from the tool, not from the site's **Start drawing** button. The site never starts anything on a user's computer, and never sees how the tool is signed in.
+- One drawing is on a user's easel at a time. **Stop**, **Pause** and messages on the site reach the tool at its next step.
+- A user has one token. A new one replaces it, and changing the password removes it. The token only lets a tool draw on that user's easel: it can't sign in, or read keys or earlier drawings.
+- Tools give up on a call that takes long, so after 35 seconds the pen finishes its strokes at once.
+
 ## Try it on your own computer
 
 You need Node.js 22.13 or later.

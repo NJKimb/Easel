@@ -58,6 +58,7 @@ src/server/
     command.ts        easel site and easel reset-password
     site.ts           the front door: checks every request, signing in, the account
     rooms.ts          a studio, recorder and runner for each user
+    guests.ts         the user's own Claude Code, Codex or agy, drawing over MCP
     accounts.ts       users, sign-ins and linked keys, in SQLite; vault.ts encrypts the keys
     links.ts          the services a user can link; limits.ts slows down guessing
 

@@ -117,6 +117,8 @@ export class Studio {
   private pausedFrom: Status["state"] | null = null;
   nudges: string[] = [];
   viewerUrl = "";
+  /** draw what is asked for at once, whatever speed the person chose: whoever asked can't wait much longer */
+  hurry = false;
 
   private listeners = new Set<(e: StudioEvent) => void>();
   private resumeWaiters = new Set<() => void>();
@@ -124,7 +126,8 @@ export class Studio {
 
   constructor(
     spec: CanvasSpec,
-    readonly mode: Mode,
+    /** who draws on this sheet; on a hosted Easel it can change from one sheet to the next */
+    public mode: Mode,
     public limits: StudioLimits,
   ) {
     this.status = {
@@ -145,6 +148,7 @@ export class Studio {
 
   reset(spec: CanvasSpec, sessionId: string | null = null): void {
     this.epoch++;
+    this.hurry = false;
     this.width = spec.width;
     this.height = spec.height;
     this.paper = spec.paper;

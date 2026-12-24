@@ -1,0 +1,235 @@
+// Drawing on a hosted Easel with a tool of one's own: Claude Code, Codex, the Antigravity CLI
+// or any MCP client connects from the user's computer with the user's connection token, and
+// its model draws in the user's room. The tool runs under whatever plan it is signed in to;
+// the site never sees that sign-in, and never starts anything on the user's computer.
+
+import { randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { z } from "zod";
+import { parseColor } from "../../shared/color.js";
+import { CANVAS_PRESETS, type CanvasSpec } from "../../shared/types.js";
+import { VERSION } from "../app.js";
+import { replyJson } from "../http.js";
+import { createEaselMcpServer } from "../mcp.js";
+import type { PenDriver } from "../pen.js";
+import { artistBriefing } from "../prompts.js";
+import type { Recorder } from "../recorder.js";
+import type { Studio } from "../studio.js";
+import type { ToolEnv } from "../tools.js";
+
+/** Clients start a connection for every chat and don't always say goodbye. */
+const MAX_CONNECTIONS = 10;
+/** A drawing whose tool hasn't called for this long is taken to be left. */
+const LEFT_MS = 5 * 60_000;
+/** Clients give up on a call after a while (Codex after 60 seconds), so the pen hurries before that. */
+const HURRY_MS = 35_000;
+const PAUSE_MS = 30_000;
+
+const START_FIRST = "Nothing is on the easel for you yet. Call start_drawing first.";
+const REPLACED = "This drawing is over: another one was started on the site. Stop now, and call start_drawing only if the person asks you for a new drawing.";
+
+/** What the tools call themselves when they connect. */
+const NAMES: [RegExp, string][] = [
+  [/^claude-code/i, "Claude Code"],
+  [/^codex/i, "Codex"],
+  [/antigravity|^agy/i, "Antigravity"],
+  [/^gemini-cli/i, "Gemini CLI"],
+];
+
+export function clientName(given: string | undefined): string {
+  const name = (given ?? "").replace(/[^\x20-\x7e]/g, "").trim().slice(0, 40);
+  return NAMES.find(([pattern]) => pattern.test(name))?.[1] ?? (name || "MCP client");
+}
+
+export interface GuestDeps {
+  studio: Studio;
+  pen: PenDriver;
+  recorder: Recorder;
+  sheet: CanvasSpec;
+  publicUrl: string;
+  /** why no drawing can be started now, if none can */
+  refusal(): string | null;
+  /** the easel is about to be taken: whoever is winding down there lets go first */
+  makeRoom(): Promise<void>;
+}
+
+interface Connection {
+  server: McpServer;
+  transport: StreamableHTTPServerTransport;
+  /** the sheet it draws on; null until it has started one */
+  epoch: number | null;
+  lastUsed: number;
+}
+
+export class Guests {
+  private readonly connections = new Map<string, Connection>();
+  /** the sheet that was put up for a connected tool, if the last one was */
+  private epoch: number | null = null;
+  private lastCall = 0;
+  /** when each call that is still running began */
+  private readonly running = new Set<{ since: number }>();
+  private hurrying: NodeJS.Timeout | null = null;
+  private starting = false;
+
+  constructor(private readonly deps: GuestDeps) {}
+
+  /** Whether the drawing on the easel is a connected tool's. */
+  onEasel(): boolean {
+    return this.epoch !== null && this.epoch === this.deps.studio.epoch;
+  }
+
+  /** Whether a connected tool is drawing now. */
+  atWork(now = Date.now()): boolean {
+    if (this.starting) return true;
+    if (!this.onEasel() || ["done", "stopped"].includes(this.deps.studio.activity)) return false;
+    return this.running.size > 0 || now - this.lastCall < LEFT_MS;
+  }
+
+  /** A request of a user whose token has been checked. */
+  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const given = req.headers["mcp-session-id"];
+    if (given !== undefined) {
+      const known = this.connections.get(String(given));
+      // the client connects anew when it hears this
+      if (!known) return replyJson(res, 404, { error: "unknown mcp session" });
+      known.lastUsed = Date.now();
+      return known.transport.handleRequest(req, res);
+    }
+    if (req.method !== "POST") return replyJson(res, 400, { error: "missing mcp-session-id" });
+    const connection = this.connect();
+    await connection.server.connect(connection.transport);
+    await connection.transport.handleRequest(req, res);
+    // it was no greeting, so nothing will ever come back to it
+    if (!connection.transport.sessionId) await connection.server.close();
+  }
+
+  async close(): Promise<void> {
+    if (this.hurrying) clearInterval(this.hurrying);
+    this.hurrying = null;
+    const all = [...this.connections.values()];
+    this.connections.clear();
+    await Promise.allSettled(all.map((c) => c.server.close()));
+  }
+
+  // -------------------------------------------------------------- one connection
+
+  private connect(): Connection {
+    const { studio, pen } = this.deps;
+    // an env of its own: the room's would have the user's API key pay for the review
+    const env: ToolEnv = { studio, pen, mode: "mcp", imageFormat: "png", glimpses: true, critique: true, pauseLimitMs: PAUSE_MS };
+    const calls: { since: number }[] = [];
+    const server = createEaselMcpServer(
+      studio,
+      env,
+      {
+        instructions: `Easel lets you draw by hand on a sheet of paper while a person watches at ${this.deps.publicUrl}. When they ask for a drawing, call start_drawing. It puts up a fresh sheet and tells you how to draw. Then make every mark yourself with the other tools, and call finish when the picture is complete.`,
+        refuse: () => this.refuse(connection),
+        beforeCall: () => {
+          studio.setStatus({ turn: studio.status.turn + 1 });
+          const call = { since: Date.now() };
+          calls.push(call);
+          this.began(call);
+          return null;
+        },
+        afterCall: () => this.ended(calls.shift()),
+      },
+      VERSION,
+    );
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (id) => {
+        this.connections.set(id, connection);
+        this.dropOldest();
+      },
+      onsessionclosed: (id) => void this.connections.delete(id),
+    });
+    const connection: Connection = { server, transport, epoch: null, lastUsed: Date.now() };
+    server.registerTool(
+      "start_drawing",
+      {
+        title: "Start a drawing",
+        description: "Put a fresh sheet on the easel for a new drawing, and get the briefing on how to draw. Call it once for each drawing the person asks for, before any other tool. An unfinished drawing of yours is kept as it is.",
+        inputSchema: {
+          request: z.string().min(1).max(4000).describe("what the person asked you to draw, in their words"),
+          canvas: z.enum(["landscape", "portrait", "square"]).optional().describe("the shape of the sheet (default landscape)"),
+          paper: z.string().max(40).optional().describe("paper color, as #rrggbb or a name such as cream"),
+        },
+        annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      },
+      async (args) => {
+        const said = await this.start(connection, args);
+        return { content: [{ type: "text" as const, text: said.text }], isError: !said.ok };
+      },
+    );
+    return connection;
+  }
+
+  private dropOldest(): void {
+    while (this.connections.size > MAX_CONNECTIONS) {
+      const [id, oldest] = [...this.connections].reduce((a, b) => (b[1].lastUsed < a[1].lastUsed ? b : a));
+      this.connections.delete(id);
+      void oldest.server.close().catch(() => undefined);
+    }
+  }
+
+  /** Why a connection may not touch the paper, if it may not. */
+  private refuse(c: Connection): string | null {
+    const { studio } = this.deps;
+    // a client that lost its connection comes back with a new one, and may go on with what nobody else holds
+    if (c.epoch === null && this.onEasel() && ![...this.connections.values()].some((o) => o !== c && o.epoch === studio.epoch)) c.epoch = studio.epoch;
+    if (c.epoch === null) return START_FIRST;
+    return c.epoch === studio.epoch ? null : REPLACED;
+  }
+
+  private async start(c: Connection, o: { request: string; canvas?: keyof typeof CANVAS_PRESETS; paper?: string }): Promise<{ ok: boolean; text: string }> {
+    const { studio, recorder, sheet, publicUrl } = this.deps;
+    const paper = o.paper === undefined ? sheet.paper : parseColor(o.paper);
+    if (!paper) return { ok: false, text: `"${o.paper}" is not a paper color. Use #rrggbb or a name such as cream.` };
+    if (this.starting || (this.atWork() && c.epoch !== studio.epoch)) return { ok: false, text: "Another tool of this person is drawing right now. Let it finish, or ask them to press Stop on the site." };
+    const why = this.deps.refusal();
+    if (why) return { ok: false, text: why };
+
+    this.starting = true;
+    try {
+      await this.deps.makeRoom();
+      const size = CANVAS_PRESETS[o.canvas ?? "landscape"];
+      const model = clientName(c.server.server.getClientVersion()?.name);
+      recorder.end();
+      const id = recorder.freshId(o.request);
+      studio.mode = "mcp";
+      studio.reset({ width: size.width, height: size.height, paper }, id);
+      studio.setStatus({ model, maxTurns: 0, state: "waiting" });
+      recorder.begin({ id, mode: "mcp", prompt: o.request, model, effort: null, canvas: studio.spec });
+      studio.addFeed("prompt", o.request);
+      this.epoch = c.epoch = studio.epoch;
+      this.lastCall = Date.now();
+    } finally {
+      this.starting = false;
+    }
+    return { ok: true, text: `Your sheet is up, and blank. The person can watch you draw at ${publicUrl}\n\n${artistBriefing(studio.width, studio.height, "mcp")}` };
+  }
+
+  // -------------------------------------------------------------- calls that take long
+
+  private began(call: { since: number }): void {
+    this.lastCall = Date.now();
+    this.running.add(call);
+    this.hurrying ??= setInterval(() => this.hurry(), 1000).unref();
+  }
+
+  private ended(call: { since: number } | undefined): void {
+    this.lastCall = Date.now();
+    if (call) this.running.delete(call);
+    this.hurry();
+    if (this.running.size || !this.hurrying) return;
+    clearInterval(this.hurrying);
+    this.hurrying = null;
+  }
+
+  /** Finish the strokes of a long call without showing the pen move, rather than have the client give up on it. */
+  private hurry(): void {
+    this.deps.studio.hurry = this.onEasel() && [...this.running].some((c) => Date.now() - c.since > HURRY_MS);
+  }
+}
