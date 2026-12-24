@@ -334,12 +334,51 @@ describe("a limit on what the recordings take up", () => {
     expect(new Archive(dir).storedBytes()).toBeLessThan(said);
   });
 
+  it("says so again when a drawing that got room reaches it once more", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easel-rec-"));
+    temps.push(dir);
+    const studio = new Studio(sheet, "runner", { maxMarks: 500, maxTurns: 50 });
+    const full = vi.fn();
+    const recorder = new Recorder(studio, dir, { maxBytes: 4 * MB }, { full });
+    const draw = async (label: string, mb: number) => {
+      if (label) recorder.begin({ id: recorder.freshId(label), mode: "runner", prompt: label, model: null, effort: null, canvas: studio.spec });
+      for (let i = 0; i < mb; i++) studio.addFeed("note", "x".repeat(MB));
+      await new Promise((r) => setImmediate(r));
+      return recorder.current!.id;
+    };
+    const old = await draw("old", 2);
+    await draw("new", 2);
+    expect(full).toHaveBeenCalledTimes(1);
+    expect(await recorder.discard(old)).toEqual({ ok: true });
+    expect(recorder.isFull()).toBe(false); // Resume asks this
+    await draw("", 1);
+    expect(full).toHaveBeenCalledTimes(1);
+    await draw("", 1);
+    expect(full).toHaveBeenCalledTimes(2);
+    recorder.end();
+  });
+
+  it("measures one whose last save failed", async () => {
+    const { dir, recorder, tool, begin } = easel();
+    begin("first");
+    await tool("draw", line(60));
+    const { id } = recorder.current!;
+    // a folder in the way of the new session.json
+    mkdirSync(join(dir, id, "session.json.tmp"));
+    const complaint = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    recorder.end();
+    expect(complaint).toHaveBeenCalled();
+    complaint.mockRestore();
+    expect(recorder.storedBytes() / size(join(dir, id))).toBeCloseTo(1, 1);
+    expect(await recorder.discard(id)).toEqual({ ok: true });
+  });
+
   it("says once that they have reached it, and soon writes nothing more", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easel-rec-"));
     temps.push(dir);
     const studio = new Studio(sheet, "mcp", { maxMarks: 500, maxTurns: 50 });
     const full = vi.fn();
-    const recorder = new Recorder(studio, dir, { maxBytes: 2 * MB }, full);
+    const recorder = new Recorder(studio, dir, { maxBytes: 2 * MB }, { full });
     const begin = () => recorder.begin({ id: recorder.freshId("big"), mode: "mcp", prompt: "big", model: null, effort: null, canvas: studio.spec });
     const write = async () => {
       studio.addFeed("note", "x".repeat(MB));

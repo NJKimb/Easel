@@ -22,6 +22,8 @@ export interface ControlDeps {
   runner: Runner | null;
   /** the sheet a drawing gets unless the start form picks another */
   sheet: CanvasSpec;
+  /** why a drawing can't begin after all, asked again once the earlier one it carries on with is ready */
+  refusal?: () => string | null;
 }
 
 export type StartResult = { ok: true } | { ok: false; error: string };
@@ -55,6 +57,8 @@ export function viewerControls(deps: ControlDeps): (msg: ClientMsg) => StartResu
     return earlierDrawing({ studio, recorder, runner }, msg.continueFrom).then((earlier) => {
       if (ticket !== starts) return { ok: false, error: "Another drawing was started in the meantime." };
       if (!earlier) return { ok: false, error: "That recording can't be opened, so there is nothing to carry on with." };
+      const error = deps.refusal?.();
+      if (error) return { ok: false, error };
       beginDrawing({ studio, recorder, runner }, { ...request, reference: request.reference ?? earlier.reference, sheet: earlier.sheet, earlier });
       return { ok: true };
     });

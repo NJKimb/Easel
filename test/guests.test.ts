@@ -213,6 +213,22 @@ describe("a user's own tool", () => {
     expect(await use(back, "draw", LINE)).toMatchObject({ isError: false });
   });
 
+  it("can sign a drawing it left while the site is full, but not go on with it", async () => {
+    await site.close();
+    site = await startSite({ ...options, maxDrawing: 1 });
+    const [ann, bob] = [await person("ann"), await person("bob")];
+    const first = await tool(ann.token);
+    await use(first, "start_drawing", { request: "a line" });
+    await use(first, "draw", LINE);
+    await (first.transport as StreamableHTTPClientTransport).terminateSession();
+    expect(await use(await tool(bob.token), "start_drawing", { request: "a dot" })).toMatchObject({ isError: false });
+    const back = await tool(ann.token);
+    expect(await use(back, "finish", {})).toMatchObject({ isError: true }); // no title: not signed, and no place won either
+    expect(await use(back, "draw", LINE)).toMatchObject({ isError: true, text: expect.stringContaining("in use") });
+    expect(await use(back, "finish", { title: "A line" })).toMatchObject({ isError: false, text: expect.stringContaining("Signed") });
+    expect(await use(back, "draw", LINE)).toMatchObject({ isError: true });
+  });
+
   it("starts anew after a goodbye, but doesn't touch what was signed", async () => {
     const ann = await person("ann");
     const first = await tool(ann.token);
@@ -291,7 +307,32 @@ describe("a user whose drawings take up all their space", () => {
   });
 });
 
+describe("calls that come in together", () => {
+  it("are each held to the space that is left when their turn comes", async () => {
+    await site.close();
+    site = await startSite({ ...options, maxStorageMb: 1 });
+    const ann = await person("ann");
+    const claude = await tool(ann.token);
+    nearlyFill(options.dataDir);
+    await use(claude, "start_drawing", { request: "lines" });
+    const all = await Promise.all(Array.from({ length: 12 }, () => use(claude, "draw", LINE)));
+    expect(all[0]!.isError).toBe(false);
+    expect(all.at(-1)).toMatchObject({ isError: true, text: expect.stringContaining("call finish") });
+  });
+});
+
 describe("small print", () => {
+  it("doesn't let a slow tool undo a stop", () => {
+    const studio = new Studio({ width: 200, height: 200, paper: "#ffffff" }, "runner", { maxMarks: 10, maxTurns: 10 });
+    studio.setStatus({ state: "looking" });
+    studio.stop();
+    studio.setStatus({ state: "thinking", turn: 3 });
+    studio.pause();
+    expect(studio.status).toMatchObject({ state: "stopped", turn: 3 });
+    studio.resume();
+    expect(studio.status.state).toBe("thinking");
+  });
+
   it("knows the tools by name, and makes a stranger's safe to show", () => {
     expect(["claude-code", "codex-mcp-client", "antigravity-cli", "gemini-cli-mcp-client", undefined, "  My\nclient "].map(clientName)).toEqual(["Claude Code", "Codex", "Antigravity", "Gemini CLI", "MCP client", "Myclient"]);
   });

@@ -120,7 +120,7 @@ export class Archive {
   async discard(id: string): Promise<{ ok: true } | { ok: false; reason: "missing" | "current" | "failed"; error: string }> {
     // match the folder's exact name: Windows would also open it under other spellings
     if (!isSessionId(id) || !existsSync(this.root) || !readdirSync(this.root).includes(id)) return { ok: false, reason: "missing", error: "There is no such recording." };
-    if (id === this.current?.id) return { ok: false, reason: "current", error: "That drawing is still on the easel. Start another one first, then delete it." };
+    if (id === this.current?.id) return { ok: false, reason: "current", error: "That drawing is still on the easel. Press Stop or start another one first, then delete it." };
     const trash = join(this.root, TRASH);
     try {
       mkdirSync(trash, { recursive: true });

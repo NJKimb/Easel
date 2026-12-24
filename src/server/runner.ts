@@ -194,6 +194,19 @@ export class Runner {
     this.start(d);
   }
 
+  /** Halt whoever is drawing now, and wait until they have let go. Somebody else may have begun by then. */
+  async letGo(): Promise<void> {
+    this.halt();
+    await this.drawing?.loop?.done;
+  }
+
+  /** Send the artist home, unless one is at work: a message or Resume no longer sets anybody to work on that drawing. */
+  dismiss(): boolean {
+    if (this.drawing?.loop) return false;
+    this.drawing = null;
+    return true;
+  }
+
   /** What the artist is asked to do. */
   private request(d: Drawing): string {
     return d.onSheet ? `Please carry on with the drawing that is already on your sheet: ${d.prompt}` : `Please draw: ${d.prompt}`;

@@ -22,6 +22,8 @@ export type NewSession = Pick<SessionMeta, "id" | "mode" | "prompt" | "model" | 
 const AUTOSAVE_MS = 15_000;
 /** Past the limit there is still room for the last words of a drawing. After that nothing more is written down. */
 const LAST_WORDS_BYTES = 4 * 1024 * 1024;
+/** How long to go by the last count of what is on the disk, when nothing is known to have changed. */
+const RECOUNT_MS = 5000;
 /** The runner has let go of the drawing, at least for now. */
 const RESTING: readonly ActivityState[] = ["waiting", "stopped", "error"];
 
@@ -42,15 +44,20 @@ export class Recorder extends Archive {
   private written = 0;
   private pictureBytes = 0;
   private toldFull = false;
-  /** what the other recordings take; counted when this one began */
+  /** what the other recordings take, and when that was counted */
   private others = 0;
+  private countedAt = -Infinity;
 
   constructor(
     private readonly studio: Studio,
     root: string,
     options?: ArchiveOptions,
-    /** called when the recordings have reached the limit in the options, once for each drawing */
-    private readonly onFull?: () => void,
+    private readonly on: {
+      /** the recordings have reached the limit in the options; called once for each drawing */
+      full?: () => void;
+      /** the drawing on the easel is to be deleted: take it down, and end() its recording. False if it has to stay. */
+      takeDown?: () => Promise<boolean>;
+    } = {},
   ) {
     super(root, options);
     studio.on((e) => this.onEvent(e));
@@ -65,11 +72,25 @@ export class Recorder extends Archive {
     const { maxBytes } = this.options;
     if (maxBytes === undefined) return false;
     // while one is being recorded the others don't grow
-    if (this.meta && this.usedBytes() < maxBytes) return false;
-    this.others = this.storedBytes();
+    if (!this.meta || this.usedBytes() >= maxBytes) this.count();
     const full = this.usedBytes() >= maxBytes;
     if (!full) this.toldFull = false;
     return full;
+  }
+
+  /** Count what the others take. They don't grow, so a recent count will do. */
+  private count(): void {
+    if (this.options.maxBytes === undefined || performance.now() - this.countedAt < RECOUNT_MS) return;
+    this.others = this.storedBytes();
+    this.countedAt = performance.now();
+  }
+
+  override async discard(id: string): ReturnType<Archive["discard"]> {
+    if (id === this.meta?.id) await this.on.takeDown?.();
+    const done = await super.discard(id);
+    this.countedAt = -Infinity;
+    if (this.meta) this.count();
+    return done;
   }
 
   private usedBytes(): number {
@@ -127,7 +148,8 @@ export class Recorder extends Archive {
     this.dir = join(this.root, meta.id);
     this.written = this.pictureBytes = 0;
     this.toldFull = false;
-    this.others = this.options.maxBytes === undefined ? 0 : this.storedBytes();
+    this.countedAt = -Infinity;
+    this.count();
     this.fileCount = 0;
     this.stencilFiles.clear();
     this.settleTimer();
@@ -141,9 +163,10 @@ export class Recorder extends Archive {
   /** Finish the current recording, saving the final picture. */
   end(): void {
     if (!this.meta) return;
-    this.saveFinal();
-    rmSync(join(this.dir, IN_PROGRESS), { force: true });
+    // without a session.json that says how large it is, the mark stays, and it gets measured
+    if (this.saveFinal()) rmSync(join(this.dir, IN_PROGRESS), { force: true });
     this.meta = null;
+    this.countedAt = -Infinity;
   }
 
   /** Finish, and never record again: the folder may be about to go. */
@@ -152,8 +175,9 @@ export class Recorder extends Archive {
     this.closed = true;
   }
 
-  saveFinal(): void {
-    if (!this.meta) return;
+  /** Save the picture and session.json as they stand. False if session.json could not be written. */
+  saveFinal(): boolean {
+    if (!this.meta) return false;
     this.saves++;
     this.settleTimer();
     try {
@@ -162,7 +186,7 @@ export class Recorder extends Archive {
       console.error("[easel] could not save the final picture:", err);
     }
     this.meta.marks = this.studio.marks.length;
-    this.saveMeta();
+    return this.saveMeta();
   }
 
   /** Save the picture as it stands without holding up the pen: it is encoded on another thread. */
@@ -192,13 +216,15 @@ export class Recorder extends Archive {
     this.timer = null;
   }
 
-  private saveMeta(): void {
-    if (!this.meta) return;
+  private saveMeta(): boolean {
+    if (!this.meta) return false;
     this.meta.bytes = this.written + this.pictureBytes;
     try {
       writeWhole(join(this.dir, "session.json"), JSON.stringify(this.meta, null, 2));
+      return true;
     } catch (err) {
       console.error("[easel] could not save session.json:", err);
+      return false;
     }
   }
 
@@ -228,7 +254,7 @@ export class Recorder extends Archive {
       // not from in here: whoever hears of it stops the drawing, which is an event too
       const { meta } = this;
       setImmediate(() => {
-        if (this.meta === meta && this.isFull()) this.onFull?.();
+        if (this.meta === meta && this.isFull()) this.on.full?.();
       });
     }
   }

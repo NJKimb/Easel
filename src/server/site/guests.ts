@@ -85,6 +85,8 @@ export class Guests {
   /** when each call that is still running began */
   private readonly running = new Set<{ since: number }>();
   private hurrying: NodeJS.Timeout | null = null;
+  /** the drawing has given up its place on a full site: it may still be signed, which doesn't win the place back */
+  private placeless = false;
   private starting = false;
   private greeting = 0;
   /** calls for the drawing on the easel */
@@ -110,7 +112,7 @@ export class Guests {
 
   /** Whether a connected tool takes one of the site's places for drawings. */
   busy(now = Date.now()): boolean {
-    return this.atWork(now) && (this.starting || this.running.size > 0 || (now - this.lastCall < BUSY_MS && this.held()));
+    return this.atWork(now) && (this.starting || (!this.placeless && (this.running.size > 0 || (now - this.lastCall < BUSY_MS && this.held()))));
   }
 
   /** Whether a connected tool is about to get the easel. */
@@ -175,7 +177,7 @@ export class Guests {
     const { studio, pen } = this.deps;
     // an env of its own: the room's would have the user's API key pay for the review. Without a
     // critic, the artist is asked to review the piece itself
-    const env: ToolEnv = { studio, pen, mode: "mcp", imageFormat: "png", glimpses: true, critique: true, pauseLimitMs: PAUSE_MS };
+    const env: ToolEnv = { studio, pen, mode: "mcp", imageFormat: "png", glimpses: true, critique: true, pauseLimitMs: PAUSE_MS, refuse: (tool) => this.noSpace(tool) };
     const { round } = this;
     const server = createEaselMcpServer(
       env,
@@ -185,6 +187,7 @@ export class Guests {
         began: () => {
           studio.setStatus({ turn: studio.status.turn + 1 });
           const call = { since: Date.now() };
+          if (this.placeless) studio.reviewed = true; // notes on it would ask for more drawing, so it is signed as it is
           this.began(call);
           return () => this.ended(call);
         },
@@ -234,16 +237,24 @@ export class Guests {
   private refuse(c: Connection, tool: string): string | null {
     const { studio } = this.deps;
     // a drawing that was left alone has given up its place, and needs one to go on; signing it takes none
-    const full = this.onEasel() && !studio.stopped && tool !== "finish" && !this.busy() ? this.deps.full() : null;
-    if (full && (c.epoch === null || c.epoch === studio.epoch)) return full;
+    if (this.onEasel() && !studio.stopped && !this.busy() && (c.epoch === null || c.epoch === studio.epoch)) {
+      const full = this.deps.full();
+      if (full && tool !== "finish") return full;
+      this.placeless = full !== null;
+    }
     // a client that lost its connection comes back with a new one, and may go on with what nobody else holds
     if (c.epoch === null && this.onEasel() && !["done", "stopped"].includes(studio.activity) && !this.held(c)) c.epoch = studio.epoch;
     if (c.epoch === null) return START_FIRST;
     if (c.epoch !== studio.epoch) return REPLACED;
     if (studio.stopped) return STOPPED;
-    const noSpace = tool === "finish" ? null : this.deps.noSpace();
-    if (noSpace) return `${noSpace} Tell the person, and call finish to sign the drawing as it is.`;
+    const noSpace = this.noSpace(tool);
+    if (noSpace) return noSpace;
     return this.calls > MAX_CALLS + (tool === "finish" ? SIGNING_CALLS : 0) ? USED_UP : null;
+  }
+
+  private noSpace(tool: string): string | null {
+    const why = tool === "finish" ? null : this.deps.noSpace();
+    return why && `${why} Tell the person, and call finish to sign the drawing as it is.`;
   }
 
   private async start(c: Connection, o: { request: string; canvas?: keyof typeof CANVAS_PRESETS; paper?: string }): Promise<{ ok: boolean; text: string }> {
@@ -256,6 +267,7 @@ export class Guests {
     if (why) return { ok: false, text: why };
 
     this.starting = true;
+    this.placeless = false;
     const { round } = this;
     try {
       await this.deps.makeRoom();

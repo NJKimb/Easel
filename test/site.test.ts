@@ -299,6 +299,51 @@ describe("the website", () => {
     expect(await bob.draw()).toMatchObject({ ok: true }); // it is each user's own
   });
 
+  it("lets a user delete the drawing on the easel once it has stopped", async () => {
+    vi.stubGlobal("fetch", thinking);
+    const ann = await artist("ann");
+    expect(await ann.draw()).toMatchObject({ ok: true });
+    const list = async () => JSON.parse((await ask("GET", "/api/sessions", { cookie: ann.cookie })).body) as { id: string }[];
+    const [{ id }] = await list();
+    const remove = () => ask("DELETE", `/api/sessions/${id}`, { cookie: ann.cookie });
+    expect(await remove()).toMatchObject({ status: 409, body: expect.stringContaining("Press Stop") });
+    ann.send({ type: "control", action: "stop" });
+    await vi.waitFor(() => expect(ann.heard.findLast((m) => m.type === "status")).toMatchObject({ status: { state: "stopped" } }));
+    ann.heard.length = 0;
+    expect((await remove()).status).toBe(200);
+    expect(await list()).toEqual([]);
+    expect(await ann.until("hello")).toMatchObject({ status: { state: "idle", sessionId: null }, feed: [] });
+    // nobody is there any more to carry on with it
+    ann.send({ type: "control", action: "resume" });
+    ann.send({ type: "nudge", text: "go on" });
+    await ann.until("feed");
+    expect(ann.heard.filter((m) => m.type === "status")).toEqual([]);
+    expect(await ann.draw()).toMatchObject({ ok: true });
+    expect(await list()).toHaveLength(1);
+  });
+
+  it("doesn't mix up deleting a drawing with starting the next", async () => {
+    vi.stubGlobal("fetch", thinking);
+    const ann = await artist("ann");
+    await ann.draw();
+    const list = async () => JSON.parse((await ask("GET", "/api/sessions", { cookie: ann.cookie })).body) as { id: string }[];
+    const [{ id }] = await list();
+    ann.send({ type: "control", action: "stop" });
+    await vi.waitFor(() => expect(ann.heard.findLast((m) => m.type === "status")).toMatchObject({ status: { state: "stopped" } }));
+    ann.heard.length = 0;
+    const [gone] = await Promise.all([ask("DELETE", `/api/sessions/${id}`, { cookie: ann.cookie }), ann.draw()]);
+    expect([200, 409]).toContain(gone.status);
+    // whichever came first, the new drawing is being made, and Stop and Resume still reach its artist
+    const last = () => ann.heard.findLast((m) => m.type === "status")!;
+    const current = (await list())[0]!.id;
+    expect(current).not.toBe(id);
+    for (const [action, state] of [["stop", "stopped"], ["resume", "thinking"]] as const) {
+      ann.send({ type: "control", action });
+      await vi.waitFor(() => expect(last()).toMatchObject({ status: { state, sessionId: current } }));
+    }
+    expect((await ask("DELETE", `/api/sessions/${current}`, { cookie: ann.cookie })).status).toBe(409);
+  });
+
   it("lets go of a paused drawing when its user leaves, and leaves nothing behind", async () => {
     vi.stubGlobal("fetch", thinking);
     const ann = await artist("ann");

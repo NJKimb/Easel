@@ -230,6 +230,10 @@ export class Studio {
       this.pausedFrom = patch.state;
       patch = { ...patch, state: "paused" };
     }
+    if (this.stopped && patch.state && !["stopped", "done", "error"].includes(patch.state)) {
+      // a tool that was still at it when the person pressed Stop doesn't set the artist to work again
+      patch = { ...patch, state: this.status.state };
+    }
     this.status = { ...this.status, ...patch, marks: this.marks.length };
     this.emit({ type: "status", status: this.status });
   }
@@ -259,7 +263,7 @@ export class Studio {
   // ------------------------------------------------------------ control
 
   pause(): void {
-    if (this.paused) return;
+    if (this.paused || this.stopped) return;
     this.paused = true;
     this.pausedFrom = this.status.state;
     this.addFeed("system", "Paused by the person watching.");

@@ -34,6 +34,8 @@ const KEEP_LESS_MS = 5 * 60_000;
 const PER_MINUTE = { nudge: 20, other: 120 };
 /** Messages that may wait for an artist who has stopped. */
 const NUDGES_WAITING = 20;
+/** Starts at once in one room. Carrying on with an earlier drawing rebuilds it first, and only the last start counts. */
+const MAX_STARTING = 3;
 /** How long to give a halted model to let go. */
 const GOODBYE_MS = 3000;
 
@@ -136,12 +138,28 @@ export class Rooms {
 
     const studio = new Studio(SHEET, "runner", { maxMarks: MAX_MARKS, maxTurns: MAX_TURNS });
     const pen = new PenDriver(studio);
-    const recorder: Recorder = new Recorder(studio, sessionsDir, { maxBytes: opts.maxStorageMb * 1024 * 1024 }, () => {
-      // a connected tool hears of it at its next call, and may still sign what it has
-      if (guests.onEasel()) return void studio.addFeed("system", noSpace);
-      studio.stop(noSpace);
-      runner.halt();
-      recorder.saveFinal();
+    const recorder: Recorder = new Recorder(studio, sessionsDir, { maxBytes: opts.maxStorageMb * 1024 * 1024 }, {
+      full: () => {
+        // a connected tool hears of it at its next call, and may still sign what it has
+        if (guests.onEasel()) return void studio.addFeed("system", noSpace);
+        studio.stop(noSpace);
+        runner.halt();
+        recorder.saveFinal();
+      },
+      takeDown: async () => {
+        const { epoch } = studio;
+        const over = () => studio.epoch === epoch && !starting && !guests.isStarting() && ["stopped", "done", "error"].includes(studio.activity);
+        if (!over()) return false;
+        // it may only just have been stopped
+        await runner.letGo();
+        await studio.exclusive(async () => undefined).catch(() => undefined);
+        // from here on nothing waits, so nobody can begin in between
+        if (!over() || !runner.dismiss()) return false;
+        recorder.end();
+        studio.mode = "runner";
+        studio.reset(SHEET);
+        return true;
+      },
     });
     const noSpace = `Your drawings take up ${opts.maxStorageMb} MB, which is as much as this site keeps for one person. Delete some under Drawings first.`;
     const references = new ReferenceStore();
@@ -174,12 +192,13 @@ export class Rooms {
       },
     });
 
-    const controls = viewerControls({ studio, recorder, references, runner, sheet: SHEET });
+    const controls = viewerControls({ studio, recorder, references, runner, sheet: SHEET, refusal: () => (recorder.isFull() ? noSpace : null) });
     /** for a drawing by a connected tool: the runner has no part in it, and must not wake up over it */
     const guestControls = viewerControls({ studio, recorder, runner: null, sheet: SHEET });
     const refusal = (msg: Extract<ClientMsg, { type: "start" }>): string | null => {
       const { model } = runner.resolve(msg.model, msg.effort);
       const info = providers.for(model)!.info();
+      if (starting >= MAX_STARTING) return "A drawing is being started already. Give it a moment.";
       if (guests.isStarting()) return "One of your own tools is starting a drawing right now.";
       if (info.setupHint) return `There is no API key linked for ${info.label}. Open Account to link one, or pick another model.`;
       return noMore();
