@@ -2,13 +2,14 @@
 services:
   easel:
     build: .
-    command: ["node", "dist/server/index.js", "site", "--host", "0.0.0.0", "--proxy-hops", "1"]
     restart: unless-stopped
     stop_grace_period: 20s
     environment:
       EASEL_PUBLIC_URL: https://${EASEL_DOMAIN:?set it in .env}
       EASEL_SECRET_KEY: ${EASEL_SECRET_KEY:?set it in .env}
-      EASEL_SIGNUP_CODE: ${EASEL_SIGNUP_CODE:?set it in .env}
+      EASEL_SIGNUP_CODE: ${EASEL_SIGNUP_CODE:-}
+      EASEL_OPEN_SIGNUP: ${EASEL_OPEN_SIGNUP:-}
+      EASEL_PROXY_HOPS: 1
     volumes:
       - easel:/data
 

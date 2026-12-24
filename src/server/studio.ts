@@ -293,11 +293,16 @@ export class Studio {
   }
 
   stop(): void {
+    this.letGo();
+    this.addFeed("system", "Stopped by the person watching.");
+    this.setStatus({ state: "stopped" });
+  }
+
+  /** Have whoever is drawing put the pen down, also in the middle of a stroke or a pause. */
+  letGo(): void {
     this.stopped = true;
     this.paused = false;
     this.wakeWaiters();
-    this.addFeed("system", "Stopped by the person watching.");
-    this.setStatus({ state: "stopped" });
   }
 
   /** Let everything waiting in waitWhilePaused look at the state again. */

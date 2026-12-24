@@ -3,7 +3,7 @@
 // API keys sealed by the vault. Nothing here can be turned back into a password or a cookie.
 
 import { createHash, randomBytes, scrypt, timingSafeEqual, type ScryptOptions } from "node:crypto";
-import { chmodSync } from "node:fs";
+import { chmodSync, closeSync, openSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import type { Linkable } from "../providers/index.js";
 import type { Vault } from "./vault.js";
@@ -24,6 +24,7 @@ export interface Link {
 export class AccountError extends Error {}
 
 export const SESSION_DAYS = 30;
+export const EMAIL_LENGTH = 254;
 export const PASSWORD_LENGTH = { min: 10, max: 200 } as const;
 const DAY_MS = 86_400_000;
 /** So that a token found in a file or a log says what it is. */
@@ -66,9 +67,13 @@ export class Accounts {
     file: string,
     private readonly vault: Vault,
   ) {
+    if (file !== ":memory:") {
+      closeSync(openSync(file, "a", 0o600)); // SQLite would make it readable for everybody
+      chmodSync(file, 0o600);
+    }
     this.db = new DatabaseSync(file);
-    if (file !== ":memory:") chmodSync(file, 0o600);
-    this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON;");
+    // the timeout first: the others may already have to wait for another process
+    this.db.exec("PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA secure_delete = ON;");
     this.db.exec(SCHEMA);
     const mark = vault.fingerprint();
     this.db.prepare("INSERT OR IGNORE INTO settings (name, value) VALUES ('vault', ?)").run(mark);
@@ -111,9 +116,16 @@ export class Accounts {
   async setPassword(userId: string, password: string): Promise<void> {
     checkPassword(password);
     const hash = await hashPassword(password);
-    this.db.prepare("UPDATE users SET password = ? WHERE id = ?").run(hash, userId);
-    this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
-    this.dropToolToken(userId);
+    this.db.exec("BEGIN IMMEDIATE"); // a new password must not leave an old sign-in behind
+    try {
+      this.db.prepare("UPDATE users SET password = ? WHERE id = ?").run(hash, userId);
+      this.db.prepare("DELETE FROM sessions WHERE user_id = ?").run(userId);
+      this.dropToolToken(userId);
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   /** Forget the user, with their sign-ins and linked keys. Their drawings are files, and somebody else's job. */
@@ -205,7 +217,7 @@ const normalEmail = (email: string) => email.trim().toLowerCase();
 
 function checkEmail(email: string): string {
   const address = normalEmail(email);
-  if (address.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new AccountError("Enter a valid email address.");
+  if (address.length > EMAIL_LENGTH || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(address)) throw new AccountError("Enter a valid email address.");
   return address;
 }
 

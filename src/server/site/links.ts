@@ -14,6 +14,8 @@ interface Service {
   probe(key: string): { url: string; headers: Record<string, string> };
   /** whether the answer to it means that the key is no good */
   refused(status: number): boolean;
+  /** an answer other than a success that a good key can get */
+  alsoGood?: number;
 }
 
 export const SERVICES: Record<Linkable, Service> = {
@@ -36,6 +38,7 @@ export const SERVICES: Record<Linkable, Service> = {
     probe: (key) => ({ url: "https://api.openai.com/v1/models", headers: { authorization: `Bearer ${key}` } }),
     // a restricted key may draw but not list the models: OpenAI answers that with a 403
     refused: (status) => status === 401,
+    alsoGood: 403,
   },
   gemini: {
     label: "Google (Gemini)",
@@ -50,22 +53,23 @@ const CHECK_MS = 10_000;
 
 /** Returns the key as it should be kept. Throws an AccountError if it is no good, or can't be checked now. */
 export async function checkKey(provider: Linkable, given: string, ask: typeof fetch = fetch): Promise<string> {
-  const { label, problem, probe, refused } = SERVICES[provider];
+  const { label, problem, probe, refused, alsoGood } = SERVICES[provider];
   const key = given.trim();
   if (!/^[\x21-\x7e]{16,512}$/.test(key)) throw new AccountError("That doesn't look like an API key. Copy the whole key and paste it again.");
   const wrong = problem(key);
   if (wrong) throw new AccountError(wrong);
   const { url, headers } = probe(key);
   let status: number;
+  let ok: boolean;
   try {
     const res = await ask(url, { headers, redirect: "error", signal: AbortSignal.timeout(CHECK_MS) });
     await res.body?.cancel();
-    status = res.status;
+    ({ status, ok } = res);
   } catch {
     throw new AccountError(`${label} could not be reached to check the key. Try again in a moment.`);
   }
   if (refused(status)) throw new AccountError(`${label} did not accept that key. Check that it is complete and has not been revoked.`);
-  if (status >= 500) throw new AccountError(`${label} is having trouble, so the key could not be checked. Try again in a moment.`);
+  if (!ok && status !== alsoGood) throw new AccountError(`${label} could not check the key just now (it answered with error ${status}). Try again in a moment.`);
   return key;
 }
 

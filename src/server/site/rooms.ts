@@ -9,6 +9,7 @@ import { CANVAS_PRESETS, DEFAULT_PAPER, type CanvasSpec } from "../../shared/typ
 import type { ActivityState, ClientMsg } from "../../shared/protocol.js";
 import { viewerControls, type StartResult } from "../controls.js";
 import { createDesk, type Desk } from "../http.js";
+import { Limiter } from "./limits.js";
 import { PenDriver } from "../pen.js";
 import { DEFAULT_EFFORT, DEFAULT_MODEL, linkedProviders, type Providers } from "../providers/index.js";
 import { Recorder } from "../recorder.js";
@@ -26,6 +27,10 @@ const MAX_TURNS = 160;
 const AT_WORK: readonly ActivityState[] = ["thinking", "drawing", "looking"];
 /** How long an empty room is kept, so a user who comes back finds the easel as they left it. */
 const KEEP_MS = 30 * 60_000;
+/** With more rooms open than this, empty ones are cleared at once: each holds some 20 MB of paper. */
+const PLENTY_OF_ROOMS = 40;
+/** What a viewer may send in a minute. Every message is written to the recording. */
+const PER_MINUTE = { nudge: 20, other: 120 };
 /** How long to give a halted model to let go. */
 const GOODBYE_MS = 3000;
 
@@ -47,12 +52,15 @@ export interface Room {
   readonly runner: Runner;
   /** the user's own tools, which draw here too */
   readonly guests: Guests;
+  /** whether it takes one of the site's places for drawings: a paused drawing gives it up */
   readonly atWork: () => boolean;
   close(): Promise<void>;
 }
 
 export class Rooms {
   private readonly open = new Map<string, { room: Room; lastSeen: number }>();
+  /** the rooms that are being cleared */
+  private readonly closing = new Map<string, Promise<void>>();
 
   constructor(
     private readonly accounts: Accounts,
@@ -62,7 +70,10 @@ export class Rooms {
   /** The user's room, opened if it has to be. */
   for(user: User): Room {
     let known = this.open.get(user.id);
-    if (!known) this.open.set(user.id, (known = { room: this.furnish(user), lastSeen: 0 }));
+    if (!known) {
+      if (this.open.size >= PLENTY_OF_ROOMS) this.tidy(Date.now(), 0);
+      this.open.set(user.id, (known = { room: this.furnish(user), lastSeen: 0 }));
+    }
     known.lastSeen = Date.now();
     return known.room;
   }
@@ -73,18 +84,23 @@ export class Rooms {
   }
 
   /** Clear the rooms nobody has been in for a while. */
-  tidy(now = Date.now()): void {
+  tidy(now = Date.now(), keepMs = KEEP_MS): void {
     for (const [id, known] of this.open) {
       if (known.room.desk.viewers() || known.room.atWork()) known.lastSeen = now;
-      else if (now - known.lastSeen > KEEP_MS) void this.clear(id);
+      else if (now - known.lastSeen > keepMs) void this.clear(id);
     }
   }
 
   async clear(userId: string): Promise<void> {
     const known = this.open.get(userId);
-    if (!known) return;
+    if (!known) return this.closing.get(userId);
     this.open.delete(userId);
-    await known.room.close();
+    // one that was still closing when its user came back and left again goes first
+    const closed = Promise.all([this.closing.get(userId), known.room.close()]).then(() => undefined);
+    this.closing.set(userId, closed);
+    await closed.finally(() => {
+      if (this.closing.get(userId) === closed) this.closing.delete(userId);
+    });
   }
 
   /** Erase all of a user's drawings, for good. */
@@ -94,7 +110,7 @@ export class Rooms {
   }
 
   async close(): Promise<void> {
-    await Promise.all([...this.open.keys()].map((id) => this.clear(id)));
+    await Promise.all([...this.open.keys(), ...this.closing.keys()].map((id) => this.clear(id)));
   }
 
   private folder(userId: string): string {
@@ -117,7 +133,10 @@ export class Rooms {
     const env: ToolEnv = { studio, pen, mode: "runner", imageFormat: "webp", glimpses: true, critique: true };
     const runner = new Runner(studio, pen, env, providers, { model: DEFAULT_MODEL, effort: DEFAULT_EFFORT, maxTurns: MAX_TURNS, liveInk: true });
     const runnerAtWork = () => !guests.onEasel() && AT_WORK.includes(studio.activity);
-    const atWork = () => runnerAtWork() || guests.atWork();
+    /** a drawing that is being carried on with is rebuilt first, and has its place already */
+    let starting = 0;
+    const atWork = () => starting > 0 || (!studio.paused && (runnerAtWork() || guests.atWork()));
+    const limiter = new Limiter(60_000);
     /** Why the user can't have another drawing now, whoever is to draw it. */
     const noMore = (): string | null =>
       recorder.list().length >= opts.maxRecordings
@@ -159,9 +178,21 @@ export class Rooms {
       },
       refreshChoices: (heard) => runner.refreshModels(heard),
       onClientMessage: (msg): StartResult | Promise<StartResult> | void => {
-        const error = msg.type === "start" ? refusal(msg) : null;
-        if (error) return { ok: false, error };
-        return msg.type !== "start" && guests.onEasel() ? guestControls(msg) : controls(msg);
+        if (msg.type === "control" && msg.action === "stop" && studio.stopped) return;
+        const kind = msg.type === "nudge" ? "nudge" : "other";
+        const tooMany = limiter.allow(kind, PER_MINUTE[kind]) ? null : "That was a lot in a short time. Wait a minute.";
+        if (msg.type === "start") {
+          const error = tooMany ?? refusal(msg);
+          if (error) return { ok: false, error };
+          starting++;
+          return (async () => controls(msg) as StartResult | Promise<StartResult>)().finally(() => void starting--);
+        }
+        if (tooMany) return;
+        // these can set the artist to work again, and that takes a place too
+        const wakes = msg.type === "nudge" ? !guests.onEasel() && !studio.stopped && !studio.paused : msg.type === "control" && msg.action === "resume";
+        const full = wakes && !atWork() ? this.full(user.id) : null;
+        if (full) return void studio.addFeed("system", full);
+        return guests.onEasel() ? guestControls(msg) : controls(msg);
       },
     });
 
@@ -173,9 +204,10 @@ export class Rooms {
       close: async () => {
         desk.close();
         await guests.close();
+        studio.letGo();
         runner.halt();
         await Promise.race([runner.settled(), new Promise((r) => setTimeout(r, GOODBYE_MS).unref())]);
-        recorder.end();
+        recorder.close();
       },
     };
   }

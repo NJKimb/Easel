@@ -9,7 +9,13 @@ const code = $<HTMLInputElement>("code");
 const go = $<HTMLButtonElement>("door-go");
 
 let signingUp = false;
-let needsCode = false;
+/** null until the site has said */
+let needsCode: boolean | null = null;
+
+function showCode(): void {
+  $("code-field").classList.toggle("hidden", !signingUp || needsCode === false);
+  code.required = signingUp && needsCode === true;
+}
 
 function show(): void {
   const name = signingUp ? "Create an account" : "Sign in";
@@ -19,8 +25,7 @@ function show(): void {
   $("door-switch").textContent = signingUp ? "Sign in" : "Create an account";
   document.title = signingUp ? "Create an Easel account" : "Sign in to Easel";
   $("password-hint").classList.toggle("hidden", !signingUp);
-  $("code-field").classList.toggle("hidden", !(signingUp && needsCode));
-  code.required = signingUp && needsCode;
+  showCode();
   password.autocomplete = signingUp ? "new-password" : "current-password";
   if (signingUp) password.minLength = 10;
   else password.removeAttribute("minlength");
@@ -59,8 +64,9 @@ $("door").addEventListener("submit", async (e) => {
 fetch("/auth/options")
   .then((res) => res.json())
   .then((options: { needsCode?: boolean }) => {
-    needsCode = options.needsCode === true;
-    if (signingUp) show();
+    needsCode = options.needsCode ?? null;
+    showCode();
   })
   .catch(() => undefined);
+go.disabled = false;
 email.focus();

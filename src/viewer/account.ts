@@ -7,9 +7,12 @@ import { problem } from "./recordings.js";
 
 const dialog = $<HTMLDialogElement>("account");
 let hosted = false;
+/** this is an Easel of the person's own, where nobody signs in */
+let local = false;
 
 /** Called with every hello: whether this Easel has accounts. */
 export function showAccount(on: boolean): void {
+  local = !on;
   if (on === hosted) return;
   hosted = on;
   $("account-btn").classList.toggle("hidden", !on);
@@ -22,7 +25,7 @@ export function showAccount(on: boolean): void {
 
 /** The connection went away. If that is because the sign-in is over, go to the front door. */
 export async function checkSignedIn(): Promise<void> {
-  if (!hosted) return;
+  if (local) return; // but it may also be over before the first hello
   const res = await fetch("/api/account").catch(() => null);
   if (res?.status === 401) location.reload();
 }
@@ -36,6 +39,7 @@ async function greet(): Promise<void> {
 async function ask(path: string, method: string, body?: object): Promise<Response> {
   const res = await fetch(path, { method, ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}) }).catch(() => null);
   if (!res) throw new Error("Easel could not be reached. Try again in a moment.");
+  if (res.status === 401) location.reload(); // the sign-in is over
   if (!res.ok) throw new Error(await problem(res));
   return res;
 }
@@ -46,15 +50,23 @@ function open(info: AccountInfo): void {
   $("account-email").textContent = info.email;
   $("account-keys").replaceChildren(...info.services.map(serviceRow));
   showTools(info);
+  say(null);
   if (!dialog.open) dialog.showModal();
 }
 
 async function openFresh(): Promise<void> {
   try {
     open(await load());
-  } catch {
-    await checkSignedIn();
+  } catch (err) {
+    if (!dialog.open) dialog.showModal();
+    say((err as Error).message);
   }
+}
+
+/** What went wrong with the account as a whole. */
+function say(problem: string | null): void {
+  $("account-message").textContent = problem ?? "";
+  $("account-message").classList.toggle("hidden", !problem);
 }
 
 /** Do something for a form: hold its buttons meanwhile, and say what went wrong. */
@@ -151,7 +163,11 @@ function serviceRow(s: LinkedService): HTMLElement {
   const message = el("p", "hint hidden");
   message.setAttribute("role", "alert");
   const path = `/api/account/keys/${s.id}`;
-  const again = async () => open(await load());
+  /** only this row: a key may be waiting in another */
+  const again = async () => {
+    const now = (await load()).services.find((other) => other.id === s.id);
+    if (now) row.replaceWith(serviceRow(now));
+  };
 
   if (s.ending) {
     head.append(el("span", "linked", `Linked, ends in ${s.ending}`));
@@ -183,7 +199,11 @@ function serviceRow(s: LinkedService): HTMLElement {
   row.append(head, line, message);
   row.addEventListener("submit", (e) => {
     e.preventDefault();
-    void busy(row, message, () => ask(path, "PUT", { key: key.value }).then(again));
+    void busy(row, message, async () => {
+      await ask(path, "PUT", { key: key.value });
+      key.value = "";
+      await again();
+    });
   });
   return row;
 }
@@ -199,8 +219,18 @@ export function initAccount(): void {
     void openFresh();
   });
 
-  const out = $("account-out");
-  out.addEventListener("click", () => void ask("/auth/logout", "POST").then(() => location.reload(), () => location.reload()));
+  const out = $<HTMLButtonElement>("account-out");
+  out.addEventListener("click", async () => {
+    out.disabled = true;
+    say(null);
+    try {
+      await ask("/auth/logout", "POST");
+      location.reload();
+    } catch (err) {
+      say(`You are still signed in. ${(err as Error).message}`);
+    }
+    out.disabled = false;
+  });
 
   const password = $<HTMLFormElement>("account-password");
   password.addEventListener("submit", (e) => {
@@ -223,6 +253,7 @@ export function initAccount(): void {
   });
   dialog.addEventListener("close", () => {
     hideSetup();
+    $("account-keys").replaceChildren(); // with whatever was pasted there
     for (const form of [password, remove]) form.reset();
     for (const more of dialog.querySelectorAll("details")) more.open = false;
     for (const id of ["account-password-message", "account-delete-message"]) $(id).classList.add("hidden");

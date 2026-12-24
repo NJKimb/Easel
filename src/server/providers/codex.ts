@@ -13,6 +13,7 @@ import {
   codexBaseUrl,
   codexModelEfforts,
   codexName,
+  DEFAULT_BASE_URL,
   discoverCodex,
   isCodexModel,
   toCodexTools,
@@ -20,6 +21,7 @@ import {
   type CodexTool,
 } from "./codex-api.js";
 import {
+  explainRefusal,
   Lookout,
   ProviderError,
   replyText,
@@ -47,7 +49,7 @@ export class CodexProvider implements Provider {
   private lookedWith: string | null | undefined;
   private readonly lookout = new Lookout(async () => {
     this.lookedWith = this.key();
-    this.available = await discoverCodex(this.lookedWith, codexBaseUrl());
+    this.available = await discoverCodex(this.lookedWith, this.baseUrl());
   });
   private readonly tools = toCodexTools(toolSpecs());
 
@@ -56,6 +58,11 @@ export class CodexProvider implements Provider {
 
   private key(): string | null {
     return this.keys ? this.keys.key() : codexApiKey();
+  }
+
+  /** A user's key goes to OpenAI and nowhere else, whatever this computer is set up to use. */
+  private baseUrl(): string {
+    return this.keys ? DEFAULT_BASE_URL : codexBaseUrl();
   }
 
   owns(model: string): boolean {
@@ -99,7 +106,7 @@ export class CodexProvider implements Provider {
   }
 
   open(model: string, effort: string): ProviderSession {
-    return new CodexSession(() => this.key(), this.keys?.missing, this.tools, codexName(model), effort);
+    return new CodexSession(() => this.key(), this.keys, this.baseUrl(), this.tools, codexName(model), effort);
   }
 }
 
@@ -114,7 +121,8 @@ class CodexSession implements TurnSession {
 
   constructor(
     private readonly apiKey: () => string | null,
-    private readonly refused: string | undefined,
+    private readonly keys: KeySource | undefined,
+    private readonly baseUrl: string,
     private readonly tools: CodexTool[],
     private readonly model: string,
     private readonly effort: string,
@@ -126,6 +134,7 @@ class CodexSession implements TurnSession {
     const run = () =>
       chatCodex({
         apiKey: this.requireKey(),
+        baseUrl: this.baseUrl,
         model: this.model,
         system: req.system,
         input: buildCodexInput(req.messages, this.rawItems),
@@ -145,9 +154,9 @@ class CodexSession implements TurnSession {
     } catch (err) {
       if (err instanceof ProviderError && !err.retryable && this.includeSummary && /summary|verified/i.test(err.message)) {
         this.includeSummary = false;
-        turn = await run();
+        turn = await run().catch((again: unknown) => explainRefusal(again, this.keys));
       } else {
-        throw err;
+        explainRefusal(err, this.keys);
       }
     }
     this.rawItems.set(turn.content, turn.rawItems);
@@ -179,6 +188,7 @@ class CodexSession implements TurnSession {
 
     const turn = await chatCodex({
       apiKey,
+      baseUrl: this.baseUrl,
       model: this.model,
       system: req.system,
       input: [{ type: "message", role: "user", content }],
@@ -191,13 +201,13 @@ class CodexSession implements TurnSession {
       onText: () => {},
       onBlockStart: () => {},
       onBlockDone: () => {},
-    });
+    }).catch((err: unknown) => explainRefusal(err, this.keys));
     return { text: turn.stopReason === "refusal" ? null : replyText(turn.content), usage: turn.usage };
   }
 
   private requireKey(): string {
     const key = this.apiKey();
-    if (!key) throw new ProviderError(this.refused ?? "Codex/OpenAI could not be reached: no API key found. Set OPENAI_API_KEY in a terminal, restart Easel, and try again.");
+    if (!key) throw new ProviderError(this.keys?.missing ?? "Codex/OpenAI could not be reached: no API key found. Set OPENAI_API_KEY in a terminal, restart Easel, and try again.");
     return key;
   }
 }

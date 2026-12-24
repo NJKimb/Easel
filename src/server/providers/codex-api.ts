@@ -5,9 +5,9 @@
 // stateless mode (store: false), and multimodal function_call_output images.
 
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import { messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
+import { KeyRefusedError, messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
 
-const DEFAULT_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const EXCLUDED_MODEL_PARTS = [
   "audio",
   "realtime",
@@ -368,7 +368,8 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
     const text = await res.text().catch(() => "");
     const { message: msg, code } = extractApiErrorDetails(text, res.statusText);
     if (res.status === 401 || res.status === 403) {
-      throw new ProviderError(`Invalid or missing OpenAI API key (${res.status}): ${msg}`, false);
+      // a 403 is about what the key may do, and says so
+      throw new (res.status === 401 ? KeyRefusedError : ProviderError)(`Invalid or missing OpenAI API key (${res.status}): ${msg}`, false);
     }
     if (res.status === 429) {
       if (code === "insufficient_quota" || /insufficient_quota|exceeded your current quota/i.test(msg)) {

@@ -98,6 +98,13 @@ export class Archive {
     }
   }
 
+  /** Erase what is in .trash, along with anything that could not be erased before. */
+  private async emptyTrash(trash: string): Promise<void> {
+    for (const name of readdirSync(trash)) {
+      await retrying(() => rm(join(trash, name), { recursive: true, force: true })).catch((err: unknown) => console.error("[easel] could not erase a recording yet:", err));
+    }
+  }
+
   /** Move a recording to .trash. The one on the easel can't go: it is still being written. */
   async discard(id: string): Promise<{ ok: true } | { ok: false; reason: "missing" | "current" | "failed"; error: string }> {
     // match the folder's exact name: Windows would also open it under other spellings
@@ -112,7 +119,7 @@ export class Archive {
       // Windows won't move a folder while one of its files is still being sent to a viewer
       await retrying(() => rename(join(this.root, id), to));
       this.known.delete(id);
-      if (this.options.keepTrash === false) await rm(to, { recursive: true, force: true });
+      if (this.options.keepTrash === false) await this.emptyTrash(trash);
       return { ok: true };
     } catch (err) {
       console.error("[easel] could not move a recording to .trash:", err);

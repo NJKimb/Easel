@@ -14,7 +14,7 @@ ENV NODE_ENV=production EASEL_DATA_DIR=/data
 COPY --from=build /easel/package.json ./
 COPY --from=build /easel/node_modules node_modules
 COPY --from=build /easel/dist dist
-RUN mkdir /data && chown node:node /data
+RUN mkdir -m 700 /data && chown node:node /data
 VOLUME /data
 USER node
 EXPOSE 4777

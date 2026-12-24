@@ -1,7 +1,7 @@
 // Easel as a website: the front door, accounts and linked keys, and that no user gets at
 // another's room.
 
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +13,7 @@ import { CodexProvider } from "../src/server/providers/codex.js";
 import { ClaudeProvider } from "../src/server/providers/claude.js";
 import { GeminiProvider } from "../src/server/providers/gemini.js";
 import { Accounts } from "../src/server/site/accounts.js";
-import { Limiter } from "../src/server/site/limits.js";
+import { Limiter, network } from "../src/server/site/limits.js";
 import { checkKey } from "../src/server/site/links.js";
 import { startSite, type Site, type SiteOptions } from "../src/server/site/site.js";
 import { parseSecret, Vault } from "../src/server/site/vault.js";
@@ -71,6 +71,23 @@ async function watch(cookie: string, origin = ORIGIN): Promise<{ ws: WebSocket; 
     return heard.findLast((m) => m.type === type)!;
   };
   return { ws, heard, closed, until };
+}
+
+/** A model that thinks until it is stopped. */
+const thinking = (_url: string, init?: RequestInit) => new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(new DOMException("stopped", "AbortError"))));
+
+/** A user with a linked key, watching. */
+async function artist(name: string) {
+  const cookie = await signUp(`${name}@example.com`);
+  await ask("PUT", "/api/account/keys/codex", { cookie, body: { key: "sk-very-secret-key-WXYZ" } });
+  const v = await watch(cookie);
+  if (typeof v === "number") throw new Error("refused");
+  const send = (msg: object) => v.ws.send(JSON.stringify(msg));
+  const draw = async () => {
+    send({ type: "start", prompt: "a fox", model: "codex:gpt-5" });
+    return v.until("start_reply");
+  };
+  return { ...v, cookie, send, draw };
 }
 
 async function start(over: Partial<SiteOptions> = {}): Promise<Site> {
@@ -245,17 +262,72 @@ describe("the website", () => {
   it("has only so many drawings in the making at once", async () => {
     await site.close();
     site = await start({ maxDrawing: 1 });
-    vi.stubGlobal("fetch", () => new Promise(() => {})); // a model that thinks forever
-    const said: ServerMsg[] = [];
-    for (const name of ["ann", "bob"]) {
-      const cookie = await signUp(`${name}@example.com`);
-      await ask("PUT", "/api/account/keys/codex", { cookie, body: { key: "sk-very-secret-key-WXYZ" } });
-      const v = await watch(cookie);
-      if (typeof v === "number") throw new Error("refused");
-      v.ws.send(JSON.stringify({ type: "start", prompt: "a fox", model: "codex:gpt-5" }));
-      said.push(await v.until("start_reply"));
-    }
-    expect(said).toMatchObject([{ ok: true }, { ok: false, error: expect.stringContaining("in use") }]);
+    vi.stubGlobal("fetch", thinking);
+    const [ann, bob] = [await artist("ann"), await artist("bob")];
+    expect(await ann.draw()).toMatchObject({ ok: true });
+    expect(await bob.draw()).toMatchObject({ ok: false, error: expect.stringContaining("in use") });
+
+    // stopping gives the place up, and carrying on needs one again
+    const states = () => ann.heard.flatMap((m) => (m.type === "status" ? [m.status.state] : []));
+    ann.send({ type: "control", action: "stop" });
+    await vi.waitFor(() => expect(states().at(-1)).toBe("stopped"));
+    bob.heard.length = 0;
+    await vi.waitFor(async () => expect(await bob.draw()).toMatchObject({ ok: true }));
+    ann.send({ type: "control", action: "resume" });
+    await vi.waitFor(() => expect(ann.heard.some((m) => m.type === "feed" && m.item.text.includes("in use"))).toBe(true));
+    expect(states().at(-1)).toBe("stopped");
+  });
+
+  it("lets go of a paused drawing when its user leaves, and leaves nothing behind", async () => {
+    vi.stubGlobal("fetch", thinking);
+    const ann = await artist("ann");
+    expect(await ann.draw()).toMatchObject({ ok: true });
+    ann.send({ type: "control", action: "pause" });
+    await vi.waitFor(() => expect(ann.heard.some((m) => m.type === "status" && m.status.state === "paused")).toBe(true));
+    const before = Date.now();
+    expect((await ask("POST", "/api/account/delete", { cookie: ann.cookie, body: { password: PASSWORD } })).status).toBe(200);
+    expect(Date.now() - before).toBeLessThan(2500); // it did not have to be waited out
+    await ann.closed;
+    await new Promise((r) => setTimeout(r, 100));
+    expect(readdirSync(join(dir, "data", "users"))).toEqual([]);
+  });
+
+  it("takes only so much from one viewer", async () => {
+    vi.stubGlobal("fetch", thinking);
+    const ann = await artist("ann");
+    await ann.draw();
+    for (let i = 0; i < 40; i++) ann.send({ type: "nudge", text: `more red ${i}` });
+    ann.send({ type: "speed", speed: 1e-12 });
+    ann.send({ type: "speed", speed: 2 });
+    await vi.waitFor(() => expect(ann.heard.some((m) => m.type === "speed")).toBe(true));
+    expect(ann.heard.filter((m) => m.type === "speed")).toMatchObject([{ speed: 2 }]);
+    expect(ann.heard.filter((m) => m.type === "feed" && m.item.text.includes("more red"))).toHaveLength(20);
+    const more = await Promise.all(Array.from({ length: 11 }, () => watch(ann.cookie)));
+    expect(more.filter((v) => v === 429).length).toBeGreaterThan(0);
+    for (const v of more) if (typeof v !== "number") v.ws.close();
+  });
+
+  it("stops using a key once it is unlinked", async () => {
+    const ann = await artist("ann");
+    expect((await ask("DELETE", "/api/account/keys/codex", { cookie: ann.cookie })).status).toBe(200);
+    expect(await ann.draw()).toMatchObject({ ok: false, error: expect.stringContaining("no API key linked") });
+  });
+
+  it("keeps what is private out of the browser's store, and the database to itself", async () => {
+    const cookie = await signUp("ann@example.com");
+    for (const c of [undefined, cookie]) expect((await ask("GET", "/", { cookie: c })).headers).toMatchObject({ vary: "cookie", "cache-control": "private, no-store" });
+    for (const f of readdirSync(join(dir, "data")).filter((f) => f.startsWith("easel.db"))) if (process.platform !== "win32") expect(statSync(join(dir, "data", f)).mode & 0o077, f).toBe(0);
+  });
+
+  it("does not let one address lock somebody else out", async () => {
+    await site.close();
+    site = await start({ proxyHops: 1 });
+    await signUp("ann@example.com");
+    const login = async (from: string, password: string) => (await ask("POST", "/auth/login", { body: { email: "ann@example.com", password }, headers: { "x-forwarded-for": from } })).status;
+    for (let i = 0; i < 110; i++) await login("2001:db8::" + (i + 1).toString(16), "a wrong password");
+    expect(await login("2001:db8::ffff", PASSWORD)).toBe(429); // the same network
+    expect(await login("203.0.113.6", PASSWORD)).toBe(200);
+    expect((await ask("POST", "/auth/login", { body: { email: "a".repeat(5000), password: PASSWORD } })).status).toBe(400);
   });
 });
 
@@ -292,6 +364,13 @@ describe("accounts", () => {
   });
 });
 
+describe("what a visitor is counted under", () => {
+  it("is the network for IPv6, and the address for IPv4", () => {
+    expect(["2001:db8:0:1::5", "2001:0db8::9", "2001:db8::1:2:3:4:5", "::1", "fe80::1%eth0"].map(network)).toEqual(["2001:db8:0:1::/64", "2001:db8:0:0::/64", "2001:db8:0:1::/64", "0:0:0:0::/64", "fe80:0:0:0::/64"]);
+    expect(["203.0.113.5", "::ffff:203.0.113.5", "?"].map(network)).toEqual(["203.0.113.5", "203.0.113.5", "?"]);
+  });
+});
+
 describe("checking a key", () => {
   const answering = (status: number) => vi.fn(async () => new Response("", { status })) as unknown as typeof fetch;
   it("keeps a good one, trimmed", async () => {
@@ -307,7 +386,8 @@ describe("checking a key", () => {
     expect(ask).not.toHaveBeenCalled();
     await expect(checkKey("claude", "sk-ant-api03-0123456789", answering(401))).rejects.toThrow(/did not accept/);
     await expect(checkKey("gemini", "AIza0123456789abcdef", answering(400))).rejects.toThrow(/did not accept/);
-    await expect(checkKey("codex", "sk-proj-0123456789", answering(500))).rejects.toThrow(/having trouble/);
+    await expect(checkKey("codex", "sk-proj-0123456789", answering(500))).rejects.toThrow(/could not check/);
+    await expect(checkKey("codex", "sk-proj-0123456789", answering(429))).rejects.toThrow(/could not check/);
   });
 });
 
@@ -333,6 +413,41 @@ describe("providers with a user's key", () => {
       await expect(s.turn(req, on), model).rejects.toThrow("no key");
     }
     expect(called).not.toHaveBeenCalled();
+  });
+
+  it("send it to the service itself, in a header, and don't repeat what a refusal says", async () => {
+    for (const name of ["ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"]) vi.stubEnv(name, "https://elsewhere.example");
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", async (url: string | URL | Request) => {
+      asked.push(String(url instanceof Request ? url.url : url));
+      return new Response(JSON.stringify({ error: { message: "bad key sk-the-key", details: [{ reason: "API_KEY_INVALID" }] } }), { status: asked.at(-1)!.includes("google") ? 400 : 401 });
+    });
+    const mine = { key: () => "sk-the-key", hint: "", missing: "link another key" };
+    for (const [p, model] of [[new ClaudeProvider(mine), "claude-opus-5-6"], [new CodexProvider(mine), "codex:gpt-5"], [new GeminiProvider(mine), "gemini:gemini-2.5-pro"]] as const) {
+      const s = p.open(model, "high");
+      if (s.kind !== "turns") throw new Error("not turns");
+      await expect(s.turn(req, on), model).rejects.toThrow(/^link another key$/);
+    }
+    expect(new Set(asked.map((url) => new URL(url).host))).toEqual(new Set(["api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"]));
+    expect(asked.join()).not.toContain("sk-the-key");
+  });
+
+  it("look again when the key changes during a look", async () => {
+    const keys: string[] = [];
+    let answer = () => {};
+    vi.stubGlobal("fetch", (_url: string, init: RequestInit) => {
+      keys.push(new Headers(init.headers).get("authorization") ?? "");
+      return new Promise((resolve) => (answer = () => resolve(new Response("{}", { status: 401 }))));
+    });
+    let key = "one";
+    const p = new CodexProvider({ key: () => key, hint: "", missing: "" });
+    const first = p.refresh();
+    key = "two";
+    const second = p.refresh();
+    answer();
+    await vi.waitFor(() => expect(keys).toEqual(["Bearer one", "Bearer two"]));
+    answer();
+    await Promise.all([first, second]);
   });
 
   it("use a key that was linked during the drawing, and look at its models again", async () => {

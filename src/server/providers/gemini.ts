@@ -3,6 +3,7 @@
 import type { BetaContentBlockParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import type { ModelChoice, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
 import {
+  explainRefusal,
   Lookout,
   ProviderError,
   replyText,
@@ -120,7 +121,7 @@ export class GeminiProvider implements Provider {
       if (this.key()) await this.lookout.ready();
       return resolveGeminiVariant(this.groups(), name, effort);
     };
-    return new GeminiSession(() => this.key(), this.keys?.missing, this.tools, name, settle);
+    return new GeminiSession(() => this.key(), this.keys, this.tools, name, settle);
   }
 }
 
@@ -133,7 +134,7 @@ class GeminiSession implements TurnSession {
 
   constructor(
     private readonly apiKey: () => string | null,
-    private readonly refused: string | undefined,
+    private readonly keys: KeySource | undefined,
     private readonly tools: GeminiTool[],
     private readonly name: string,
     /** the model and thinking level to ask Google for */
@@ -159,7 +160,7 @@ class GeminiSession implements TurnSession {
         on.blockStart(block);
         on.blockDone(block);
       },
-    });
+    }).catch((err: unknown) => explainRefusal(err, this.keys));
     this.rawParts.set(turn.content, turn.rawParts);
     return { content: turn.content, stopReason: turn.stopReason, explanation: turn.explanation, usage: turn.usage };
   }
@@ -190,13 +191,13 @@ class GeminiSession implements TurnSession {
       onThinking: () => {},
       onText: () => {},
       onToolCall: () => {},
-    });
+    }).catch((err: unknown) => explainRefusal(err, this.keys));
     return { text: replyText(turn.content), usage: turn.usage };
   }
 
   private requireKey(): string {
     const key = this.apiKey();
-    if (!key) throw new ProviderError(this.refused ?? "Gemini could not be reached: no API key found. Set GEMINI_API_KEY (or GOOGLE_API_KEY) in a terminal, restart Easel, and try again.");
+    if (!key) throw new ProviderError(this.keys?.missing ?? "Gemini could not be reached: no API key found. Set GEMINI_API_KEY (or GOOGLE_API_KEY) in a terminal, restart Easel, and try again.");
     return key;
   }
 }

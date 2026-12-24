@@ -92,7 +92,8 @@ export class ClaudeProvider implements Provider {
     const key = this.keys.key();
     if (!key) throw new ProviderError(this.keys.missing);
     if (!this.client || this.clientKey !== key) {
-      this.client = new Anthropic({ apiKey: key });
+      // the address too, or the SDK takes it from the environment
+      this.client = new Anthropic({ apiKey: key, baseURL: "https://api.anthropic.com" });
       this.clientKey = key;
     }
     return this.client;

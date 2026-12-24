@@ -10,7 +10,7 @@
 // WeakMap keyed by that message's content array.
 
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import { messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
+import { KeyRefusedError, messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
 
 const GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta";
 const EXCLUDED_MODEL_PARTS = ["embedding", "imagen", "veo", "aqa", "tts", "audio", "robotics"];
@@ -115,8 +115,10 @@ export async function discoverGemini(apiKey?: string | null, timeoutMs = 2000): 
   const key = apiKey?.trim();
   if (!key) return [...GEMINI_MODELS];
   try {
-    const res = await fetch(`${GEMINI_API_BASE}/models?key=${encodeURIComponent(key)}&pageSize=100`, {
+    const res = await fetch(`${GEMINI_API_BASE}/models?pageSize=100`, {
       method: "GET",
+      headers: { "x-goog-api-key": key },
+      redirect: "error",
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) return [...GEMINI_MODELS];
@@ -389,7 +391,7 @@ const FUMBLED = new Set(["MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL", "MAL
 let callSeq = 0;
 
 export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
-  const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(opts.model)}:streamGenerateContent?alt=sse&key=${encodeURIComponent(opts.apiKey)}`;
+  const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(opts.model)}:streamGenerateContent?alt=sse`;
   const thinkingConfig = buildThinkingConfig(opts.model, opts.thinkingLevel);
   const body: Record<string, unknown> = {
     systemInstruction: { parts: [{ text: opts.system }] },
@@ -405,7 +407,9 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
   try {
     res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      // in a header, as addresses end up in logs
+      headers: { "Content-Type": "application/json", "x-goog-api-key": opts.apiKey },
+      redirect: "error",
       body: JSON.stringify(body),
       signal: opts.signal,
     });
@@ -417,7 +421,10 @@ export async function chatGemini(opts: GeminiChatOptions): Promise<GeminiTurn> {
   if (!res.ok || !res.body) {
     const text = await res.text().catch(() => "");
     const msg = extractApiError(text, res.statusText);
-    if (res.status === 401 || res.status === 403) {
+    if (res.status === 401 || (res.status === 400 && text.includes("API_KEY_INVALID"))) {
+      throw new KeyRefusedError(`Invalid or missing Gemini API key (${res.status}): ${msg}`, false);
+    }
+    if (res.status === 403) {
       throw new ProviderError(`Invalid or missing Gemini API key (${res.status}): ${msg}`, false);
     }
     if (res.status === 429 || res.status >= 500) {

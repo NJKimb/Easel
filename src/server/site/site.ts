@@ -10,8 +10,8 @@ import type { Duplex } from "node:stream";
 import type { AccountInfo } from "../../shared/account.js";
 import { parseTarget, readRequestBody, refuseUpgrade, reply, replyJson, serveFile } from "../http.js";
 import { LINKABLE, type Linkable, type Providers } from "../providers/index.js";
-import { AccountError, Accounts, SESSION_DAYS, type User } from "./accounts.js";
-import { Limiter } from "./limits.js";
+import { AccountError, Accounts, EMAIL_LENGTH, SESSION_DAYS, type User } from "./accounts.js";
+import { Limiter, network } from "./limits.js";
 import { checkKey, SERVICES } from "./links.js";
 import { Rooms } from "./rooms.js";
 import { Vault } from "./vault.js";
@@ -44,11 +44,17 @@ export interface Site {
 
 const MAX_BODY = 8 * 1024;
 const TIDY_MS = 60_000;
+/** How long a viewer may stay open after its sign-in was ended by `easel reset-password`. */
+const HANG_UP_MS = 5000;
 const WINDOW_MS = 15 * 60_000;
 /** Tries at a password or a sign-up in that time: for one address on one account, for one address, and for one account. */
 const TRIES = { pair: 10, address: 40, account: 100 };
 /** Keys a user may have checked in that time. */
 const KEY_CHECKS = 20;
+/** Viewers a user may have open. */
+const VIEWERS = 10;
+/** Pictures and files that take work to make or take in: for a user in that time, and at once. */
+const HEAVY = { path: /^\/api\/(reference|canvas\.(png|ora)|sessions\/[^/]+\/(timelapse\.gif|layers\.ora))$/, tries: 100, atOnce: 3 };
 /** What people may load before they sign in. */
 const PUBLIC_FILES = ["/login.js", "/styles.css"];
 
@@ -73,6 +79,8 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
   const cookieName = secure ? "__Host-easel" : "easel";
   /** the open viewers of each sign-in, so that signing out closes them */
   const sockets = new Map<string, Set<Duplex>>();
+  /** how many heavy things are being made for each user */
+  const making = new Map<string, number>();
 
   const cookie = (token: string, seconds: number) => `${cookieName}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${seconds}${secure ? "; Secure" : ""}`;
   const tokenOf = (req: IncomingMessage): string | null => {
@@ -95,13 +103,14 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
   const visitor = (req: IncomingMessage): string => {
     // only the entries our own proxies added can be believed; anything before them the visitor made up
     const forwarded = opts.proxyHops ? String(req.headers["x-forwarded-for"] ?? "").split(",").at(-opts.proxyHops)?.trim() : "";
-    return forwarded || req.socket.remoteAddress || "?";
+    return network(forwarded || req.socket.remoteAddress || "?");
   };
   /** Count a try at an account's password. Throws when there have been too many. */
   const countTry = (req: IncomingMessage, account: string) => {
     const from = visitor(req);
-    const ok = [limiter.allow(`pair ${from} ${account}`, TRIES.pair), limiter.allow(`address ${from}`, TRIES.address), limiter.allow(`account ${account}`, TRIES.account)];
-    if (ok.includes(false)) throw new Refusal(429, "Too many tries. Wait a quarter of an hour and try again.");
+    // in this order, and no further than the first no: whoever is out of tries must not use up the account's as well
+    const ok = limiter.allow(`address ${from}`, TRIES.address) && limiter.allow(`pair ${from} ${account}`, TRIES.pair) && limiter.allow(`account ${account}`, TRIES.account);
+    if (!ok) throw new Refusal(429, "Too many tries. Wait a quarter of an hour and try again.");
   };
   const forgive = (req: IncomingMessage, account: string) => limiter.forget(`pair ${visitor(req)} ${account}`);
 
@@ -112,6 +121,7 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       const body = await jsonBody(req);
       const [email, password] = [text(body, "email"), text(body, "password")];
       const account = email.trim().toLowerCase();
+      if (account.length > EMAIL_LENGTH) throw new Refusal(400, "Enter a valid email address.");
       countTry(req, account);
       if (path === "/auth/signup") {
         if (opts.signupCode !== null && !sameText(text(body, "code").trim(), opts.signupCode)) throw new Refusal(403, "That invite code is not right.");
@@ -215,16 +225,31 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
     if (req.method !== "GET" && req.method !== "HEAD" && req.headers.origin !== origin) return replyJson(res, 403, { error: "forbidden" });
     if (PUBLIC_FILES.includes(path) && req.method === "GET") return serveFile(res, join(opts.viewerDir, path));
 
+    // what follows depends on who asks, and is for them alone
+    res.setHeader("vary", "cookie");
+    res.setHeader("cache-control", "private, no-store");
     const token = tokenOf(req);
     if (path === "/auth/logout" && req.method === "POST") {
-      if (token) accounts.closeSession(token);
-      hangUp();
+      if (token && accounts.whoIs(token)) {
+        accounts.closeSession(token);
+        for (const s of sockets.get(token) ?? []) s.destroy();
+      }
       res.setHeader("set-cookie", cookie("", 0));
       return replyJson(res, 200, { ok: true });
     }
     const user = token ? accounts.whoIs(token) : null;
     if (!user || path.startsWith("/auth/")) return signedOut(req, res, path);
     if (path === "/api/account" || path.startsWith("/api/account/")) return account(req, res, path, user);
+    if (HEAVY.path.test(path)) {
+      const now = making.get(user.id) ?? 0;
+      if (now >= HEAVY.atOnce || !limiter.allow(`heavy ${user.id}`, HEAVY.tries)) throw new Refusal(429, "That was a lot at once. Try again in a while.");
+      making.set(user.id, now + 1);
+      res.once("close", () => {
+        const left = making.get(user.id)! - 1;
+        if (left) making.set(user.id, left);
+        else making.delete(user.id);
+      });
+    }
     rooms.for(user).desk.handle(req, res);
   };
 
@@ -237,19 +262,30 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       replyJson(res, 500, { error: "Something went wrong. Try again in a moment." });
     });
   });
-  server.on("upgrade", (req, socket, head) => {
-    socket.on("error", () => socket.destroy());
+  const upgrade = (req: IncomingMessage, socket: Duplex, head: Buffer): void => {
     if (req.url !== "/ws" || !ours(req) || req.headers.origin !== origin) return refuseUpgrade(socket, "403 Forbidden");
     const token = tokenOf(req);
     const user = token ? accounts.whoIs(token) : null;
     if (!token || !user) return refuseUpgrade(socket, "401 Unauthorized");
+    const { desk } = rooms.for(user);
+    if (desk.viewers() >= VIEWERS) return refuseUpgrade(socket, "429 Too Many Requests");
     const open = sockets.get(token) ?? new Set();
     sockets.set(token, open.add(socket));
     socket.on("close", () => {
       open.delete(socket);
       if (!open.size && sockets.get(token) === open) sockets.delete(token);
     });
-    rooms.for(user).desk.upgrade(req, socket, head);
+    desk.upgrade(req, socket, head);
+  };
+  server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => socket.destroy());
+    // nothing catches what is thrown here, and it would take everybody's drawings down
+    try {
+      upgrade(req, socket, head);
+    } catch (err) {
+      console.error("[easel] opening a viewer failed:", err);
+      refuseUpgrade(socket, "500 Internal Server Error");
+    }
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -263,16 +299,21 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
     throw err;
   });
   // sign-ins also end without this server hearing of it: they run out, or `easel reset-password` ends them
-  const tidying = setInterval(() => {
-    hangUp();
-    rooms.tidy();
-  }, TIDY_MS).unref();
+  const every = (ms: number, job: () => void) =>
+    setInterval(() => {
+      try {
+        job();
+      } catch (err) {
+        console.error("[easel] tidying up failed:", err);
+      }
+    }, ms).unref();
+  const chores = [every(HANG_UP_MS, hangUp), every(TIDY_MS, () => rooms.tidy())];
 
   const bound = server.address();
   return {
     url: `http://${opts.host}:${typeof bound === "object" && bound ? bound.port : opts.port}`,
     close: async () => {
-      clearInterval(tidying);
+      chores.forEach(clearInterval);
       const closed = new Promise<void>((r) => server.close(() => r()));
       await rooms.close();
       server.closeAllConnections();

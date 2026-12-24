@@ -151,6 +151,14 @@ export class ProviderError extends Error {
   }
 }
 
+/** The service turned the API key down. */
+export class KeyRefusedError extends ProviderError {}
+
+/** For a user's key, say what they can do about it. What the service said is for whoever set up this computer. */
+export function explainRefusal(err: unknown, keys: Pick<KeySource, "missing"> | undefined): never {
+  throw err instanceof KeyRefusedError && keys ? new ProviderError(keys.missing) : err;
+}
+
 /**
  * Where a provider gets its API key when it isn't this computer's own: on a hosted Easel every
  * user brings a key. It is asked for each time it is needed, so an unlinked key stops working at
@@ -176,6 +184,8 @@ export class Lookout {
   done = false;
   private looking: Promise<void> | null = null;
   private lookedAt = 0;
+  /** what the look under way finds is out of date already */
+  private stale = false;
 
   constructor(private readonly look: () => Promise<void>) {}
 
@@ -183,19 +193,25 @@ export class Lookout {
   refresh(): Promise<void> {
     if (this.looking) return this.looking;
     if (this.done && Date.now() - this.lookedAt < JUST_LOOKED_MS) return Promise.resolve();
-    this.looking = this.look()
-      .catch((err: unknown) => console.error("[easel] looking for models failed:", err))
-      .then(() => {
-        this.done = true;
-        this.lookedAt = Date.now();
-        this.looking = null;
-      });
+    this.looking = this.lookUntilFresh().then(() => {
+      this.done = true;
+      this.lookedAt = Date.now();
+      this.looking = null;
+    });
     return this.looking;
   }
 
-  /** What was found no longer counts (the key has changed), so the next refresh really looks. */
+  private async lookUntilFresh(): Promise<void> {
+    do {
+      this.stale = false;
+      await this.look().catch((err: unknown) => console.error("[easel] looking for models failed:", err));
+    } while (this.stale);
+  }
+
+  /** What was found no longer counts (the key has changed), so the next refresh really looks, and a look under way starts over. */
   forget(): void {
-    this.lookedAt = 0;
+    this.done = false;
+    this.stale = true;
   }
 
   /** Wait for the first look, so a drawing started right away still gets settings its model takes. */

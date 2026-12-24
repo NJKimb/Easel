@@ -98,8 +98,9 @@ site takes these, and needs EASEL_SECRET_KEY in the environment:
   --port <n>            port to listen on (default $PORT or 4777)
   --host <addr>         interface to bind (default 127.0.0.1; use 0.0.0.0 in a container)
   --data-dir <dir>      where accounts and drawings go (default $EASEL_DATA_DIR, or data/ in the Easel folder)
-  --open-signup         let anybody sign up; otherwise EASEL_SIGNUP_CODE holds the invite code they need
-  --proxy-hops <n>      proxies in front that add an address to X-Forwarded-For (default 0)
+  --open-signup         let anybody sign up; otherwise EASEL_SIGNUP_CODE holds the invite code
+                        they need (or set EASEL_OPEN_SIGNUP=1)
+  --proxy-hops <n>      proxies in front that add an address to X-Forwarded-For (default $EASEL_PROXY_HOPS, or 0)
   --max-drawing <n>     drawings in the making at once, over all users (default 8)
   --max-recordings <n>  drawings a user can keep (default 200)
 `;
@@ -253,8 +254,8 @@ export function parseCommand(argv: readonly string[]): Command {
         port,
         publicUrl: publicUrl(v["public-url"] ?? (process.env.EASEL_PUBLIC_URL || `http://localhost:${port}`)),
         dataDir: dataDir(v["data-dir"]),
-        openSignup: v["open-signup"] ?? false,
-        proxyHops: integer("--proxy-hops", v["proxy-hops"], 0, 0, 10),
+        openSignup: v["open-signup"] ?? process.env.EASEL_OPEN_SIGNUP === "1",
+        proxyHops: integer("--proxy-hops", v["proxy-hops"] ?? (process.env.EASEL_PROXY_HOPS || undefined), 0, 0, 10),
         maxDrawing: integer("--max-drawing", v["max-drawing"], 8, 1, 1000),
         maxRecordings: integer("--max-recordings", v["max-recordings"], 200, 1, 100_000),
       };
@@ -366,12 +367,17 @@ function sessionsDir(given: string | undefined): string {
   return dir;
 }
 
-const dataDir = (given: string | undefined) => resolve(given ?? (process.env.EASEL_DATA_DIR || join(ROOT, "data")));
+function dataDir(given: string | undefined): string {
+  if (given !== undefined && !given.trim()) throw new UsageError("--data-dir needs a folder");
+  const dir = resolve(given ?? (process.env.EASEL_DATA_DIR || join(ROOT, "data")));
+  if (statSync(dir, { throwIfNoEntry: false })?.isDirectory() === false) throw new UsageError(`the data folder "${dir}" is a file, not a folder`);
+  return dir;
+}
 
 /** The website's own address. Passwords and API keys go over it, so it must be https unless it is this computer. */
 function publicUrl(given: string): URL {
   const url = URL.canParse(given) ? new URL(given) : null;
-  if (!url || !/^https?:$/.test(url.protocol) || url.pathname !== "/" || url.search || url.hash) throw new UsageError(`--public-url "${given}" is not a web address such as https://easel.example.com`);
+  if (!url || !/^https?:$/.test(url.protocol) || url.pathname !== "/" || url.search || url.hash || url.username || url.password) throw new UsageError(`--public-url "${given}" is not a web address such as https://easel.example.com`);
   if (url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) throw new UsageError(`--public-url must begin with https://, because people send passwords and API keys to it`);
   return url;
 }

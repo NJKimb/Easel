@@ -26,14 +26,15 @@
         <span class="name">Easel</span>
       </div>
       <p class="door-what">Watch an AI draw by hand, one stroke at a time.</p>
-      <form id="door" class="fields">
+      <!-- post, and off until login.js is there to send it: otherwise the browser would put the password in the address -->
+      <form id="door" class="fields" method="post">
         <h1 id="door-title">Sign in</h1>
         <label>Email<input id="email" name="email" type="email" autocomplete="username" required maxlength="254" /></label>
         <label>Password<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200" /></label>
         <p id="password-hint" class="hint muted hidden">At least 10 characters.</p>
         <label id="code-field" class="hidden">Invite code<input id="code" name="code" autocomplete="off" maxlength="200" /></label>
         <p id="door-error" class="hint hidden" role="alert"></p>
-        <button type="submit" class="primary" id="door-go">Sign in</button>
+        <button type="submit" class="primary" id="door-go" disabled>Sign in</button>
       </form>
       <p class="door-other"><span id="door-ask">New here?</span> <button type="button" class="link" id="door-switch">Create an account</button></p>
     </main>

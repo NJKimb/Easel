@@ -133,8 +133,10 @@ export function createDesk(studio: Studio, opts: DeskOptions): Desk {
     }
   };
   let telling: NodeJS.Timeout | null = null;
+  let closed = false;
   /** Pass on a changed model list. The answers come in one by one, so wait a moment for more of them. */
   const tellChoices = () => {
+    if (closed) return; // an answer that came too late
     telling ??= setTimeout(() => {
       telling = null;
       const runner = opts.runnerChoices();
@@ -215,6 +217,7 @@ export function createDesk(studio: Studio, opts: DeskOptions): Desk {
     viewers: () => clients.size,
     refreshChoices,
     close: () => {
+      closed = true;
       if (telling) clearTimeout(telling);
       for (const ws of clients) ws.terminate();
       wss.close();
@@ -251,6 +254,9 @@ function hello(studio: Studio, runner: RunnerChoices | null): ServerMsg {
   };
 }
 
+/** Any slower and a stroke would never end. */
+const SLOWEST = 0.1;
+
 const isValidRequestId = (v: unknown): v is string =>
   typeof v === "string" && v.length <= 64 && /^[a-zA-Z0-9_-]+$/.test(v);
 
@@ -272,7 +278,7 @@ function isClientMsg(m: unknown): m is ClientMsg {
     case "control":
       return o.action === "pause" || o.action === "resume" || o.action === "stop";
     case "speed":
-      return typeof o.speed === "number" && o.speed >= 0 && o.speed <= 64;
+      return typeof o.speed === "number" && (o.speed === 0 || (o.speed >= SLOWEST && o.speed <= 64));
     default:
       return false;
   }
@@ -416,9 +422,10 @@ function answer(res: ServerResponse, job: () => Promise<void>): void {
   });
 }
 
+/** Send a file. Browsers ask for it anew each time, unless the response already says otherwise. */
 export function serveFile(res: ServerResponse, file: string): void {
   const type = MIME[extname(file)] ?? "application/octet-stream";
-  res.writeHead(200, { "content-type": type, "content-length": statSync(file).size, "cache-control": "no-cache" });
+  res.writeHead(200, { "content-type": type, "content-length": statSync(file).size, "cache-control": String(res.getHeader("cache-control") ?? "no-cache") });
   const stream = createReadStream(file);
   stream.on("error", () => res.destroy()); // moved or deleted just now
   stream.pipe(res);

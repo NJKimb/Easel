@@ -30,6 +30,7 @@ Users can also draw on the plan they already have. Their tool runs on their own 
 Then they ask the tool for a drawing, such as "draw a fox in the snow with Easel", and watch it on the site. Any other MCP client that speaks Streamable HTTP and can send a header works the same way.
 
 - Drawings start from the tool, not from the site's **Start drawing** button. The site never starts anything on a user's computer, and never sees how the tool is signed in.
+- `agy` asks before it uses a site's tools for the first time. When it runs without a person to ask (`agy -p`), allow them beforehand with the rule `mcp(easel/*)` in its settings.
 - One drawing is on a user's easel at a time. **Stop**, **Pause** and messages on the site reach the tool at its next step.
 - A user has one token. A new one replaces it, and changing the password removes it. The token only lets a tool draw on that user's easel: it can't sign in, or read keys or earlier drawings.
 - Tools give up on a call that takes long, so after 35 seconds the pen finishes its strokes at once.
@@ -42,7 +43,7 @@ You need Node.js 22.13 or later.
 npm install
 npm run build
 export EASEL_SECRET_KEY=$(openssl rand -hex 32)
-export EASEL_SIGNUP_CODE=choose-something
+export EASEL_SIGNUP_CODE=$(openssl rand -hex 8)
 npm run site
 ```
 
@@ -56,13 +57,14 @@ The `Dockerfile` has everything in it. Set:
 
 | Variable | |
 |---|---|
-| `EASEL_SECRET_KEY` | 32 random bytes, from `openssl rand -hex 32`. It encrypts the linked keys. Keep a copy somewhere safe, away from the data: without it, every user has to link their keys again |
+| `EASEL_SECRET_KEY` | 32 random bytes, from `openssl rand -hex 32`. It encrypts the linked keys. Keep a copy somewhere safe, away from the data: Easel won't start on that data with another one |
 | `EASEL_PUBLIC_URL` | the address people type, such as `https://easel.example.com` |
-| `EASEL_SIGNUP_CODE` | the invite code new users must enter. To let anybody in, leave it out and add `--open-signup` |
+| `EASEL_SIGNUP_CODE` | the invite code new users must enter, long enough that nobody guesses it. To let anybody in, leave it out and set `EASEL_OPEN_SIGNUP` to `1` |
+| `EASEL_PROXY_HOPS` | how many proxies in front add an address to `X-Forwarded-For`, usually 1. Easel counts wrong passwords by the visitor's address, and without this everybody shares the proxy's |
 
-Mount the disk at `/data`. `/healthz` answers `ok` for health checks. The server listens on `$PORT`, or 4777.
+Mount the disk at `/data`, writable for user id 1000. `/healthz` answers `ok` for health checks. The server listens on `$PORT`, or 4777.
 
-Behind a proxy, set `--proxy-hops` to the number of proxies that add an address to `X-Forwarded-For` (usually 1). Easel counts wrong passwords by the visitor's address, and without this everybody shares the proxy's.
+The proxy in front must pass on the `Host` header as it came, forward WebSockets on `/ws`, and send visitors who come over http to https. Caddy does all of that by itself; nginx has to be told. Don't let the port of Easel itself be reached from outside.
 
 ### On a server of your own
 
@@ -74,8 +76,10 @@ This suits any Linux server with [Docker](https://docs.docker.com/engine/install
    ```
    EASEL_DOMAIN=easel.example.com
    EASEL_SECRET_KEY=<what openssl rand -hex 32 prints>
-   EASEL_SIGNUP_CODE=<an invite code>
+   EASEL_SIGNUP_CODE=<an invite code, such as openssl rand -hex 8 prints>
    ```
+
+   Then run `chmod 600 .env`, so that nobody else on the server can read the secret.
 
 3. Run `docker compose up -d --build`, and open the domain in a browser.
 
@@ -88,7 +92,8 @@ All the options are in `easel --help`. By default at most 8 drawings are in the 
 ## Looking after it
 
 - **A forgotten password.** Easel sends no email. Run `easel reset-password <email>` on the server (`node dist/server/index.js reset-password <email>` in the container) and pass on the password it prints.
-- **Backups.** Everything is in the data folder: `easel.db` with the accounts, and `users/` with the drawings. Store the secret separately.
+- **Backups.** Everything is in the data folder: `easel.db` with the accounts, and `users/` with the drawings. Stop Easel while you copy it, and copy the whole folder: the newest changes to the accounts can be in `easel.db-wal`. Store the secret separately.
+- **A lost secret.** The linked keys can't be opened again, but the accounts and drawings are fine. Stop Easel, run `sqlite3 easel.db "DELETE FROM links; DELETE FROM settings WHERE name = 'vault'"` in the data folder, and start it with a new secret. Everybody then links their keys again.
 - **Deleting.** A drawing or an account that its user deletes is erased at once, not moved to a trash folder. Your backups still have it.
 
 ## How it keeps things safe

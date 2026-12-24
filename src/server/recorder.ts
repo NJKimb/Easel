@@ -34,6 +34,8 @@ export class Recorder extends Archive {
   private saves = 0;
   private resting = false;
 
+  private closed = false;
+
   constructor(
     private readonly studio: Studio,
     root: string,
@@ -64,6 +66,7 @@ export class Recorder extends Archive {
    * of the same thing can begin within one second, also in two Easels.
    */
   freshId(label: string): string {
+    if (this.closed) throw new Error("this easel has been cleared away");
     const id = Recorder.newId(label);
     mkdirSync(this.root, { recursive: true });
     for (let n = 1; ; n++) {
@@ -111,6 +114,12 @@ export class Recorder extends Archive {
     this.saveFinal();
     rmSync(join(this.dir, IN_PROGRESS), { force: true });
     this.meta = null;
+  }
+
+  /** Finish, and never record again: the folder may be about to go. */
+  close(): void {
+    this.end();
+    this.closed = true;
   }
 
   saveFinal(): void {
