@@ -1,10 +1,10 @@
 // The recordings on disk: listing them, finding their files, and moving one to the trash. The
 // recorder adds to it; the viewer's gallery and the command line read from it.
 //
-// Deleted recordings go to sessions/.trash/, not away.
+// Deleted recordings go to sessions/.trash/, not away, except on a hosted Easel.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { rename } from "node:fs/promises";
+import { rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { SessionMeta } from "../shared/protocol.js";
 
@@ -17,11 +17,19 @@ const SESSION_FILE = /^(?:session\.json|events\.jsonl|final\.png|files\/[\w-][\w
 
 export const isSessionId = (id: string) => SESSION_ID.test(id);
 
+export interface ArchiveOptions {
+  /** false erases a deleted recording instead of keeping it in .trash, where its owner couldn't get at it */
+  keepTrash?: boolean;
+}
+
 export class Archive {
   /** session.json files already read, and the file time and size they were read at */
   private readonly known = new Map<string, { stamp: string; meta: SessionMeta | null }>();
 
-  constructor(readonly root: string) {}
+  constructor(
+    readonly root: string,
+    private readonly options: ArchiveOptions = {},
+  ) {}
 
   /** The recording being written right now, if any. */
   get current(): SessionMeta | null {
@@ -104,6 +112,7 @@ export class Archive {
       // Windows won't move a folder while one of its files is still being sent to a viewer
       await retrying(() => rename(join(this.root, id), to));
       this.known.delete(id);
+      if (this.options.keepTrash === false) await rm(to, { recursive: true, force: true });
       return { ok: true };
     } catch (err) {
       console.error("[easel] could not move a recording to .trash:", err);

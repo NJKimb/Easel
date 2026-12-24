@@ -6,6 +6,7 @@
 //   easel draw        draw from a script, with one model or several
 //   easel sessions    list the recordings
 //   easel timelapse   save a recording as an animated GIF
+//   easel site        host Easel as a website, where people sign in and link their own API keys
 //
 // This is only the front door: options.ts reads the command line and app.ts wires the
 // pieces together.
@@ -38,6 +39,10 @@ async function main(): Promise<number> {
       return (await import("./recordings-command.js")).runSessionsCommand(cmd);
     case "timelapse":
       return (await import("./recordings-command.js")).runTimelapseCommand(cmd);
+    case "site":
+      return (await import("./site/command.js")).runSiteCommand(cmd);
+    case "reset-password":
+      return (await import("./site/command.js")).runResetPasswordCommand(cmd);
     default:
       return serve(cmd);
   }

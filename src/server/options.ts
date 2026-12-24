@@ -43,6 +43,8 @@ Usage:
   easel draw "<prompt>" [options]     draw without the viewer, with one model or several in turn (for scripts)
   easel sessions [options]            list the recordings
   easel timelapse <id|latest> [options]   save a recording as an animated GIF
+  easel site [options]                host Easel as a website with accounts (see docs/hosting.md)
+  easel reset-password <email> [--data-dir <dir>]   give a user of the website a new password
 
 Options for serve, mcp and draw:
   --port <n>            viewer port (default 4777; the next free port is used if taken)
@@ -90,6 +92,16 @@ sessions takes --json and --sessions-dir. timelapse takes --sessions-dir and:
   --out <file.gif>      where to save it (default: <id>.gif in the current folder)
   --seconds <n>         how long it runs, 3 to 60 (default 12)
   --width <px>          how wide it is, 160 to 1024 (default 640)
+
+site takes these, and needs EASEL_SECRET_KEY in the environment:
+  --public-url <url>    the address people type (default $EASEL_PUBLIC_URL, or http://localhost:<port>)
+  --port <n>            port to listen on (default $PORT or 4777)
+  --host <addr>         interface to bind (default 127.0.0.1; use 0.0.0.0 in a container)
+  --data-dir <dir>      where accounts and drawings go (default $EASEL_DATA_DIR, or data/ in the Easel folder)
+  --open-signup         let anybody sign up; otherwise EASEL_SIGNUP_CODE holds the invite code they need
+  --proxy-hops <n>      proxies in front that add an address to X-Forwarded-For (default 0)
+  --max-drawing <n>     drawings in the making at once, over all users (default 8)
+  --max-recordings <n>  drawings a user can keep (default 200)
 `;
 
 // ---------------------------------------------------------------------- the settings
@@ -128,10 +140,28 @@ export interface TimelapseCommand {
   width?: number;
 }
 
-export type Command = { command: "help" } | ServeCommand | DrawCommand | SessionsCommand | TimelapseCommand;
+export interface SiteCommand {
+  command: "site";
+  host: string;
+  port: number;
+  publicUrl: URL;
+  dataDir: string;
+  openSignup: boolean;
+  proxyHops: number;
+  maxDrawing: number;
+  maxRecordings: number;
+}
+
+export interface ResetPasswordCommand {
+  command: "reset-password";
+  email: string;
+  dataDir: string;
+}
+
+export type Command = { command: "help" } | ServeCommand | DrawCommand | SessionsCommand | TimelapseCommand | SiteCommand | ResetPasswordCommand;
 
 const IMAGE_FORMATS: readonly ImageFormat[] = ["png", "webp", "jpeg"];
-const COMMANDS = ["serve", "mcp", "draw", "sessions", "timelapse"];
+const COMMANDS = ["serve", "mcp", "draw", "sessions", "timelapse", "site", "reset-password"];
 
 type Specs = NonNullable<ParseArgsConfig["options"]>;
 
@@ -204,6 +234,35 @@ export function parseCommand(argv: readonly string[]): Command {
         json: values.json ?? false,
         watch: (values.watch || values.open) ?? false,
       };
+    }
+    case "site": {
+      const { values: v } = read(args, {
+        host: { type: "string" },
+        port: { type: "string" },
+        "public-url": { type: "string" },
+        "data-dir": { type: "string" },
+        "open-signup": { type: "boolean" },
+        "proxy-hops": { type: "string" },
+        "max-drawing": { type: "string" },
+        "max-recordings": { type: "string" },
+      });
+      const port = integer("--port", v.port ?? (process.env.PORT || undefined), 4777, 1, 65535);
+      return {
+        command: "site",
+        host: v.host?.trim() || "127.0.0.1",
+        port,
+        publicUrl: publicUrl(v["public-url"] ?? (process.env.EASEL_PUBLIC_URL || `http://localhost:${port}`)),
+        dataDir: dataDir(v["data-dir"]),
+        openSignup: v["open-signup"] ?? false,
+        proxyHops: integer("--proxy-hops", v["proxy-hops"], 0, 0, 10),
+        maxDrawing: integer("--max-drawing", v["max-drawing"], 8, 1, 1000),
+        maxRecordings: integer("--max-recordings", v["max-recordings"], 200, 1, 100_000),
+      };
+    }
+    case "reset-password": {
+      const { values, positionals } = read(args, { "data-dir": { type: "string" } }, true);
+      if (positionals.length !== 1) throw new UsageError("reset-password takes one email address");
+      return { command: "reset-password", email: positionals[0], dataDir: dataDir(values["data-dir"]) };
     }
     case "sessions": {
       const { values } = read(args, { json: { type: "boolean" }, "sessions-dir": { type: "string" } });
@@ -305,6 +364,16 @@ function sessionsDir(given: string | undefined): string {
   const dir = resolve(given ?? join(ROOT, "sessions"));
   if (statSync(dir, { throwIfNoEntry: false })?.isDirectory() === false) throw new UsageError(`--sessions-dir "${given}" is a file, not a folder`);
   return dir;
+}
+
+const dataDir = (given: string | undefined) => resolve(given ?? (process.env.EASEL_DATA_DIR || join(ROOT, "data")));
+
+/** The website's own address. Passwords and API keys go over it, so it must be https unless it is this computer. */
+function publicUrl(given: string): URL {
+  const url = URL.canParse(given) ? new URL(given) : null;
+  if (!url || !/^https?:$/.test(url.protocol) || url.pathname !== "/" || url.search || url.hash) throw new UsageError(`--public-url "${given}" is not a web address such as https://easel.example.com`);
+  if (url.protocol === "http:" && !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) throw new UsageError(`--public-url must begin with https://, because people send passwords and API keys to it`);
+  return url;
 }
 
 /** A number within bounds, or a UsageError naming the option. */

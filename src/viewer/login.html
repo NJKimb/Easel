@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Sign in to Easel</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="styles.css" />
+    <script>
+      // a remembered day or night applies before anything is painted
+      try {
+        const theme = localStorage.getItem("easel.theme");
+        if (theme === "light" || theme === "dark") document.documentElement.dataset.theme = theme;
+      } catch {}
+    </script>
+  </head>
+  <body class="door">
+    <main class="door-card">
+      <div class="brand">
+        <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+          <path d="M6 26 L16 5 L26 26" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
+          <path d="M10.5 17 H21.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" />
+          <circle class="bead" cx="16" cy="5" r="2.6" />
+        </svg>
+        <span class="name">Easel</span>
+      </div>
+      <p class="door-what">Watch an AI draw by hand, one stroke at a time.</p>
+      <form id="door" class="fields">
+        <h1 id="door-title">Sign in</h1>
+        <label>Email<input id="email" name="email" type="email" autocomplete="username" required maxlength="254" /></label>
+        <label>Password<input id="password" name="password" type="password" autocomplete="current-password" required maxlength="200" /></label>
+        <p id="password-hint" class="hint muted hidden">At least 10 characters.</p>
+        <label id="code-field" class="hidden">Invite code<input id="code" name="code" autocomplete="off" maxlength="200" /></label>
+        <p id="door-error" class="hint hidden" role="alert"></p>
+        <button type="submit" class="primary" id="door-go">Sign in</button>
+      </form>
+      <p class="door-other"><span id="door-ask">New here?</span> <button type="button" class="link" id="door-switch">Create an account</button></p>
+    </main>
+    <script type="module" src="login.js"></script>
+  </body>
+</html>

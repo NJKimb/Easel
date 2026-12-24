@@ -142,6 +142,8 @@ export type ServerMsg =
       elapsed?: number;
       runner: RunnerChoices | null;
       viewerUrl: string;
+      /** this is a hosted Easel, and the viewer belongs to somebody who signed in */
+      hosted?: boolean;
     }
   /**
    * A full-canvas mask: its alpha says where paint may land. It always comes before the strokes

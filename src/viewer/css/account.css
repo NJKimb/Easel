@@ -1,0 +1,154 @@
+/* ---------------------------------------------------------------- a hosted Easel's front door */
+
+body.door {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  place-items: center;
+  padding: 16px;
+  overflow: auto;
+}
+
+.door-card {
+  display: block;
+  width: min(380px, 100%);
+  padding: 26px 28px 22px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--shadow-float);
+}
+
+.door-what {
+  margin: 8px 0 20px;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.door-card h1 {
+  margin: 0;
+  font-size: 18px;
+}
+
+.door-other {
+  margin: 18px 0 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.fields {
+  display: grid;
+  gap: 12px;
+}
+
+.fields label {
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.fields input,
+.service input {
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--field);
+  color: var(--ink);
+  font-size: 14px;
+}
+
+/* ---------------------------------------------------------------- the account */
+
+#account {
+  width: min(520px, calc(100vw - 24px));
+  max-height: calc(100dvh - 48px);
+}
+
+.account-body {
+  display: grid;
+  gap: 14px;
+  padding: 16px 18px 18px;
+  font-size: 14px;
+}
+
+.account-body h3 {
+  font-size: 14px;
+}
+
+.account-body p {
+  margin: 0;
+  line-height: 1.45;
+}
+
+.account-note {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.account-body a,
+#setup-hints a {
+  color: var(--blue);
+}
+
+#account-keys {
+  display: grid;
+  gap: 10px;
+}
+
+.service {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+}
+
+.service-head,
+.service-line,
+.account-who {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.service-head b,
+.account-who span {
+  margin-right: auto;
+}
+
+.service-head a {
+  font-size: 13px;
+}
+
+.account-who span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.linked {
+  font-size: 13px;
+  color: var(--green);
+}
+
+.account-body details {
+  border-top: 1px solid var(--line-soft);
+  padding-top: 12px;
+}
+
+.account-body summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.account-body details form {
+  margin-top: 12px;
+}
+
+.account-body details button {
+  justify-self: start;
+}

@@ -28,6 +28,8 @@ easel mcp [options]                     an MCP server over stdio (and the viewer
 easel draw "<prompt>" [options]         draw without the viewer, with one model or several
 easel sessions [options]                list the recordings
 easel timelapse <id|latest> [options]   save a recording as an animated GIF
+easel site [options]                    a website with accounts; see hosting.md
+easel reset-password <email>            give a user of the website a new password
 ```
 
 From the Easel folder, run them with npm and put the options after `--`, e.g. `npm run serve -- --canvas portrait --speed 2` or `npm run draw -- "a lighthouse at dusk"`. A mistake in the options is answered with one line, before anything starts.

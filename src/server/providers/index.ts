@@ -6,7 +6,7 @@ import { ClaudeProvider } from "./claude.js";
 import { ClaudeCodeProvider } from "./claude-code.js";
 import { CodexCliProvider } from "./codex-cli.js";
 import { CodexProvider } from "./codex.js";
-import { pickEffort, type Provider } from "./common.js";
+import { pickEffort, type KeySource, type Provider } from "./common.js";
 import { GeminiProvider } from "./gemini.js";
 import { AntigravityProvider, GeminiCliProvider } from "./google-cli.js";
 import { OllamaProvider, type OllamaOptions } from "./ollama.js";
@@ -15,7 +15,7 @@ export { CLAUDE_EFFORTS, CLAUDE_MODELS } from "./claude.js";
 export { CLAUDE_CODE_EFFORTS, CLAUDE_CODE_PREFIX } from "./claude-code.js";
 export { CODEX_CLI_EFFORTS, CODEX_CLI_PREFIX } from "./codex-cli.js";
 export { CODEX_EFFORTS, CODEX_PREFIX } from "./codex.js";
-export type { AgentSession, Provider, ProviderSession, ToolEndpoint, TurnSession } from "./common.js";
+export type { AgentSession, KeySource, Provider, ProviderSession, ToolEndpoint, TurnSession } from "./common.js";
 export { GEMINI_EFFORTS, GEMINI_PREFIX } from "./gemini.js";
 export { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI_PREFIX } from "./google-cli.js";
 export { ollamaUrl } from "./ollama-api.js";
@@ -28,10 +28,23 @@ export interface ProviderOptions {
   ollama: OllamaOptions;
 }
 
+/** The services a user of a hosted Easel links with an API key of their own. */
+export const LINKABLE = ["claude", "codex", "gemini"] as const;
+export type Linkable = (typeof LINKABLE)[number];
+
+/** The backends of a hosted Easel: only the APIs, each with the user's own key. No command-line tools, and nothing of the server's. */
+export const linkedProviders = (keys: Record<Linkable, KeySource>): Providers =>
+  new Providers([new ClaudeProvider(keys.claude), new CodexProvider(keys.codex), new GeminiProvider(keys.gemini)]);
+
 export class Providers {
   readonly list: readonly Provider[];
 
-  constructor(opts: ProviderOptions) {
+  /** The backends of this computer, or the ones given. */
+  constructor(opts: ProviderOptions | readonly Provider[]) {
+    if (!("ollama" in opts)) {
+      this.list = opts;
+      return;
+    }
     // in the order the start form lists them
     this.list = [
       new ClaudeProvider(),

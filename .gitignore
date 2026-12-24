@@ -3,3 +3,5 @@ dist/
 sessions/
 .claude/
 *.log
+data/
+.env

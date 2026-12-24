@@ -25,6 +25,7 @@ import {
   replyText,
   toolSpecs,
   type CritiqueTurnRequest,
+  type KeySource,
   type Provider,
   type ProviderSession,
   type Turn,
@@ -42,10 +43,20 @@ export class CodexProvider implements Provider {
   readonly efforts = CODEX_EFFORTS;
   readonly defaultEffort = "high";
   private available: string[] = [...CODEX_MODELS];
+  /** the key the models were last looked up with */
+  private lookedWith: string | null | undefined;
   private readonly lookout = new Lookout(async () => {
-    this.available = await discoverCodex(codexApiKey(), codexBaseUrl());
+    this.lookedWith = this.key();
+    this.available = await discoverCodex(this.lookedWith, codexBaseUrl());
   });
   private readonly tools = toCodexTools(toolSpecs());
+
+  /** With no key source, the key is this computer's own, from the environment. */
+  constructor(private readonly keys?: KeySource) {}
+
+  private key(): string | null {
+    return this.keys ? this.keys.key() : codexApiKey();
+  }
 
   owns(model: string): boolean {
     return isCodexModel(model);
@@ -56,6 +67,7 @@ export class CodexProvider implements Provider {
   }
 
   refresh(): Promise<void> {
+    if (this.lookedWith !== undefined && this.lookedWith !== this.key()) this.lookout.forget();
     return this.lookout.refresh();
   }
 
@@ -66,9 +78,9 @@ export class CodexProvider implements Provider {
       effortLabel: "Effort",
       efforts: CODEX_EFFORTS,
       defaultEffort: this.defaultEffort,
-      setupHint: codexApiKey()
+      setupHint: this.key()
         ? undefined
-        : "No OpenAI API key found. Set <code>OPENAI_API_KEY</code> in your terminal, then restart Easel. On a ChatGPT plan, pick <strong>Codex (CLI)</strong> instead.",
+        : this.keys?.hint ?? "No OpenAI API key found. Set <code>OPENAI_API_KEY</code> in your terminal, then restart Easel. On a ChatGPT plan, pick <strong>Codex (CLI)</strong> instead.",
     };
   }
 
@@ -87,7 +99,7 @@ export class CodexProvider implements Provider {
   }
 
   open(model: string, effort: string): ProviderSession {
-    return new CodexSession(this.tools, codexName(model), effort);
+    return new CodexSession(() => this.key(), this.keys?.missing, this.tools, codexName(model), effort);
   }
 }
 
@@ -101,6 +113,8 @@ class CodexSession implements TurnSession {
   private includeSummary = true;
 
   constructor(
+    private readonly apiKey: () => string | null,
+    private readonly refused: string | undefined,
     private readonly tools: CodexTool[],
     private readonly model: string,
     private readonly effort: string,
@@ -111,7 +125,7 @@ class CodexSession implements TurnSession {
   async turn(req: TurnRequest, on: TurnEvents): Promise<Turn> {
     const run = () =>
       chatCodex({
-        apiKey: requireKey(),
+        apiKey: this.requireKey(),
         model: this.model,
         system: req.system,
         input: buildCodexInput(req.messages, this.rawItems),
@@ -146,7 +160,7 @@ class CodexSession implements TurnSession {
   }
 
   async critique(req: CritiqueTurnRequest): Promise<{ text: string | null; usage: Partial<TokenUsage> }> {
-    const apiKey = codexApiKey();
+    const apiKey = this.apiKey();
     if (!apiKey) return { text: null, usage: {} };
     const content: Record<string, unknown>[] = [];
     if (req.reference) {
@@ -180,14 +194,10 @@ class CodexSession implements TurnSession {
     });
     return { text: turn.stopReason === "refusal" ? null : replyText(turn.content), usage: turn.usage };
   }
-}
 
-function requireKey(): string {
-  const key = codexApiKey();
-  if (!key) {
-    throw new ProviderError(
-      "Codex/OpenAI could not be reached: no API key found. Set OPENAI_API_KEY in a terminal, restart Easel, and try again.",
-    );
+  private requireKey(): string {
+    const key = this.apiKey();
+    if (!key) throw new ProviderError(this.refused ?? "Codex/OpenAI could not be reached: no API key found. Set OPENAI_API_KEY in a terminal, restart Easel, and try again.");
+    return key;
   }
-  return key;
 }

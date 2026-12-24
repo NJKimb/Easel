@@ -4,6 +4,7 @@
 
 import { createReadStream, existsSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
 import { isIP } from "node:net";
 import { hostname } from "node:os";
 import { extname, join } from "node:path";
@@ -20,9 +21,8 @@ import type { Studio } from "./studio.js";
 import { NothingDrawnError, timelapseProblem } from "./timelapse.js";
 import { BusyError, Timelapses } from "./timelapses.js";
 
-export interface HubOptions {
-  host: string;
-  port: number;
+/** What a hub needs to serve one studio, on whichever server its requests come in. */
+export interface DeskOptions {
   viewerDir: string;
   recorder: Recorder;
   references?: ReferenceStore;
@@ -32,6 +32,24 @@ export interface HubOptions {
   /** Optional local-only Streamable HTTP MCP handler mounted at /mcp. */
   mcpHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   onClientMessage: (msg: ClientMsg) => StartResult | Promise<StartResult> | void;
+  /** The viewers belong to a user of a hosted Easel, who has an account to manage. */
+  hosted?: boolean;
+}
+
+export interface HubOptions extends DeskOptions {
+  host: string;
+  port: number;
+}
+
+/** The part of a hub that doesn't mind which server it is on. Whoever calls it has checked where the request comes from. */
+export interface Desk {
+  handle(req: IncomingMessage, res: ServerResponse): void;
+  upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
+  /** how many viewers are watching */
+  viewers(): number;
+  /** Look for models again, and tell the viewers if the list or a setup hint has changed. */
+  refreshChoices(): void;
+  close(): void;
 }
 
 export interface Hub {
@@ -60,30 +78,42 @@ const HELLO_IMAGES = 24;
 const CHOICES_PAUSE_MS = 250;
 
 export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
-  const timelapses = new Timelapses(opts.recorder);
+  const desk = createDesk(studio, opts);
   const server = createServer((req, res) => {
-    try {
-      handleHttp(req, res, studio, opts, timelapses);
-    } catch (err) {
-      console.error("[easel] request failed:", req.method, req.url, err);
-      if (!res.headersSent) reply(res, 500, "something went wrong");
-      else res.destroy();
-    }
+    if (!parseTarget(req.url)) return reply(res, 400, "bad request");
+    if (!trustedHost(req, opts.host)) return reply(res, 403, "forbidden");
+    if (req.method !== "GET" && req.method !== "HEAD" && req.url !== "/mcp" && !sameOrigin(req)) return reply(res, 403, "forbidden");
+    desk.handle(req, res);
   });
   const port = await listen(server, opts.host, opts.port);
   const name = { "0.0.0.0": "127.0.0.1", "::": "[::1]" }[opts.host] ?? (isIP(opts.host) === 6 ? `[${opts.host}]` : opts.host);
   const url = `http://${name}:${port}`;
   studio.viewerUrl = url;
 
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
   server.on("upgrade", (req, socket, head) => {
-    if (req.url !== "/ws" || !trustedHost(req, opts.host) || !sameOrigin(req)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
+    if (req.url !== "/ws" || !trustedHost(req, opts.host) || !sameOrigin(req)) return refuseUpgrade(socket, "403 Forbidden");
+    desk.upgrade(req, socket, head);
   });
+  return {
+    url,
+    close: () =>
+      new Promise((resolve) => {
+        desk.close();
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+  };
+}
+
+export function refuseUpgrade(socket: Duplex, status: string): void {
+  socket.write(`HTTP/1.1 ${status}\r\n\r\n`);
+  socket.destroy();
+}
+
+/** Serve one studio: the viewer's files, its recordings, and the WebSocket. */
+export function createDesk(studio: Studio, opts: DeskOptions): Desk {
+  const timelapses = new Timelapses(opts.recorder);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
 
   const clients = new Set<WebSocket>();
   const send = (ws: WebSocket, msg: ServerMsg) => {
@@ -95,7 +125,7 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
   const sayHello = (to: Iterable<WebSocket>) => {
     const runner = opts.runnerChoices();
     const list = JSON.stringify(runner);
-    const json = JSON.stringify(hello(studio, runner));
+    const json = JSON.stringify({ ...hello(studio, runner), ...(opts.hosted ? { hosted: true } : {}) });
     for (const ws of to) {
       if (ws.readyState !== ws.OPEN) continue;
       listed.set(ws, list);
@@ -115,6 +145,11 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
         send(ws, { type: "choices", runner });
       }
     }, CHOICES_PAUSE_MS);
+  };
+
+  // looking for models can take seconds (CLIs have to start), so nobody waits for it
+  const refreshChoices = () => {
+    opts.refreshChoices?.(tellChoices).catch((err) => console.error("[easel] looking for models failed:", err));
   };
 
   /** Starting can take a moment (an earlier drawing is rebuilt first), and the form waits for the answer. */
@@ -156,8 +191,7 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     ws.on("error", () => clients.delete(ws));
     clients.add(ws); // from here on it gets every event; the hello is a snapshot of now
     sayHello([ws]);
-    // looking for models can take seconds (CLIs have to start), so nobody waits for it
-    opts.refreshChoices?.(tellChoices).catch((err) => console.error("[easel] looking for models failed:", err));
+    refreshChoices();
   });
 
   studio.on((e) => {
@@ -168,15 +202,23 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
   });
 
   return {
-    url,
-    close: () =>
-      new Promise((resolve) => {
-        if (telling) clearTimeout(telling);
-        for (const ws of clients) ws.terminate();
-        wss.close();
-        server.close(() => resolve());
-        server.closeAllConnections();
-      }),
+    handle: (req, res) => {
+      try {
+        handleHttp(req, res, studio, opts, timelapses);
+      } catch (err) {
+        console.error("[easel] request failed:", req.method, req.url, err);
+        if (!res.headersSent) reply(res, 500, "something went wrong");
+        else res.destroy();
+      }
+    },
+    upgrade: (req, socket, head) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req)),
+    viewers: () => clients.size,
+    refreshChoices,
+    close: () => {
+      if (telling) clearTimeout(telling);
+      for (const ws of clients) ws.terminate();
+      wss.close();
+    },
   };
 }
 
@@ -263,7 +305,7 @@ function hostName(url: string): string | null {
 }
 
 /** The decoded path and query of a request, or null if they are malformed. */
-function parseTarget(target: string | undefined): { path: string; query: URLSearchParams } | null {
+export function parseTarget(target: string | undefined): { path: string; query: URLSearchParams } | null {
   try {
     const url = new URL(`http://local${target ?? "/"}`);
     return { path: decodeURIComponent(url.pathname), query: url.searchParams };
@@ -272,10 +314,9 @@ function parseTarget(target: string | undefined): { path: string; query: URLSear
   }
 }
 
-function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: HubOptions, timelapses: Timelapses): void {
+function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: DeskOptions, timelapses: Timelapses): void {
   const target = parseTarget(req.url);
   if (!target) return reply(res, 400, "bad request");
-  if (!trustedHost(req, opts.host)) return reply(res, 403, "forbidden");
   const { path } = target;
   if (path === "/mcp" && opts.mcpHandler) {
     void opts.mcpHandler(req, res).catch((err) => {
@@ -285,14 +326,12 @@ function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, o
     return;
   }
   if (path === "/api/reference" && req.method === "POST") {
-    if (!sameOrigin(req)) return reply(res, 403, "forbidden");
     if (!opts.references) return replyJson(res, 404, { error: "reference images are not enabled" });
     void handleReferenceUpload(req, res, opts.references);
     return;
   }
   const session = /^\/api\/sessions\/([^/]+)$/.exec(path);
   if (session && req.method === "DELETE") {
-    if (!sameOrigin(req)) return reply(res, 403, "forbidden");
     return answer(res, async () => {
       const done = await opts.recorder.discard(session[1]);
       if (done.ok) replyJson(res, 200, { ok: true });
@@ -377,7 +416,7 @@ function answer(res: ServerResponse, job: () => Promise<void>): void {
   });
 }
 
-function serveFile(res: ServerResponse, file: string): void {
+export function serveFile(res: ServerResponse, file: string): void {
   const type = MIME[extname(file)] ?? "application/octet-stream";
   res.writeHead(200, { "content-type": type, "content-length": statSync(file).size, "cache-control": "no-cache" });
   const stream = createReadStream(file);
@@ -385,17 +424,17 @@ function serveFile(res: ServerResponse, file: string): void {
   stream.pipe(res);
 }
 
-function reply(res: ServerResponse, code: number, text: string): void {
+export function reply(res: ServerResponse, code: number, text: string): void {
   res.writeHead(code, { "content-type": "text/plain; charset=utf-8" });
   res.end(text);
 }
 
-function replyJson(res: ServerResponse, code: number, body: unknown): void {
+export function replyJson(res: ServerResponse, code: number, body: unknown): void {
   res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
 
-function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+export function readRequestBody(req: IncomingMessage, maxBytes: number, tooLarge = `The reference image is too large (max ${Math.round(maxBytes / (1024 * 1024))} MB).`): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -406,7 +445,7 @@ function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer
       if (total > maxBytes) {
         done = true;
         req.resume();
-        reject(new Error(`The reference image is too large (max ${Math.round(maxBytes / (1024 * 1024))} MB).`));
+        reject(new Error(tooLarge));
         return;
       }
       chunks.push(chunk);

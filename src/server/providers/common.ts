@@ -151,6 +151,19 @@ export class ProviderError extends Error {
   }
 }
 
+/**
+ * Where a provider gets its API key when it isn't this computer's own: on a hosted Easel every
+ * user brings a key. It is asked for each time it is needed, so an unlinked key stops working at
+ * once. A provider that is given a source never looks at the environment.
+ */
+export interface KeySource {
+  key(): string | null;
+  /** what the start form says while there is no key (HTML, like every setup hint) */
+  hint: string;
+  /** what the studio log says when a turn can't be asked for without one, or the key is refused */
+  missing: string;
+}
+
 /** How long after a look at a backend there is no point in looking again. */
 const JUST_LOOKED_MS = 5000;
 
@@ -178,6 +191,11 @@ export class Lookout {
         this.looking = null;
       });
     return this.looking;
+  }
+
+  /** What was found no longer counts (the key has changed), so the next refresh really looks. */
+  forget(): void {
+    this.lookedAt = 0;
   }
 
   /** Wait for the first look, so a drawing started right away still gets settings its model takes. */

@@ -46,6 +46,7 @@
       <div class="top-end">
         <span class="elapsed" id="elapsed" title="How long this drawing has taken so far"></span>
         <div class="counters" id="counters"></div>
+        <button id="account-btn" type="button" class="hidden" title="Your account and API keys">Account</button>
         <button id="theme" type="button" class="icon-btn"><svg aria-hidden="true"><use href="#i-moon" /></svg></button>
         <button id="help-btn" type="button" class="icon-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
       </div>
@@ -217,7 +218,7 @@
 
     <dialog id="discard" class="ask" aria-labelledby="discard-title">
       <h2 id="discard-title">Move this drawing to the trash?</h2>
-      <p><b id="discard-name"></b> goes to the <code>.trash</code> folder inside the sessions folder. Easel won't show it any more, but nothing is erased: move its folder back to restore it.</p>
+      <p><b id="discard-name"></b> <span id="discard-where">goes to the <code>.trash</code> folder inside the sessions folder. Easel won't show it any more, but nothing is erased: move its folder back to restore it.</span><span id="discard-gone" class="hidden">will be erased for good. This can't be undone.</span></p>
       <p id="discard-error" class="wrong hidden"></p>
       <div class="ask-buttons">
         <button type="button" id="discard-no">Keep it</button>
@@ -275,6 +276,37 @@
           <div class="seg" id="compare-speed" role="group" aria-label="Speed"></div>
         </div>
       </footer>
+    </dialog>
+
+    <dialog id="account" aria-labelledby="account-title">
+      <div class="dialog-head">
+        <h2 id="account-title">Account</h2>
+        <button type="button" class="link" id="account-close">Close</button>
+      </div>
+      <div class="account-body">
+        <div class="account-who"><span id="account-email"></span><button type="button" id="account-out">Sign out</button></div>
+        <h3>Linked services</h3>
+        <p class="account-note">Link an API key to draw with that service's models. The service bills your drawings to you, separately from any Claude, ChatGPT or Google AI plan. Keys are stored encrypted, and only used for your own drawings.</p>
+        <div id="account-keys"></div>
+        <details>
+          <summary>Change your password</summary>
+          <form id="account-password" class="fields">
+            <label>Current password<input id="account-current" type="password" autocomplete="current-password" required maxlength="200" /></label>
+            <label>New password (at least 10 characters)<input id="account-next" type="password" autocomplete="new-password" required minlength="10" maxlength="200" /></label>
+            <p id="account-password-message" class="hint hidden" role="status"></p>
+            <button type="submit">Change password</button>
+          </form>
+        </details>
+        <details>
+          <summary>Delete your account</summary>
+          <form id="account-delete" class="fields">
+            <p class="account-note">This erases your account, your linked keys and all your drawings. It can't be undone.</p>
+            <label>Password<input id="account-delete-password" type="password" autocomplete="current-password" required maxlength="200" /></label>
+            <p id="account-delete-message" class="hint hidden" role="alert"></p>
+            <button type="submit" class="danger">Delete everything</button>
+          </form>
+        </details>
+      </div>
     </dialog>
 
     <dialog id="help" aria-labelledby="help-title">

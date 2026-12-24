@@ -10,7 +10,7 @@ import { appendFileSync, closeSync, fsyncSync, mkdirSync, openSync, renameSync, 
 import { join } from "node:path";
 import { BRUSH_GENERATION } from "../shared/generations.js";
 import type { ActivityState, SessionMeta } from "../shared/protocol.js";
-import { Archive, IN_PROGRESS, isBusy } from "./archive.js";
+import { Archive, IN_PROGRESS, isBusy, type ArchiveOptions } from "./archive.js";
 import type { Studio, StudioEvent } from "./studio.js";
 
 export type { SessionMeta };
@@ -37,8 +37,9 @@ export class Recorder extends Archive {
   constructor(
     private readonly studio: Studio,
     root: string,
+    options?: ArchiveOptions,
   ) {
-    super(root);
+    super(root, options);
     studio.on((e) => this.onEvent(e));
   }
 

@@ -54,6 +54,13 @@ src/server/
   gif.ts            GIF writer that stores only what changed in each frame
   ora.ts            layered OpenRaster files; zip.ts packs them
 
+  site/             Easel as a website (docs/hosting.md)
+    command.ts        easel site and easel reset-password
+    site.ts           the front door: checks every request, signing in, the account
+    rooms.ts          a studio, recorder and runner for each user
+    accounts.ts       users, sign-ins and linked keys, in SQLite; vault.ts encrypts the keys
+    links.ts          the services a user can link; limits.ts slows down guessing
+
 src/viewer/       the viewer in the browser
   main.ts           the connection, the status line and the buttons; wires the rest together
   stage.ts          the sheet: layers, wet ink and the pen; pen-cursor.ts draws the tool you see
@@ -74,6 +81,7 @@ src/viewer/       the viewer in the browser
   painter.ts        rebuilds the layers as they were at a moment
   playback.ts       shows a moment on a stage, and the clock that runs a replay
   scrubber.ts       the scrub bar, with one track per drawing
+  login.ts          the website's sign-in page (login.html); account.ts is its account dialog
   css/              one file per part of the page
 ```
 

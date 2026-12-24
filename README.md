@@ -67,6 +67,10 @@ npm run draw -- "a fox in the snow" --model claude-opus-5-6 --model ollama:qwen3
 
 `npm run sessions` lists the recordings, and `npm run timelapse -- latest` saves the newest one as a GIF. All the options are in the **[Reference](docs/reference.md#command-line-options)**.
 
+## As a website
+
+Easel can also run on a server, where people sign in, link their own Anthropic, OpenAI or Google API keys, and draw without installing anything. Each user has an easel and drawings of their own. See **[Hosting Easel](docs/hosting.md)**.
+
 ## How it draws
 
 - **By hand.** Each stroke is a few waypoints. Easel turns them into real pen motion, with a slight tremor and natural pressure, and plays it out in real time.
@@ -83,5 +87,6 @@ More in **[How Easel works](docs/how-it-works.md)**.
 
 - [Setting up a model](docs/models.md): Claude, Claude Code, Codex, Google AI Pro, Gemini API, Ollama and MCP clients
 - [How Easel works](docs/how-it-works.md): the hand, the kit, the eyes, the review, and what keeps it hand-made
+- [Hosting Easel](docs/hosting.md): running it as a website with accounts
 - [Reference](docs/reference.md): the tools, command-line options and recordings
 - [Development](docs/development.md): building, testing, the code layout, and adding a model or a brush

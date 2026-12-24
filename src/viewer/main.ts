@@ -6,6 +6,7 @@
 import type { ClientMsg, FeedItem, ServerMsg, Status } from "../shared/protocol.js";
 import { SPEEDS } from "../shared/protocol.js";
 import { LAYERS } from "../shared/types.js";
+import { checkSignedIn, initAccount, showAccount } from "./account.js";
 import { Composer } from "./composer.js";
 import { $, clock, el } from "./dom.js";
 import { Feed } from "./feed.js";
@@ -64,6 +65,7 @@ function connect(): void {
     // the first attempts may simply be early: the server is still starting
     const lost = connected;
     connected = false;
+    void checkSignedIn();
     startForm.connectionLost();
     if (!isReplaying()) {
       if (lost) announce("The connection to Easel was lost.");
@@ -147,7 +149,8 @@ function hello(msg: Extract<ServerMsg, { type: "hello" }>): void {
   const another = status?.sessionId !== msg.status.sessionId;
   connected = true;
   mode = msg.mode;
-  $("mode").textContent = msg.mode === "mcp" ? "MCP" : "Built-in runner";
+  showAccount(msg.hosted === true);
+  $("mode").textContent = msg.hosted ? "" : msg.mode === "mcp" ? "MCP" : "Built-in runner";
   $("mode").title = msg.mode === "mcp" ? "Your MCP client is the artist" : "Easel runs the model you pick";
   if (another) viewport.fit();
   stage.setup(msg.canvas);
@@ -468,6 +471,7 @@ initReplays({
   carryOn: startForm.continueFrom,
 });
 initGallery();
+initAccount();
 buildSpeedControl();
 stage.setup(stage.spec);
 setSpeed(speed, false);
