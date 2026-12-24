@@ -1,6 +1,6 @@
 # Hosting Easel
 
-`easel site` runs Easel as a website. People sign up, link API keys of their own, and draw in the browser. No command-line tools run on the server, and no user sees another's drawings.
+Easel is a website. People sign up, link API keys of their own or connect their own tools, and draw in the browser. No model runs on the server, and no user sees another's drawings.
 
 ## What users can link
 
@@ -47,6 +47,8 @@ export EASEL_SECRET_KEY=$(openssl rand -hex 32)
 export EASEL_SIGNUP_CODE=$(openssl rand -hex 8)
 npm run site
 ```
+
+In PowerShell, set them with `$env:EASEL_SECRET_KEY = "…"` and `$env:EASEL_SIGNUP_CODE = "…"`. Without `openssl`, `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"` makes a secret.
 
 Open http://localhost:4777 (`localhost`, not `127.0.0.1`), and sign up with the code. Keep the secret if you want to use the same data again.
 

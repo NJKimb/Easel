@@ -2,9 +2,6 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import type { BetaContentBlockParam, BetaTool } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import { existsSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { ModelChoice, ProviderInfo, TokenUsage } from "../../shared/protocol.js";
 import {
   ProviderError,
@@ -13,7 +10,6 @@ import {
   type CritiqueTurnRequest,
   type KeySource,
   type Provider,
-  type ProviderSession,
   type TurnSession,
   type Turn,
   type TurnEvents,
@@ -32,18 +28,6 @@ const CRITIQUE_MAX_TOKENS = 16000; // thinking counts too, and must leave room f
 /** The review doesn't need the artist's deepest effort. */
 const CRITIQUE_MAX_EFFORT = "high";
 
-export function hasClaudeCredentials(): boolean {
-  if (process.env.ANTHROPIC_API_KEY || process.env.ANTHROPIC_AUTH_TOKEN || process.env.ANTHROPIC_PROFILE) return true;
-  return existsSync(claudeConfigDir());
-}
-
-/** Where `ant auth login` keeps what it was given, the way the SDK looks for it. */
-export function claudeConfigDir(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
-  if (env.ANTHROPIC_CONFIG_DIR) return env.ANTHROPIC_CONFIG_DIR;
-  if (platform === "win32") return join(env.APPDATA || join(homedir(), "AppData", "Roaming"), "Anthropic");
-  return join(env.XDG_CONFIG_HOME || join(homedir(), ".config"), "anthropic");
-}
-
 export class ClaudeProvider implements Provider {
   readonly id = "claude" as const;
   readonly efforts = CLAUDE_EFFORTS;
@@ -57,8 +41,7 @@ export class ClaudeProvider implements Provider {
     eager_input_streaming: true,
   }));
 
-  /** With no key source, the credentials are this computer's own: the environment, or `ant auth login`. */
-  constructor(private readonly keys?: KeySource) {}
+  constructor(private readonly keys: KeySource) {}
 
   owns(model: string): boolean {
     return CLAUDE_MODELS.includes(model);
@@ -71,11 +54,7 @@ export class ClaudeProvider implements Provider {
       effortLabel: "Effort",
       efforts: CLAUDE_EFFORTS,
       defaultEffort: this.defaultEffort,
-      setupHint: this.keys
-        ? this.keys.key() ? undefined : this.keys.hint
-        : hasClaudeCredentials()
-        ? undefined
-        : "No Claude credentials found. In a terminal run <code>ant auth login</code> (or set <code>ANTHROPIC_API_KEY</code>), then restart Easel. On a Claude Pro or Max plan, pick <strong>Claude Pro / Max (Claude Code CLI)</strong> instead.",
+      setupHint: this.keys.key() ? undefined : this.keys.hint,
     };
   }
 
@@ -83,12 +62,11 @@ export class ClaudeProvider implements Provider {
     return CLAUDE_MODELS.map((id) => ({ id, label: id, provider: this.id }));
   }
 
-  open(model: string, effort: string): ProviderSession {
-    return new ClaudeSession(() => this.connect(), this.tools, model, effort as Effort, this.keys?.missing);
+  open(model: string, effort: string): TurnSession {
+    return new ClaudeSession(() => this.connect(), this.tools, model, effort as Effort, this.keys.missing);
   }
 
   private connect(): Anthropic {
-    if (!this.keys) return (this.client ??= new Anthropic());
     const key = this.keys.key();
     if (!key) throw new ProviderError(this.keys.missing);
     if (!this.client || this.clientKey !== key) {
@@ -101,7 +79,6 @@ export class ClaudeProvider implements Provider {
 }
 
 class ClaudeSession implements TurnSession {
-  readonly kind = "turns" as const;
   readonly who = "Claude";
   readonly autoContinue = 0;
   private readonly fallback: { betas: string[]; fallbacks: "default" } | object;
@@ -111,8 +88,8 @@ class ClaudeSession implements TurnSession {
     private readonly tools: BetaTool[],
     private readonly model: string,
     private readonly effort: Effort,
-    /** what to say when the credentials are refused */
-    private readonly refused?: string,
+    /** what to say when the key is refused */
+    private readonly refused: string,
   ) {
     this.fallback = FALLBACK_MODELS.has(model) ? { betas: [FALLBACK_BETA], fallbacks: "default" as const } : {};
   }
@@ -196,7 +173,7 @@ function usageOf(u: { input_tokens?: number | null; output_tokens?: number | nul
  * Turn API errors into ProviderErrors that say whether asking again may work: it may after a
  * rate limit, a server error, or a connection or stream that broke (those have no status).
  */
-function rethrowKnown(err: unknown, refused = "Claude could not be reached: no valid credentials. Run `ant auth login` (or set ANTHROPIC_API_KEY) in a terminal, restart Easel, and try again."): never {
+function rethrowKnown(err: unknown, refused: string): never {
   if (err instanceof Anthropic.APIUserAbortError) throw err;
   if (err instanceof Anthropic.AuthenticationError || err instanceof Anthropic.PermissionDeniedError || err instanceof Anthropic.CredentialsError) {
     throw new ProviderError(refused);

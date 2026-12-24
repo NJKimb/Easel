@@ -1,4 +1,4 @@
-// The tools, defined once and served to both the built-in Claude runner and MCP clients.
+// The tools, defined once and served to both the runner and MCP clients.
 
 import type { z } from "zod";
 import { BRUSH_PRESETS, inkColor } from "../shared/brushes.js";
@@ -91,7 +91,7 @@ interface ToolDef {
   title: string;
   description: string;
   schema: z.ZodObject;
-  /** it changes the paper (in MCP mode, using it after finish starts a fresh sheet) */
+  /** it changes the paper */
   marking?: true;
   /** marks it adds to the canvas count against the budget */
   marks?: (input: any) => number;

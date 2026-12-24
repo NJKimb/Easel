@@ -1,6 +1,7 @@
 // Easel as a website: the front door, accounts and linked keys, and that no user gets at
 // another's room.
 
+import { spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { tmpdir } from "node:os";
@@ -9,7 +10,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { WebSocket } from "ws";
 import type { ServerMsg } from "../src/shared/protocol.js";
 import { nearlyFill } from "./helpers/recordings.js";
-import { parseCommand } from "../src/server/options.js";
+import { parseCommand, UsageError } from "../src/server/options.js";
 import { CodexProvider } from "../src/server/providers/codex.js";
 import { ClaudeProvider } from "../src/server/providers/claude.js";
 import { GeminiProvider } from "../src/server/providers/gemini.js";
@@ -146,6 +147,7 @@ describe("the website", () => {
     const elsewhere = { origin: "https://evil.example" };
     expect((await ask("POST", "/auth/logout", { cookie, headers: elsewhere })).status).toBe(403);
     expect((await ask("PUT", "/api/account/keys/claude", { cookie, body: { key: "x" }, headers: elsewhere })).status).toBe(403);
+    expect((await ask("DELETE", "/api/sessions/fox", { cookie, headers: elsewhere })).status).toBe(403);
     expect((await ask("GET", "/", { cookie, headers: { host: "evil.example" } })).status).toBe(403);
     expect(await watch(cookie, "https://evil.example")).toBe(403);
     expect((await ask("GET", "/healthz", { headers: { host: "10.0.0.8" } })).status).toBe(200);
@@ -190,9 +192,8 @@ describe("the website", () => {
     if (typeof a === "number" || typeof b === "number") throw new Error("refused");
     const hint = (m: ServerMsg) => ("runner" in m && m.runner ? m.runner.providers.find((p) => p.id === "claude")?.setupHint : "?");
     const hello = await a.until("hello");
-    expect(hello).toMatchObject({ hosted: true });
     expect(hint(hello)).toContain("#account");
-    if (hello.type === "hello") expect(hello.runner!.providers.map((p) => p.id)).toEqual(["claude", "codex", "gemini"]);
+    if (hello.type === "hello") expect(hello.runner.providers.map((p) => p.id)).toEqual(["claude", "codex", "gemini"]);
 
     await ask("PUT", "/api/account/keys/claude", { cookie: ann, body: { key: "sk-ant-api03-very-secret-WXYZ" } });
     const choices = await a.until("choices");
@@ -429,7 +430,6 @@ describe("providers with a user's key", () => {
     for (const [p, model] of [[new ClaudeProvider(none), "claude-opus-5-6"], [new CodexProvider(none), "codex:gpt-5"], [new GeminiProvider(none), "gemini:gemini-2.5-pro"]] as const) {
       expect(p.info().setupHint).toBe("link one");
       const s = p.open(model, "high");
-      if (s.kind !== "turns") throw new Error("not turns");
       await expect(s.turn(req, on), model).rejects.toThrow("no key");
     }
     expect(called).not.toHaveBeenCalled();
@@ -445,7 +445,6 @@ describe("providers with a user's key", () => {
     const mine = { key: () => "sk-the-key", hint: "", missing: "link another key" };
     for (const [p, model] of [[new ClaudeProvider(mine), "claude-opus-5-6"], [new CodexProvider(mine), "codex:gpt-5"], [new GeminiProvider(mine), "gemini:gemini-2.5-pro"]] as const) {
       const s = p.open(model, "high");
-      if (s.kind !== "turns") throw new Error("not turns");
       await expect(s.turn(req, on), model).rejects.toThrow(/^link another key$/);
     }
     expect(new Set(asked.map((url) => new URL(url).host))).toEqual(new Set(["api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"]));
@@ -479,7 +478,6 @@ describe("providers with a user's key", () => {
     let key = "one";
     const p = new CodexProvider({ key: () => key, hint: "", missing: "" });
     const s = p.open("codex:gpt-5", "high");
-    if (s.kind !== "turns") throw new Error("not turns");
     await p.refresh();
     await p.refresh(); // just looked
     key = "two";
@@ -496,5 +494,52 @@ describe("the site command", () => {
     expect(parseCommand(["site", "--max-storage", "500"])).toMatchObject({ maxStorageMb: 500 });
     expect(() => parseCommand(["site", "--max-storage", "0"])).toThrow(/max-storage/);
     for (const bad of ["http://easel.example.com", "easel.example.com", "https://example.com/easel"]) expect(() => parseCommand(["site", "--public-url", bad]), bad).toThrow(/public-url/);
+  });
+
+  it.each([
+    [["paint"], /there is no "paint" command/],
+    [["serve"], /there is no "serve" command; use site or reset-password/],
+    [["site", "--nope"], /unknown option '--nope'/],
+    [["site", "--port"], /'--port <value>' argument missing/],
+    [["site", "--port", "70000"], /--port 70000 is out of range; use 1 to 65,535/],
+    [["site", "--port", "-1"], /--port needs a value; if it starts with a dash, write --port=<value>/],
+    [["site", "--max-drawing", "many"], /--max-drawing "many" is not a number/],
+    [["site", "--max-drawing", "1.5"], /--max-drawing 1.5 is not a whole number/],
+    [["reset-password"], /takes one email address/],
+  ])("explains %j in one line", (args, message) => {
+    let err: unknown;
+    try {
+      parseCommand(args);
+    } catch (e) {
+      err = e;
+    }
+    expect(err).toBeInstanceOf(UsageError);
+    expect((err as Error).message).toMatch(message);
+    expect((err as Error).message).not.toContain("\n");
+  });
+
+  it("says in one line what keeps it from starting", async () => {
+    const own = mkdtempSync(join(tmpdir(), "easel-start-"));
+    const start = (args: string[], env: Record<string, string> = {}) =>
+      new Promise<{ code: number | null; err: string }>((done) => {
+        const clean = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith("EASEL_") && k !== "PORT"));
+        const child = spawn(process.execPath, ["--no-warnings", "--import", "tsx", "src/server/index.ts", ...args], { env: { ...clean, ...env }, stdio: ["ignore", "ignore", "pipe"] });
+        let err = "";
+        child.stderr.on("data", (d) => (err += d));
+        child.on("close", (code) => done({ code, err }));
+      });
+    const ready = { EASEL_SECRET_KEY: secret.toString("hex"), EASEL_SIGNUP_CODE: "come in" };
+    const at = ["--data-dir", join(own, "data")];
+    const all = await Promise.all([
+      start(["site", ...at]),
+      start(["site", ...at], { EASEL_SIGNUP_CODE: "come in" }),
+      start(["site", "--host", "192.0.2.1", ...at], ready),
+      start(["reset-password", "ann@example.com", "--data-dir", join(own, "nothing")], ready),
+    ]).finally(() => rmSync(own, { recursive: true, force: true }));
+    for (const { code, err } of all) {
+      expect(err.split("\n").filter((l) => l && !l.startsWith("[easel] ")), err).toEqual([expect.stringMatching(/^easel: \S/)]);
+      expect(code).toBe(2);
+    }
+    expect(all.map(({ err }) => /EASEL_SIGNUP_CODE|EASEL_SECRET_KEY|EADDRNOTAVAIL|no accounts/.exec(err)?.[0])).toEqual(["EASEL_SIGNUP_CODE", "EASEL_SECRET_KEY", "EADDRNOTAVAIL", "no accounts"]);
   });
 });

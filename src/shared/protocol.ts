@@ -2,6 +2,7 @@
 
 import type { CanvasSpec, LayerName, PackedSample, Rect, StrokeStyle } from "./types.js";
 
+/** Who draws: a model the site runs with the user's key, or a tool of the user's own that is connected over MCP. */
 export type Mode = "runner" | "mcp";
 
 export type FeedKind = "prompt" | "thinking" | "say" | "note" | "look" | "nudge" | "review" | "system" | "error" | "finish";
@@ -57,17 +58,13 @@ export interface PenState {
   size: number;
 }
 
-export type ProviderId = "claude" | "claude-code" | "codex-cli" | "codex" | "antigravity" | "gemini-cli" | "gemini" | "ollama";
+export type ProviderId = "claude" | "codex" | "gemini";
 
 export interface ModelChoice {
   id: string;
   label: string;
   provider: ProviderId;
-  /** Shown next to the name, e.g. "no vision: draws blind". */
-  note?: string;
-  /** False when the model can't call tools, so it can't draw. */
-  usable?: boolean;
-  /** Overrides the provider's effort levels for this model, e.g. ["off"] for a model that can't think. */
+  /** Overrides the provider's effort levels for this model. */
   efforts?: string[];
 }
 
@@ -79,11 +76,11 @@ export interface ProviderInfo {
   /** what the effort control is called for its models, e.g. "Effort" or "Thinking" */
   effortLabel: string;
   efforts: string[];
-  /** the effort picked when the server's default doesn't apply to this provider */
+  /** the effort picked when the default doesn't apply to this provider */
   defaultEffort: string;
   /**
-   * HTML shown under the form when the provider needs setting up (no credentials, not
-   * running): while one of its models is selected, or always if it lists no models.
+   * HTML shown under the form when there is no key for the provider: while one of its models
+   * is selected, or always if it lists no models.
    */
   setupHint?: string;
 }
@@ -94,7 +91,7 @@ export interface RunnerChoices {
   providers: ProviderInfo[];
   defaultModel: string;
   defaultEffort: string;
-  /** the paper Easel was started with */
+  /** the paper a drawing gets unless the form picks another */
   sheet?: CanvasSpec;
 }
 
@@ -142,10 +139,7 @@ export type ServerMsg =
       speed: number;
       /** ms since the drawing began, on the same clock as the feed's times */
       elapsed?: number;
-      runner: RunnerChoices | null;
-      viewerUrl: string;
-      /** this is a hosted Easel, and the viewer belongs to somebody who signed in */
-      hosted?: boolean;
+      runner: RunnerChoices;
     }
   /**
    * A full-canvas mask: its alpha says where paint may land. It always comes before the strokes

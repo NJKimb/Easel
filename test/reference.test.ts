@@ -8,7 +8,6 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { viewerControls } from "../src/server/controls.js";
-import { startHub } from "../src/server/http.js";
 import { PenDriver } from "../src/server/pen.js";
 import { Recorder } from "../src/server/recorder.js";
 import {
@@ -25,6 +24,7 @@ import {
 import type { DrawingRequest, Runner } from "../src/server/runner.js";
 import { Studio } from "../src/server/studio.js";
 import { runTool, type ToolEnv } from "../src/server/tools.js";
+import { serveDesk } from "./helpers/desk.js";
 
 function makePngBuffer(width: number, height: number, alpha = 1): Buffer {
   const canvas = createCanvas(width, height);
@@ -279,7 +279,7 @@ describe("reference image helpers", () => {
     expect(fitted.content.find((c) => c.type === "image")).toMatchObject({ width: 300, height: 200 });
   });
 
-  it("serves POST /api/reference (upload & URL) and GET /api/reference/:id with origin checks", async () => {
+  it("serves POST /api/reference (upload & URL) and GET /api/reference/:id", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easel-ref-test-"));
     temps.push(dir);
     const viewerDir = mkdtempSync(join(tmpdir(), "easel-ref-viewer-"));
@@ -288,30 +288,17 @@ describe("reference image helpers", () => {
     const studio = new Studio({ width: 300, height: 200, paper: "#fbf8f1" }, "runner", { maxMarks: 50, maxTurns: 10 });
     const recorder = new Recorder(studio, dir);
     const references = new ReferenceStore();
-    const hub = await startHub(studio, {
-      host: "127.0.0.1",
-      port: 0,
+    const hub = await serveDesk(studio, {
       viewerDir,
       recorder,
       references,
-      runnerChoices: () => null,
-      onClientMessage: () => {},
     });
     closes.push(() => hub.close());
-
-    // Foreign origin rejected
-    const forbidden = await fetch(`${hub.url}/api/reference`, {
-      method: "POST",
-      headers: { Origin: "https://evil.example", "Content-Type": "image/png" },
-      body: new Uint8Array(makePngBuffer(20, 20)),
-    });
-    expect(forbidden.status).toBe(403);
 
     // Binary upload succeeds and is retrievable via GET
     const upload = await fetch(`${hub.url}/api/reference`, {
       method: "POST",
       headers: {
-        Origin: hub.url,
         "Content-Type": "image/png",
         "X-Reference-Name": encodeURIComponent("cat photo.png"),
       },
@@ -352,13 +339,10 @@ describe("reference image helpers", () => {
       resume: () => {},
     } as unknown as Runner;
 
-    const hub = await startHub(studio, {
-      host: "127.0.0.1",
-      port: 0,
+    const hub = await serveDesk(studio, {
       viewerDir,
       recorder,
       references,
-      runnerChoices: () => null,
       onClientMessage: viewerControls({
         studio,
         recorder,

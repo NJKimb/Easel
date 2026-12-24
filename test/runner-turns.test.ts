@@ -1,23 +1,22 @@
 // The runner's awkward moments: replies that can't be kept, messages that come while a piece is
-// being signed, stopping in the middle, failures worth another try, and agents.
+// being signed, stopping in the middle, and failures worth another try.
 import { describe, expect, it } from "vitest";
 import { PenDriver } from "../src/server/pen.js";
-import { ProviderError, type AgentEvents, type AgentRunRequest, type AgentSession, type Turn, type TurnEvents, type TurnRequest, type TurnSession } from "../src/server/providers/common.js";
+import { ProviderError, type Turn, type TurnEvents, type TurnRequest, type TurnSession } from "../src/server/providers/common.js";
 import type { Providers } from "../src/server/providers/index.js";
 import { Runner } from "../src/server/runner.js";
 import { Studio } from "../src/server/studio.js";
-import { runTool, type ToolEnv } from "../src/server/tools.js";
+import type { ToolEnv } from "../src/server/tools.js";
 
 const spec = { width: 400, height: 300, paper: "#ffffff" };
 
-function easel(sessions: (TurnSession | AgentSession)[], { speed = 0, maxTurns = 10 } = {}) {
+function easel(sessions: TurnSession[], { speed = 0, maxTurns = 10 } = {}) {
   const studio = new Studio(spec, "runner", { maxMarks: 200, maxTurns });
   studio.setSpeed(speed);
   const env: ToolEnv = { studio, pen: new PenDriver(studio), mode: "runner", imageFormat: "png", glimpses: false };
   let opened = 0;
   const providers = { normalize: () => ({ model: "fake", effort: "high" }), for: () => ({ open: () => sessions[opened++]! }) } as unknown as Providers;
   const runner = new Runner(studio, env.pen, env, providers, { model: "fake", effort: "high", maxTurns, liveInk: true });
-  runner.setToolEndpoint(() => ({ url: "http://127.0.0.1:1/mcp", token: "t" }));
   const errors = () => studio.feed.filter((f) => f.kind === "error").map((f) => f.text);
   return { studio, env, runner, errors };
 }
@@ -26,7 +25,6 @@ function easel(sessions: (TurnSession | AgentSession)[], { speed = 0, maxTurns =
 function model(...script: ((on: TurnEvents, req: TurnRequest) => Turn | Promise<Turn>)[]) {
   const asked: TurnRequest["messages"][] = [];
   const session: TurnSession = {
-    kind: "turns",
     who: "The artist",
     autoContinue: 0,
     turn: async (req, on) => {
@@ -36,19 +34,6 @@ function model(...script: ((on: TurnEvents, req: TurnRequest) => Turn | Promise<
     critique: async () => ({ text: null, usage: {} }),
   };
   return { asked, session };
-}
-
-function agent(resumable: () => boolean, run: (req: AgentRunRequest, on: AgentEvents, n: number) => Promise<{ error?: string }>) {
-  const told: string[] = [];
-  const session: AgentSession = {
-    kind: "agent",
-    who: "The agent",
-    get resumable() {
-      return resumable();
-    },
-    run: (req, on) => run(req, on, told.push(req.message)),
-  };
-  return { told, session };
 }
 
 let calls = 0;
@@ -214,74 +199,5 @@ describe("failures", () => {
     runner.begin({ prompt: "two" });
     await runner.settled();
     expect(wrong.asked).toHaveLength(1);
-  });
-});
-
-describe("agents", () => {
-  it("tells an agent everything again if it has no conversation to go back to", async () => {
-    let known = false;
-    const { told, session } = agent(() => known, async (_req, _on, n) => {
-      if (n === 1) {
-        await runTool("draw", line(100), env);
-        return { error: "It crashed." };
-      }
-      known = true;
-      return {};
-    });
-    const { runner, env } = easel([session]);
-    runner.begin({ prompt: "a red boat" });
-    await runner.settled();
-    runner.nudge("try again");
-    await runner.settled();
-    runner.nudge("bigger");
-    await runner.settled();
-    expect(told[0]).toMatch(/a red boat[^]*it is blank/);
-    expect(told[0]).toMatch(/easel MCP tools \([^)]*\bdraw\b/); // the names, not the code that lists them
-    expect(told[1]).toMatch(/a red boat[^]*already holds marks[^]*try again/);
-    expect(told[2]).toBe("Message from the person watching: bigger");
-  });
-
-  it("asks an agent to finish when its calls run out, and stops it if it won't", async () => {
-    const notes: (string | null)[] = [];
-    const { session } = agent(() => true, async (req) => {
-      while (!req.signal.aborted && notes.length < 100) notes.push(runner.agentCalls());
-      return {};
-    });
-    const { runner, studio, errors } = easel([session], { maxTurns: 5 });
-    runner.begin({ prompt: "one" });
-    await runner.settled();
-    expect(notes.slice(0, 4)).toEqual([null, null, null, null]);
-    expect(notes[4]).toMatch(/call finish/);
-    expect(notes).toHaveLength(18);
-    expect(errors()).toEqual(["Stopped after 18 tool calls, the limit for one session."]);
-    expect(studio.status.state).toBe("stopped");
-    expect(runner.refusal()).toMatch(/stopped/);
-  });
-
-  it("may only call tools while at work", async () => {
-    const seen: (string | null)[] = [];
-    const { session } = agent(() => true, async () => {
-      seen.push(runner.refusal());
-      runner.halt();
-      seen.push(runner.refusal());
-      return {};
-    });
-    const { runner } = easel([session]);
-    expect(runner.refusal()).toMatch(/stopped/);
-    runner.begin({ prompt: "one" });
-    await runner.settled();
-    expect(seen).toEqual([null, expect.stringMatching(/stopped/)]);
-  });
-
-  it("keeps a signed piece signed when the agent fails at its closing words", async () => {
-    const { session } = agent(() => true, async () => {
-      await runTool("finish", { title: "Done" }, env);
-      return { error: "The connection dropped." };
-    });
-    const { runner, env, studio, errors } = easel([session]);
-    runner.begin({ prompt: "one" });
-    await runner.settled();
-    expect(errors()).toEqual(["The connection dropped."]);
-    expect(studio.status.state).toBe("done");
   });
 });

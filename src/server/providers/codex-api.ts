@@ -48,14 +48,6 @@ export const CODEX_MODELS = [
 export const isCodexModel = (id: string) => id.startsWith(CODEX_PREFIX);
 export const codexName = (id: string) => id.slice(CODEX_PREFIX.length);
 
-export function codexApiKey(): string | null {
-  return (process.env.OPENAI_API_KEY || "").trim() || null;
-}
-
-export function codexBaseUrl(): string {
-  return (process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, "");
-}
-
 export function isReasoningModel(model: string): boolean {
   if (/(?:^|-)chat(?:-|$)/i.test(model)) return false;
   return /^(?:gpt-5|gpt-6|o1|o3|o4|codex)/i.test(model) || model.toLowerCase().includes("codex");
@@ -119,7 +111,7 @@ export interface CodexChatOptions {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Discover available OpenAI/Codex models, falling back to `CODEX_MODELS`. */
-export async function discoverCodex(apiKey?: string | null, baseUrl = codexBaseUrl(), timeoutMs = 2000): Promise<string[]> {
+export async function discoverCodex(apiKey?: string | null, baseUrl = DEFAULT_BASE_URL, timeoutMs = 2000): Promise<string[]> {
   const key = apiKey?.trim();
   if (!key) return [...CODEX_MODELS];
   try {
@@ -324,7 +316,7 @@ interface ResponsesApiResponse {
 let callSeq = 0;
 
 export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
-  const baseUrl = (opts.baseUrl ?? codexBaseUrl()).replace(/\/+$/, "");
+  const baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
   const reasoning = isReasoningModel(opts.model);
   const defaultMax = reasoning
     ? DEFAULT_REASONING_MAX_OUTPUT_TOKENS

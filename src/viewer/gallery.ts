@@ -1,12 +1,12 @@
 // The gallery: every recorded drawing, to search, replay, compare, save, carry on with or
-// put in the trash.
+// delete.
 
 import type { SessionMeta } from "../shared/protocol.js";
 import { MAX_COMPARED, openCompare } from "./compare.js";
 import { $, el } from "./dom.js";
 import { count, facts, modelName, models, search, siblings, titleOf, when, type Sort } from "./library.js";
 import { discard, listRecordings, pictureUrl } from "./recordings.js";
-import { canCarryOn, carryOn, focusPlayer, openReplay, recordingGone } from "./replay.js";
+import { carryOn, focusPlayer, openReplay, recordingGone } from "./replay.js";
 import { openSave } from "./save.js";
 
 const dialog = $<HTMLDialogElement>("sessions");
@@ -63,7 +63,7 @@ function show(): void {
 
 function tileFor(m: SessionMeta): HTMLElement {
   const others = siblings(all, m, Infinity).length - 1;
-  const made = JSON.stringify([m, others, canCarryOn()]);
+  const made = JSON.stringify([m, others]);
   const have = tiles.get(m.id);
   if (have?.made === made) return have.el;
   const tile = makeTile(m, others);
@@ -119,7 +119,7 @@ function makeTile(m: SessionMeta, others: number): HTMLElement {
 
   const actions = el("div", "tile-actions");
   actions.append(button("Replay", () => void replay(m, tile)));
-  if (canCarryOn() && m.marks) {
+  if (m.marks) {
     actions.append(
       button("Carry on drawing", () => {
         dialog.close();
@@ -170,7 +170,7 @@ function showPicked(): void {
   $<HTMLButtonElement>("gallery-compare").disabled = picked.size < 2;
 }
 
-// ---- the trash
+// ---- deleting
 
 let doomed: SessionMeta | null = null;
 const ask = $<HTMLDialogElement>("discard");

@@ -292,7 +292,7 @@ describe("what a recording keeps", () => {
     }
   });
 
-  it("never shares a folder with another Easel that starts the same thing in the same second", () => {
+  it("never gives two recorders the same folder for the same thing in the same second", () => {
     const { recorder, studio, dir } = easel();
     const other = new Recorder(studio, dir);
     const ids = [recorder, other, recorder, other].map((r) => r.freshId("same"));
@@ -358,7 +358,6 @@ describe("a limit on what the recordings take up", () => {
     // what is deleted makes room again
     begin();
     await recorder.discard(first);
-    rmSync(join(dir, ".trash"), { recursive: true, force: true });
     await write();
     expect([recorder.isFull(), full.mock.calls.length]).toEqual([false, 1]);
     recorder.end();
@@ -403,16 +402,14 @@ describe("the archive", () => {
     expect(a.find("..")).toBeNull();
   });
 
-  it("leaves a drawing alone that another Easel is still working on", async () => {
-    const { dir, archive: a } = archive({ theirs: meta("theirs", "2026-01-01T00:00:00.000Z"), crashed: meta("crashed", "2026-01-02T00:00:00.000Z") });
-    writeFileSync(join(dir, "theirs", IN_PROGRESS), String(process.ppid)); // a process that is running, and isn't this one
-    writeFileSync(join(dir, "crashed", IN_PROGRESS), "4194301"); // none can have this number on Windows, where they are multiples of four
-    expect(await a.discard("theirs")).toMatchObject({ ok: false, reason: "current" });
-    expect(await a.discard("crashed")).toMatchObject({ ok: true });
-    expect(a.list().map((m) => m.id)).toEqual(["theirs"]);
+  it("erases a drawing that was cut short when the site went down", async () => {
+    const { dir, archive: a } = archive({ crashed: meta("crashed", "2026-01-02T00:00:00.000Z") });
+    writeFileSync(join(dir, "crashed", IN_PROGRESS), String(process.ppid)); // from before the marker was empty: a number another program has by now
+    expect(await a.discard("crashed")).toEqual({ ok: true });
+    expect(a.list()).toEqual([]);
   });
 
-  it("moves a recording to the trash, but not the one on the easel", async () => {
+  it("erases a recording, but not the one on the easel", async () => {
     const { recorder, begin, dir } = easel();
     begin("one");
     const first = recorder.current!.id;
@@ -420,7 +417,7 @@ describe("the archive", () => {
     expect(await recorder.discard(recorder.current!.id)).toMatchObject({ ok: false, reason: "current" });
     for (const id of ["..", ".trash", `${first}.`, first.toUpperCase(), "nope"]) expect(await recorder.discard(id), id).toMatchObject({ ok: false, reason: "missing" });
     expect(await recorder.discard(first)).toEqual({ ok: true });
-    expect(existsSync(join(dir, ".trash", first, "session.json"))).toBe(true);
+    expect([existsSync(join(dir, first)), readdirSync(join(dir, ".trash"))]).toEqual([false, []]);
     expect(recorder.list().map((m) => m.prompt)).toEqual(["two"]);
   });
 });

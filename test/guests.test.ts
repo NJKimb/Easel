@@ -106,7 +106,7 @@ describe("a user's own tool", () => {
     expect(await use(claude, "draw", LINE)).toMatchObject({ isError: true, text: expect.stringContaining("start_drawing") });
     const up = await use(claude, "start_drawing", { request: "a secret line", canvas: "square", paper: "cream" });
     expect(up).toMatchObject({ isError: false, text: expect.stringContaining("896×896") });
-    expect(await a.last("hello")).toMatchObject({ mode: "mcp", hosted: true, canvas: { width: 896 }, status: { sessionId: expect.stringContaining("a-secret-line") } });
+    expect(await a.last("hello")).toMatchObject({ mode: "mcp", canvas: { width: 896 }, status: { sessionId: expect.stringContaining("a-secret-line") } });
     expect(await use(claude, "draw", LINE)).toMatchObject({ isError: false });
     expect(await a.last("stroke_end")).toBeTruthy();
     let signed = await use(claude, "finish", { title: "A line" });

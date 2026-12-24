@@ -1,4 +1,4 @@
-// The page a hosted Easel shows to whoever isn't signed in: signing in, and signing up.
+// The page the site shows to whoever isn't signed in: signing in, and signing up.
 
 import { $ } from "./dom.js";
 import { problem } from "./recordings.js";

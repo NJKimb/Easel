@@ -37,7 +37,6 @@
           <circle class="bead" cx="16" cy="5" r="2.6" />
         </svg>
         <span class="name">Easel</span>
-        <span class="mode" id="mode"></span>
       </div>
       <div class="status" id="status" data-state="connecting">
         <span class="dot"></span>
@@ -46,7 +45,7 @@
       <div class="top-end">
         <span class="elapsed" id="elapsed" title="How long this drawing has taken so far"></span>
         <div class="counters" id="counters"></div>
-        <button id="account-btn" type="button" class="hidden" title="Your account and API keys">Account</button>
+        <button id="account-btn" type="button" title="Your account and API keys">Account</button>
         <button id="theme" type="button" class="icon-btn"><svg aria-hidden="true"><use href="#i-moon" /></svg></button>
         <button id="help-btn" type="button" class="icon-btn" aria-label="Keyboard shortcuts" title="Keyboard shortcuts (?)">?</button>
       </div>
@@ -217,12 +216,12 @@
     </dialog>
 
     <dialog id="discard" class="ask" aria-labelledby="discard-title">
-      <h2 id="discard-title">Move this drawing to the trash?</h2>
-      <p><b id="discard-name"></b> <span id="discard-where">goes to the <code>.trash</code> folder inside the sessions folder. Easel won't show it any more, but nothing is erased: move its folder back to restore it.</span><span id="discard-gone" class="hidden">will be erased for good. This can't be undone.</span></p>
+      <h2 id="discard-title">Delete this drawing?</h2>
+      <p><b id="discard-name"></b> will be erased for good. This can't be undone.</p>
       <p id="discard-error" class="wrong hidden"></p>
       <div class="ask-buttons">
         <button type="button" id="discard-no">Keep it</button>
-        <button type="button" id="discard-yes" class="danger">Move to trash</button>
+        <button type="button" id="discard-yes" class="danger">Delete it</button>
       </div>
     </dialog>
 

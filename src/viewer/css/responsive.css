@@ -57,8 +57,7 @@
     text-overflow: ellipsis;
   }
   .counters,
-  .elapsed,
-  .mode {
+  .elapsed {
     display: none;
   }
   .mini {

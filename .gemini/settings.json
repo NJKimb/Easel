@@ -1,8 +1,0 @@
-{
-  "mcpServers": {
-    "easel": {
-      "command": "node",
-      "args": ["dist/server/index.js", "mcp", "--open"]
-    }
-  }
-}

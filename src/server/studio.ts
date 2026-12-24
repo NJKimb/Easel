@@ -116,7 +116,6 @@ export class Studio {
   stopped = false;
   private pausedFrom: Status["state"] | null = null;
   nudges: string[] = [];
-  viewerUrl = "";
   /** draw what is asked for at once, whatever speed the person chose: whoever asked can't wait much longer */
   hurry = false;
 
@@ -126,7 +125,7 @@ export class Studio {
 
   constructor(
     spec: CanvasSpec,
-    /** who draws on this sheet; on a hosted Easel it can change from one sheet to the next */
+    /** who draws on this sheet; it can change from one sheet to the next */
     public mode: Mode,
     public limits: StudioLimits,
   ) {
@@ -209,11 +208,6 @@ export class Studio {
 
   elapsed(): number {
     return Date.now() - this.startedAt;
-  }
-
-  /** Count from now: the sheet may have lain blank for hours before anybody drew on it. */
-  startClock(): void {
-    this.startedAt = Date.now();
   }
 
   addFeed(kind: FeedKind, text: string, image?: string, tint?: string): number {

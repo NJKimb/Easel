@@ -1,15 +1,14 @@
-// The recordings on disk: listing them, finding their files, and moving one to the trash. The
-// recorder adds to it; the viewer's gallery and the command line read from it.
-//
-// Deleted recordings go to sessions/.trash/, not away, except on a hosted Easel.
+// The recordings on disk: listing them, finding their files, and erasing one. The
+// recorder adds to it; the viewer's gallery reads from it.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { SessionMeta } from "../shared/protocol.js";
 
+/** Where a deleted recording goes for the moment it takes to erase it. */
 const TRASH = ".trash";
-/** In a recording's folder while it is being written: the process that writes it. Several Easels can share the recordings. */
+/** An empty file in a recording's folder while it is being written. One that is still there afterwards was cut short. */
 export const IN_PROGRESS = "in-progress";
 /** A folder name Easel could have made: no path separators, no dot at either end (so not "..", nor .trash). */
 const SESSION_ID = /^[\w-](?:[\w.-]{0,198}[\w-])?$/;
@@ -18,8 +17,6 @@ const SESSION_FILE = /^(?:session\.json|events\.jsonl|final\.png|files\/[\w-][\w
 export const isSessionId = (id: string) => SESSION_ID.test(id);
 
 export interface ArchiveOptions {
-  /** false erases a deleted recording instead of keeping it in .trash, where its owner couldn't get at it */
-  keepTrash?: boolean;
   /** how many bytes all the recordings together may take; left out, there is no limit */
   maxBytes?: number;
 }
@@ -112,18 +109,6 @@ export class Archive {
     return existsSync(f) ? f : null;
   }
 
-  /** Whether a process that is still running has this recording open. */
-  private inProgress(id: string): boolean {
-    try {
-      const pid = Number(readFileSync(join(this.root, id, IN_PROGRESS), "utf8"));
-      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-      process.kill(pid, 0); // only asks whether it is there
-      return true;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === "EPERM"; // it is there, and somebody else's
-    }
-  }
-
   /** Erase what is in .trash, along with anything that could not be erased before. */
   private async emptyTrash(trash: string): Promise<void> {
     for (const name of readdirSync(trash)) {
@@ -131,12 +116,11 @@ export class Archive {
     }
   }
 
-  /** Move a recording to .trash. The one on the easel can't go: it is still being written. */
+  /** Erase a recording, for good. The one on the easel can't go: it is still being written. */
   async discard(id: string): Promise<{ ok: true } | { ok: false; reason: "missing" | "current" | "failed"; error: string }> {
     // match the folder's exact name: Windows would also open it under other spellings
     if (!isSessionId(id) || !existsSync(this.root) || !readdirSync(this.root).includes(id)) return { ok: false, reason: "missing", error: "There is no such recording." };
     if (id === this.current?.id) return { ok: false, reason: "current", error: "That drawing is still on the easel. Start another one first, then delete it." };
-    if (this.inProgress(id)) return { ok: false, reason: "current", error: "Another Easel is still working on that drawing. Stop it there first, then delete it." };
     const trash = join(this.root, TRASH);
     try {
       mkdirSync(trash, { recursive: true });
@@ -145,11 +129,11 @@ export class Archive {
       // Windows won't move a folder while one of its files is still being sent to a viewer
       await retrying(() => rename(join(this.root, id), to));
       this.known.delete(id);
-      if (this.options.keepTrash === false) await this.emptyTrash(trash);
+      await this.emptyTrash(trash);
       return { ok: true };
     } catch (err) {
-      console.error("[easel] could not move a recording to .trash:", err);
-      return { ok: false, reason: "failed", error: `Could not move it to the trash: ${(err as Error).message}` };
+      console.error("[easel] could not erase a recording:", err);
+      return { ok: false, reason: "failed", error: `Could not delete it: ${(err as Error).message}` };
     }
   }
 }

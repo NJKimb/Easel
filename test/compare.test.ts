@@ -3,12 +3,12 @@ import { createCanvas, loadImage, type SKRSContext2D } from "@napi-rs/canvas";
 import { describe, expect, it } from "vitest";
 import { PenDriver } from "../src/server/pen.js";
 import { artistBriefing } from "../src/server/prompts.js";
-import type { AgentRunRequest } from "../src/server/providers/common.js";
+import type { TurnRequest } from "../src/server/providers/common.js";
 import type { Providers } from "../src/server/providers/index.js";
 import { place } from "../src/server/reference-sheet.js";
 import { Runner } from "../src/server/runner.js";
 import { Studio } from "../src/server/studio.js";
-import { runTool, TOOLS, type CritiqueRequest, type ToolEnv, type ToolResult } from "../src/server/tools.js";
+import { runTool, type CritiqueRequest, type ToolEnv, type ToolResult } from "../src/server/tools.js";
 import type { VisionImage } from "../src/server/vision.js";
 
 type Draw = (ctx: SKRSContext2D) => void;
@@ -271,18 +271,17 @@ describe("the artist's and the reviewer's side of it", () => {
     expect(artistBriefing(1024, 768, "runner", true)).toContain("Working from the reference");
   });
 
-  it("tells agent backends about every tool, and about the reference", async () => {
-    const reference = picture(600, 900, scene());
+  it("tells the model about the reference it is given", async () => {
     const { env, studio } = setup(null);
-    let asked: AgentRunRequest | null = null;
-    const session = { kind: "agent", who: "an agent", resumable: false, run: async (req: AgentRunRequest) => ((asked = req), {}) };
+    const asked: TurnRequest[] = [];
+    const turn = async (req: TurnRequest) => (asked.push(req), { content: [], stopReason: "end_turn", usage: {} });
+    const session = { who: "a model", autoContinue: 0, turn, critique: async () => ({ text: null, usage: {} }) };
     const providers = { normalize: () => ({ model: "fake", effort: "high" }), for: () => ({ open: () => session }) } as unknown as Providers;
     const runner = new Runner(studio, env.pen, env, providers, { model: "fake", effort: "high", maxTurns: 10, liveInk: false });
-    runner.setToolEndpoint(() => ({ url: "http://127.0.0.1/mcp", token: "t" }));
-    runner.begin({ prompt: "him", reference });
+    runner.begin({ prompt: "him", reference: picture(600, 900, scene()) });
     await runner.settled();
-    for (const t of TOOLS) expect(asked!.message).toMatch(new RegExp(`\\b${t.name}\\b`));
-    expect(asked!.system).toContain("Working from the reference");
+    expect(asked[0]!.system).toContain("Working from the reference");
+    expect(asked[0]!.messages[0]!.content).toEqual([expect.objectContaining({ type: "image" }), expect.objectContaining({ text: expect.stringContaining("600×900") })]);
   });
 
   it("gives the reviewer the fitted reference and the measured differences", async () => {

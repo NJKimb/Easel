@@ -1,4 +1,4 @@
-// What a hosted Easel tells a signed-in user's browser about their account.
+// What the site tells a signed-in user's browser about their account.
 
 export interface LinkedService {
   id: string;

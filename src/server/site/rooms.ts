@@ -1,4 +1,4 @@
-// Every user of a hosted Easel has a room: a studio of their own with its pen, recorder,
+// Every user of the site has a room: a studio of their own with its pen, recorder,
 // reference images and artist. A room opens when its user comes in and is cleared once nobody
 // has been in it for a while. What is in it can't be reached from another.
 
@@ -130,15 +130,13 @@ export class Rooms {
 
   private furnish(user: User): Room {
     const { accounts, opts } = this;
-    const source = (provider: "claude" | "codex" | "gemini") => keySource(accounts, user.id, provider);
-    const providers = opts.providers?.(user) ?? linkedProviders({ claude: source("claude"), codex: source("codex"), gemini: source("gemini") });
+    const providers = opts.providers?.(user) ?? linkedProviders((service) => keySource(accounts, user.id, service));
     const sessionsDir = join(this.folder(user.id), "sessions");
     mkdirSync(sessionsDir, { recursive: true, mode: 0o700 });
 
     const studio = new Studio(SHEET, "runner", { maxMarks: MAX_MARKS, maxTurns: MAX_TURNS });
-    studio.viewerUrl = opts.publicUrl;
     const pen = new PenDriver(studio);
-    const recorder: Recorder = new Recorder(studio, sessionsDir, { keepTrash: false, maxBytes: opts.maxStorageMb * 1024 * 1024 }, () => {
+    const recorder: Recorder = new Recorder(studio, sessionsDir, { maxBytes: opts.maxStorageMb * 1024 * 1024 }, () => {
       // a connected tool hears of it at its next call, and may still sign what it has
       if (guests.onEasel()) return void studio.addFeed("system", noSpace);
       studio.stop(noSpace);
@@ -190,7 +188,6 @@ export class Rooms {
       viewerDir: opts.viewerDir,
       recorder,
       references,
-      hosted: true,
       runnerChoices: () => {
         const choices = runner.choices();
         // suggest a model the user can draw with: one of the first service they have linked

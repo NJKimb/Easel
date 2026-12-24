@@ -18,18 +18,16 @@ export interface ControlDeps {
   studio: Studio;
   recorder: Recorder;
   references?: ReferenceStore;
-  /** null in MCP mode, where the MCP client does the drawing */
+  /** null for a drawing by a connected tool, which the runner has no part in */
   runner: Runner | null;
   /** the sheet a drawing gets unless the start form picks another */
   sheet: CanvasSpec;
-  /** why drawings can't be started from the viewer here, if they can't */
-  startRefusal?: string;
 }
 
 export type StartResult = { ok: true } | { ok: false; error: string };
 
 const EXPIRED_REFERENCE = "That reference image has expired or was cleared. Please re-attach it and try again.";
-const MCP_MODE = "This Easel is in MCP mode: drawings are driven by your MCP client.";
+const NOT_HERE = "One of your own tools is drawing. Drawings can't be started this way.";
 
 export function viewerControls(deps: ControlDeps): (msg: ClientMsg) => StartResult | Promise<StartResult> | void {
   const { studio, recorder, references, runner, sheet } = deps;
@@ -37,11 +35,7 @@ export function viewerControls(deps: ControlDeps): (msg: ClientMsg) => StartResu
   let starts = 0;
 
   const start = (msg: Extract<ClientMsg, { type: "start" }>): StartResult | Promise<StartResult> => {
-    if (!runner || deps.startRefusal) {
-      const error = deps.startRefusal ?? MCP_MODE;
-      studio.addFeed("system", error);
-      return { ok: false, error };
-    }
+    if (!runner) return { ok: false, error: NOT_HERE };
     const ref = msg.referenceId ? references?.get(msg.referenceId) : undefined;
     if (msg.referenceId && !ref) {
       studio.addFeed("error", EXPIRED_REFERENCE);
@@ -111,7 +105,7 @@ export interface DrawingStart {
   earlier?: EarlierDrawing | null;
 }
 
-/** Put up a fresh sheet, start its recording, and set the artist to work. Used by the viewer and by `easel draw`. */
+/** Put up a fresh sheet, start its recording, and set the artist to work. */
 export function beginDrawing({ studio, recorder, runner }: Easel, start: DrawingStart): void {
   const { prompt, reference, earlier } = start;
   runner.halt();

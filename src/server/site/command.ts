@@ -3,8 +3,8 @@
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { checkViewerBuilt, log, ROOT } from "../app.js";
 import { UsageError, type ResetPasswordCommand, type SiteCommand } from "../options.js";
+import { log, ROOT } from "../root.js";
 import { AccountError, Accounts } from "./accounts.js";
 import { accountsFile, startSite } from "./site.js";
 import { parseSecret, Vault } from "./vault.js";
@@ -21,8 +21,9 @@ export async function runSiteCommand(cmd: SiteCommand): Promise<number> {
   const signupCode = process.env.EASEL_SIGNUP_CODE?.trim() || null;
   if (!signupCode && !cmd.openSignup) throw new UsageError("set EASEL_SIGNUP_CODE to an invite code that new users must enter, or let anybody sign up with --open-signup");
   if (signupCode && cmd.openSignup) throw new UsageError("--open-signup lets anybody in, so it can't go together with EASEL_SIGNUP_CODE");
-  checkViewerBuilt();
-  const site = await startSite({ ...cmd, viewerDir: join(ROOT, "dist", "viewer"), secret: secret(), signupCode }).catch(explain);
+  const viewerDir = join(ROOT, "dist", "viewer");
+  if (!existsSync(join(viewerDir, "index.html"))) log("The viewer is not built yet. Run: npm run build:viewer");
+  const site = await startSite({ ...cmd, viewerDir, secret: secret(), signupCode }).catch(explain);
   log(`listening on ${site.url}, for ${cmd.publicUrl.origin}`);
   log(signupCode ? "new users need the invite code" : "anybody can sign up");
   // one user's trouble must not take the others down with it

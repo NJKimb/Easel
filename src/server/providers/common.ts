@@ -66,7 +66,6 @@ export interface CritiqueTurnRequest {
  * must remember between turns.
  */
 export interface TurnSession {
-  readonly kind: "turns";
   /** "Claude", or the model's name, for messages in the studio log */
   readonly who: string;
   /** Times a model that stops without a tool call, or runs past its output limit, is sent back to the paper. */
@@ -75,48 +74,6 @@ export interface TurnSession {
   /** A fresh-eyes review of the finished canvas, without the drawing's history. */
   critique(req: CritiqueTurnRequest): Promise<{ text: string | null; usage: Partial<TokenUsage> }>;
 }
-
-/** Where an agent reaches Easel's tools: the local Streamable HTTP MCP endpoint and its bearer token. */
-export interface ToolEndpoint {
-  url: string;
-  token: string;
-}
-
-export interface AgentRunRequest {
-  /** what to say to the agent this time: the drawing request, the person's messages, or "continue" */
-  message: string;
-  system: string;
-  tools: ToolEndpoint;
-  reference?: VisionImage;
-  signal: AbortSignal;
-}
-
-/** How an agent reports a run while it works. Its tool calls arrive through MCP, not here. */
-export interface AgentEvents {
-  thinking(delta: string): void;
-  text(delta: string): void;
-  /** the agent called a tool (the name may carry a server prefix) */
-  toolUse(name: string): void;
-  /** a problem the agent reported but kept going after */
-  error(message: string): void;
-  usage(u: Partial<TokenUsage>): void;
-}
-
-/**
- * A drawing driven by an agent that runs its own loop, such as a coding CLI, calling
- * Easel's tools over MCP. The runner starts it with the request, then again with each of
- * the person's messages.
- */
-export interface AgentSession {
-  readonly kind: "agent";
-  readonly who: string;
-  /** whether a later run carries on the same conversation (so "continue" makes sense) */
-  readonly resumable: boolean;
-  /** Run the agent until it stops. Returns an error message for the person if it failed. */
-  run(req: AgentRunRequest, on: AgentEvents): Promise<{ error?: string }>;
-}
-
-export type ProviderSession = TurnSession | AgentSession;
 
 export interface Provider {
   readonly id: ProviderId;
@@ -135,7 +92,7 @@ export interface Provider {
   info(): ProviderInfo;
   /** The models the viewer offers. `defaultModel` is listed even if discovery did not find it. */
   models(defaultModel: string): ModelChoice[];
-  open(model: string, effort: string): ProviderSession;
+  open(model: string, effort: string): TurnSession;
 }
 
 /** A failure a provider understands. Anything else thrown from a turn is treated as a dropped stream. */
@@ -154,15 +111,14 @@ export class ProviderError extends Error {
 /** The service turned the API key down. */
 export class KeyRefusedError extends ProviderError {}
 
-/** For a user's key, say what they can do about it. What the service said is for whoever set up this computer. */
-export function explainRefusal(err: unknown, keys: Pick<KeySource, "missing"> | undefined): never {
-  throw err instanceof KeyRefusedError && keys ? new ProviderError(keys.missing) : err;
+/** Say what the user can do about a key that was refused, rather than what the service said. */
+export function explainRefusal(err: unknown, keys: Pick<KeySource, "missing">): never {
+  throw err instanceof KeyRefusedError ? new ProviderError(keys.missing) : err;
 }
 
 /**
- * Where a provider gets its API key when it isn't this computer's own: on a hosted Easel every
- * user brings a key. It is asked for each time it is needed, so an unlinked key stops working at
- * once. A provider that is given a source never looks at the environment.
+ * Where a provider gets its API key: every user brings one. It is asked for each time it is
+ * needed, so an unlinked key stops working at once. Providers never look at the environment.
  */
 export interface KeySource {
   key(): string | null;
@@ -176,8 +132,8 @@ export interface KeySource {
 const JUST_LOOKED_MS = 5000;
 
 /**
- * Looks for a provider's models without making anyone wait: finding out can take seconds (CLIs
- * have to start), so it happens in the background, one look at a time. Until the first one is
+ * Looks for a provider's models without making anyone wait: finding out can take seconds,
+ * so it happens in the background, one look at a time. Until the first one is
  * over, `done` is false and what the provider says about itself is only an assumption.
  */
 export class Lookout {
@@ -235,7 +191,7 @@ export function replyText(content: readonly { type: string; text?: string }[]): 
   return content.flatMap((b) => (b.type === "text" && b.text ? [b.text] : [])).join("\n").trim() || null;
 }
 
-/** The lines of a streamed HTTP body (SSE and NDJSON alike), without their line endings. */
+/** The lines of a streamed HTTP body (SSE), without their line endings. */
 export async function* streamLines(body: ReadableStream<Uint8Array> | AsyncIterable<Uint8Array>): AsyncGenerator<string> {
   const decoder = new TextDecoder();
   let buf = "";

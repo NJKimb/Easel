@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { GifWriter } from "../src/server/gif.js";
-import { startHub, type Hub } from "../src/server/http.js";
 import { openRaster } from "../src/server/ora.js";
 import { PenDriver } from "../src/server/pen.js";
 import { readRecording, type PictureEvent } from "../src/server/playback.js";
@@ -15,6 +14,7 @@ import { Studio } from "../src/server/studio.js";
 import { renderTimelapse, timeline, timelapseProblem } from "../src/server/timelapse.js";
 import { runTool } from "../src/server/tools.js";
 import { crc32, zip } from "../src/server/zip.js";
+import { serveDesk } from "./helpers/desk.js";
 
 /** Read a GIF the way a viewer does: every frame's picture, as 0xRRGGBB, and how long it stays up. */
 function readGif(b: Buffer): { width: number; height: number; frames: { delay: number; pixels: Int32Array }[] } {
@@ -214,15 +214,15 @@ function readZip(b: Buffer): Record<string, Buffer> {
 
 describe("over HTTP", () => {
   let dir: string;
-  let hub: Hub;
+  let hub: Awaited<ReturnType<typeof serveDesk>>;
   let port: number;
   let studio: Studio;
   let recorder: Recorder;
   let signed: string;
 
-  function ask(path: string, method = "GET", headers: Record<string, string> = {}): Promise<{ status: number; type: string; body: Buffer }> {
+  function ask(path: string, method = "GET"): Promise<{ status: number; type: string; body: Buffer }> {
     return new Promise((resolve, reject) => {
-      const req = request({ host: "127.0.0.1", port, path, method, headers }, (res) => {
+      const req = request({ host: "127.0.0.1", port, path, method }, (res) => {
         const parts: Buffer[] = [];
         res.on("data", (c) => parts.push(c));
         res.on("end", () => resolve({ status: res.statusCode ?? 0, type: String(res.headers["content-type"]), body: Buffer.concat(parts) }));
@@ -250,8 +250,8 @@ describe("over HTTP", () => {
     await runTool("fill", { x: 160, y: 120, color: "sky" }, env);
     begin("live");
     await runTool("draw", { tool: "ink", strokes: [{ points: [[20, 30], [300, 40]] }] }, env);
-    hub = await startHub(studio, { host: "127.0.0.1", port: 4945, viewerDir: dir, recorder, runnerChoices: () => null, onClientMessage: () => undefined });
-    port = Number(new URL(hub.url).port);
+    hub = await serveDesk(studio, { viewerDir: dir, recorder });
+    port = hub.port;
   });
   afterAll(async () => {
     await hub.close();
@@ -323,13 +323,11 @@ describe("over HTTP", () => {
     expect(studio.view().encodeSync("png").equals(before)).toBe(true);
   });
 
-  it("deletes only for its own page, and never the drawing in progress", async () => {
-    expect((await ask("/api/sessions/empty", "DELETE", { origin: "http://evil.example" })).status).toBe(403);
-    expect((await ask("/api/sessions/empty", "DELETE", { host: `evil.example:${port}` })).status).toBe(403);
+  it("deletes a recording, but never the drawing in progress", async () => {
     expect((await ask("/api/sessions/live", "DELETE")).status).toBe(409);
     expect((await ask("/api/sessions/.trash", "DELETE")).status).toBe(404);
     expect((await ask("/api/sessions", "DELETE")).status).toBe(405);
-    expect((await ask("/api/sessions/empty", "DELETE", { origin: `http://127.0.0.1:${port}` })).status).toBe(200);
+    expect((await ask("/api/sessions/empty", "DELETE")).status).toBe(200);
     expect((await ask("/api/sessions/empty", "DELETE")).status).toBe(404);
     const ids = (JSON.parse((await ask("/api/sessions")).body.toString()) as { id: string }[]).map((s) => s.id);
     expect(ids.sort()).toEqual(["live", signed]);

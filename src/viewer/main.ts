@@ -6,7 +6,7 @@
 import type { ClientMsg, FeedItem, ServerMsg, Status } from "../shared/protocol.js";
 import { SPEEDS } from "../shared/protocol.js";
 import { LAYERS } from "../shared/types.js";
-import { checkSignedIn, initAccount, showAccount } from "./account.js";
+import { checkSignedIn, initAccount } from "./account.js";
 import { Composer } from "./composer.js";
 import { $, clock, el } from "./dom.js";
 import { Feed } from "./feed.js";
@@ -40,8 +40,6 @@ const stage = new Stage({ area: $("stage-area"), frame: $("stage-frame"), sheet:
 const feed = new Feed($("feed"));
 let ws: WebSocket | null = null;
 let mode: "runner" | "mcp" = "runner";
-/** a hosted Easel starts drawings itself, also after one by the person's own tool */
-let hosted = false;
 let status: Status | null = null;
 let speed = 1;
 /** a hello has arrived on the connection that is open now */
@@ -97,8 +95,6 @@ function overhear(msg: ServerMsg): void {
   if (msg.type === "start_reply") startForm.startReplied(msg);
   else if (msg.type === "hello") {
     mode = msg.mode; // who draws now, which decides what is news
-    hosted = msg.hosted === true;
-    showAccount(hosted);
     overheard = msg.status;
   } else if (msg.type === "finished") tellFinished(msg);
   else if (msg.type === "status") {
@@ -156,10 +152,6 @@ function hello(msg: Extract<ServerMsg, { type: "hello" }>): void {
   const another = status?.sessionId !== msg.status.sessionId;
   connected = true;
   mode = msg.mode;
-  hosted = msg.hosted === true;
-  showAccount(hosted);
-  $("mode").textContent = hosted ? "" : msg.mode === "mcp" ? "MCP" : "Built-in runner";
-  $("mode").title = msg.mode === "mcp" ? "Your MCP client is the artist" : "Easel runs the model you pick";
   if (another) viewport.fit();
   stage.setup(msg.canvas);
   for (const l of LAYERS) stage.setLayerImage(l, msg.layers[l] ?? null);
@@ -237,11 +229,9 @@ function setStatus(s: Status): void {
   overheard = null;
   status = s;
   const running = BUSY.includes(s.state) || s.state === "waiting";
-  // an MCP client's first drawing begins on the sheet that is there already, without a new hello
-  if (began === null && s.sessionId) began = performance.now();
   if (running) frozen = null;
   else if (frozen === null && began !== null) frozen = performance.now() - began;
-  // between two calls of an MCP client nobody waits for the person: the artist is thinking
+  // between two calls of a connected tool nobody waits for the person: the artist is thinking
   setStatusText(mode === "mcp" && s.state === "waiting" ? "Waiting for the artist" : STATE_TEXT[s.state], s.state);
   showCounters(s, mode);
   startForm.followStatus(s);
@@ -270,7 +260,7 @@ function showControls(): void {
   composer.update(state, mode, started, connected);
   $("feed").dataset.empty =
     mode === "mcp"
-      ? "Nothing yet. Ask your MCP client to draw something, and its notes and every glance at the canvas appear here."
+      ? "Nothing yet. When your tool starts drawing, its notes and every glance at the canvas appear here."
       : "Nothing yet. When the artist starts, its thoughts, notes and every glance at the canvas appear here.";
 }
 
@@ -475,7 +465,6 @@ initReplays({
   showCounters,
   showTitle,
   backToLive: reconnect,
-  canStart: () => mode === "runner" || hosted,
   carryOn: startForm.continueFrom,
 });
 initGallery();

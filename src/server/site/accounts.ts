@@ -1,4 +1,4 @@
-// Who may use a hosted Easel: users, their sign-ins, and the API keys they linked, in one
+// Who may use the site: users, their sign-ins, and the API keys they linked, in one
 // SQLite file. Passwords are stored as scrypt hashes, sign-ins as hashes of their tokens, and
 // API keys sealed by the vault. Nothing here can be turned back into a password or a cookie.
 

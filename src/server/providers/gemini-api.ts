@@ -40,10 +40,6 @@ export const GEMINI_EFFORTS = ["minimal", "low", "medium", "high", "xhigh"];
 export const isGeminiModel = (id: string) => id.startsWith(GEMINI_PREFIX);
 export const geminiName = (id: string) => id.slice(GEMINI_PREFIX.length);
 
-export function geminiApiKey(): string | null {
-  return (process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || "").trim() || null;
-}
-
 export interface GeminiInlineData {
   mimeType: string;
   data: string;

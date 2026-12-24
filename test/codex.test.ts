@@ -1,10 +1,6 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CodexProvider } from "../src/server/providers/codex.js";
-import { CodexCliProvider } from "../src/server/providers/codex-cli.js";
 import {
   buildCodexInput,
   chatCodex,
@@ -18,16 +14,8 @@ import {
   toCodexTools,
   type CodexInputItem,
 } from "../src/server/providers/codex-api.js";
-import * as codexCliApi from "../src/server/providers/codex-cli-api.js";
-import {
-  buildCodexExecArgs,
-  CODEX_CLI_FALLBACK_MODELS,
-  codexCliName,
-  isCodexCliModel,
-  parseCodexModelsJson,
-  parseCodexStreamLine,
-  runCodexCli,
-} from "../src/server/providers/codex-cli-api.js";
+
+const keys = { key: () => "sk-test", hint: "", missing: "" };
 
 function sseResponse(events: Record<string, unknown>[], status = 200): Response {
   const encoder = new TextEncoder();
@@ -45,7 +33,6 @@ function sseResponse(events: Record<string, unknown>[], status = 200): Response 
 describe("codex Responses API helpers", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
-    delete process.env.OPENAI_API_KEY;
   });
 
   it("identifies prefixes, reasoning models, and per-model efforts", () => {
@@ -277,7 +264,6 @@ describe("codex Responses API helpers", () => {
   });
 
   it("retries without reasoning summary when an unverified org rejects it", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
     const bodies: Record<string, unknown>[] = [];
     const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       bodies.push(JSON.parse(String(init?.body)));
@@ -294,9 +280,8 @@ describe("codex Responses API helpers", () => {
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const provider = new CodexProvider();
+    const provider = new CodexProvider(keys);
     const session = provider.open("codex:gpt-5.4", "high");
-    if (session.kind !== "turns") throw new Error("expected turn session");
     const turn = await session.turn(
       { system: "sys", messages: [{ role: "user", content: "hi" }], signal: new AbortController().signal },
       { thinking: () => {}, text: () => {}, blockStart: () => {}, blockDone: () => {}, inputSnapshot: () => {}, note: () => {} },
@@ -309,7 +294,6 @@ describe("codex Responses API helpers", () => {
   });
 
   it("includes reference image before canvas image during critique", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
     let sentBody: Record<string, unknown> | null = null;
     vi.stubGlobal(
       "fetch",
@@ -322,9 +306,8 @@ describe("codex Responses API helpers", () => {
       }),
     );
 
-    const provider = new CodexProvider();
+    const provider = new CodexProvider(keys);
     const session = provider.open("codex:gpt-5.4", "high");
-    if (session.kind !== "turns") throw new Error("expected turn session");
     const res = await session.critique({
       system: "critic",
       text: "compare",
@@ -429,13 +412,11 @@ describe("codex Responses API helpers", () => {
     expect(parseRetryAfterMs("0")).toBe(500);
     expect(parseRetryAfterMs("999")).toBe(30_000);
 
-    const session = new CodexProvider().open("codex:gpt-5.4", "high");
-    expect(session.kind).toBe("turns");
-    if (session.kind === "turns") expect(session.autoContinue).toBe(1);
+    const session = new CodexProvider(keys).open("codex:gpt-5.4", "high");
+    expect(session.autoContinue).toBe(1);
   });
 
   it("uses high effort for gpt-5-pro critiques and caps gpt-4o output tokens at 16384", async () => {
-    process.env.OPENAI_API_KEY = "sk-test";
     const bodies: Record<string, unknown>[] = [];
     vi.stubGlobal(
       "fetch",
@@ -448,8 +429,7 @@ describe("codex Responses API helpers", () => {
       }),
     );
 
-    const proSession = new CodexProvider().open("codex:gpt-5-pro", "high");
-    if (proSession.kind !== "turns") throw new Error("expected turns");
+    const proSession = new CodexProvider(keys).open("codex:gpt-5-pro", "high");
     await proSession.critique({
       system: "critic",
       text: "check",
@@ -485,237 +465,5 @@ describe("codex Responses API helpers", () => {
       onBlockDone: () => {},
     });
     expect(bodies[2].max_output_tokens).toBe(32768);
-  });
-});
-
-describe("codex CLI helpers", () => {
-  it("identifies codex-cli prefixes", () => {
-    expect(isCodexCliModel("codex-cli:auto")).toBe(true);
-    expect(isCodexCliModel("codex:gpt-5.4")).toBe(false);
-    expect(codexCliName("codex-cli:gpt-6-luna")).toBe("gpt-6-luna");
-  });
-
-  it("parses codex debug models JSON, hides internal models, and falls back on invalid JSON", () => {
-    const parsed = parseCodexModelsJson(
-      JSON.stringify({
-        models: [
-          {
-            slug: "gpt-6-luna",
-            display_name: "GPT-6-Luna",
-            visibility: "list",
-            supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }],
-          },
-          { slug: "gpt-reserve", display_name: "Reserve", visibility: "hide" },
-          { slug: "codex-auto-review", display_name: "Auto Review", visibility: "list" },
-        ],
-      }),
-    );
-    expect(parsed).toEqual([
-      { id: "auto", label: "Auto (Codex CLI default)" },
-      { id: "gpt-6-luna", label: "GPT-6-Luna", efforts: ["low", "high"] },
-    ]);
-    expect(parseCodexModelsJson("not-json")).toEqual(CODEX_CLI_FALLBACK_MODELS);
-  });
-
-  it("parses codex exec --json events without double-counting cached input tokens", () => {
-    expect(parseCodexStreamLine('{"type":"thread.started","thread_id":"thr-1"}')).toEqual({ sessionId: "thr-1" });
-    expect(parseCodexStreamLine('{"type":"item.started","item":{"type":"mcp_tool_call","tool":"draw"}}')).toEqual({ toolUse: "draw" });
-    expect(parseCodexStreamLine('{"type":"item.completed","item":{"type":"reasoning","summary":[{"text":"sketch first"}]}}')).toEqual({
-      thinking: "sketch first",
-    });
-    expect(parseCodexStreamLine('{"type":"item.completed","item":{"type":"agent_message","text":"Finished"}}')).toEqual({
-      text: "Finished",
-    });
-    expect(parseCodexStreamLine('{"type":"item.completed","item":{"type":"mcp_tool_call","error":{"message":"bad tool"}}}')).toEqual({
-      error: "bad tool",
-    });
-    expect(parseCodexStreamLine('{"type":"turn.failed","error":{"message":"rate limited"}}')).toEqual({
-      terminalError: "rate limited",
-    });
-    expect(parseCodexStreamLine('{"type":"error","message":"Reconnecting... 2/5"}')).toBeNull();
-    expect(
-      parseCodexStreamLine('{"type":"turn.completed","usage":{"input_tokens":500,"cached_input_tokens":300,"output_tokens":75}}'),
-    ).toEqual({
-      usage: { input: 200, output: 75, cacheRead: 300 },
-    });
-    expect(parseCodexStreamLine("plain text")).toBeNull();
-  });
-
-  it("builds shell-safe codex exec and resume args and rejects unsafe inputs", () => {
-    const execArgs = buildCodexExecArgs({
-      mcpUrl: "http://127.0.0.1:4777/mcp",
-      model: "gpt-6-luna",
-      effort: "high",
-      refFile: "reference.jpg",
-    });
-    expect(execArgs[0]).toBe("exec");
-    expect(execArgs[1]).toBe("--image=reference.jpg");
-    expect(execArgs[execArgs.length - 1]).toBe("-");
-    expect(execArgs).toContain("mcp_servers.easel.tool_timeout_sec=86400");
-    expect(execArgs).toContain("--ignore-user-config");
-    expect(execArgs).toContain("mcp_servers.easel.url=http://127.0.0.1:4777/mcp");
-    expect(execArgs).toContain("mcp_servers.easel.default_tools_approval_mode=approve");
-    expect(execArgs).toContain("sandbox_mode=read-only");
-    expect(execArgs).toContain("features.shell_tool=false");
-    expect(execArgs).toContain("model_reasoning_effort=high");
-    expect(execArgs).toContain("-m");
-    expect(execArgs).toContain("gpt-6-luna");
-    expect(execArgs.every((a) => !/[\s"']/.test(a))).toBe(true);
-
-    const resumeArgs = buildCodexExecArgs({
-      mcpUrl: "http://127.0.0.1:4777/mcp",
-      model: "auto",
-      effort: "default",
-      resumeId: "thr_123",
-    });
-    expect(resumeArgs.slice(0, 2)).toEqual(["exec", "resume"]);
-    expect(resumeArgs.slice(-2)).toEqual(["thr_123", "-"]);
-    expect(resumeArgs).not.toContain("-m");
-    expect(resumeArgs).not.toContain("-s");
-    expect(resumeArgs).not.toContain("-C");
-
-    expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp & calc", model: "auto", effort: "high" })).toThrow();
-    expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "bad model", effort: "high" })).toThrow();
-    expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "auto", effort: "high", resumeId: "a;b" })).toThrow();
-    expect(() => buildCodexExecArgs({ mcpUrl: "http://127.0.0.1:4777/mcp", model: "auto", effort: "high", refFile: "../secret.png" })).toThrow();
-  });
-
-  it("runs runCodexCli with a stub process: prefers lastError, suppresses reconnect/duplicate noise, survives early stdin EOF, and aborts cleanly", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "easel-codex-stub-"));
-    try {
-      const failStub = join(dir, "fail-stub.mjs");
-      writeFileSync(
-        failStub,
-        [
-          'process.stderr.write("Reading prompt from stdin...\\n");',
-          'console.log(JSON.stringify({ type: "thread.started", thread_id: "thr-stub" }));',
-          'console.log(JSON.stringify({ type: "error", message: "Reconnecting... 1/5" }));',
-          'console.log(JSON.stringify({ type: "error", message: "Upstream failed" }));',
-          'console.log(JSON.stringify({ type: "turn.failed", error: { message: "Upstream failed" } }));',
-          "process.exit(1);",
-        ].join("\n"),
-      );
-      const errors: string[] = [];
-      const res = await runCodexCli({
-        model: "auto",
-        effort: "default",
-        prompt: "x".repeat(70_000),
-        systemRules: "rules",
-        mcpUrl: "http://127.0.0.1:4777/mcp",
-        mcpToken: "tok",
-        command: process.execPath,
-        commandArgsPrefix: [failStub],
-        useShell: false,
-        signal: new AbortController().signal,
-        onSessionId: () => {},
-        onThinking: () => {},
-        onText: () => {},
-        onToolUse: () => {},
-        onError: (m) => errors.push(m),
-        onUsage: () => {},
-      });
-      expect(res.exitCode).toBe(1);
-      expect(res.sessionId).toBe("thr-stub");
-      expect(res.stderr).toBe("Upstream failed");
-      expect(errors).toEqual([]);
-
-      // N5: non-fatal item error must NOT mask stderr when there is no terminalError
-      const itemErrStub = join(dir, "item-err-stub.mjs");
-      writeFileSync(
-        itemErrStub,
-        [
-          'console.log(JSON.stringify({ type: "item.completed", item: { type: "error", message: "Model metadata not found" } }));',
-          'process.stderr.write("Fatal panic\\n");',
-          "process.exit(1);",
-        ].join("\n"),
-      );
-      const itemErrRes = await runCodexCli({
-        model: "auto",
-        effort: "default",
-        prompt: "hi",
-        systemRules: "rules",
-        mcpUrl: "http://127.0.0.1:4777/mcp",
-        mcpToken: "tok",
-        command: process.execPath,
-        commandArgsPrefix: [itemErrStub],
-        useShell: false,
-        signal: new AbortController().signal,
-        onSessionId: () => {},
-        onThinking: () => {},
-        onText: () => {},
-        onToolUse: () => {},
-        onError: () => {},
-        onUsage: () => {},
-      });
-      expect(itemErrRes.stderr).toBe("Fatal panic");
-
-      // Abort test
-      const hangStub = join(dir, "hang-stub.mjs");
-      writeFileSync(hangStub, "setTimeout(() => {}, 10_000);\n");
-      const ac = new AbortController();
-      setTimeout(() => ac.abort(), 50);
-      await expect(
-        runCodexCli({
-          model: "auto",
-          effort: "default",
-          prompt: "hi",
-          systemRules: "rules",
-          mcpUrl: "http://127.0.0.1:4777/mcp",
-          mcpToken: "tok",
-          command: process.execPath,
-          commandArgsPrefix: [hangStub],
-          useShell: false,
-          signal: ac.signal,
-          onSessionId: () => {},
-          onThinking: () => {},
-          onText: () => {},
-          onToolUse: () => {},
-          onError: () => {},
-          onUsage: () => {},
-        }),
-      ).rejects.toMatchObject({ name: "AbortError" });
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("subtracts cumulative usage across resumed CodexCliSession runs", async () => {
-    const spy = vi.spyOn(codexCliApi, "runCodexCli");
-    try {
-      spy.mockImplementationOnce(async (opts) => {
-        opts.onSessionId("thr-1");
-        opts.onUsage({ input: 100, cacheRead: 20, output: 10 });
-        return { exitCode: 0, stderr: "", sessionId: "thr-1" };
-      });
-      spy.mockImplementationOnce(async (opts) => {
-        opts.onUsage({ input: 180, cacheRead: 50, output: 25 });
-        return { exitCode: 0, stderr: "", sessionId: "thr-1" };
-      });
-
-      const session = new CodexCliProvider().open("codex-cli:auto", "high");
-      const usages: { input?: number; cacheRead?: number; output?: number }[] = [];
-      const events = {
-        thinking: () => {},
-        text: () => {},
-        toolUse: () => {},
-        error: () => {},
-        usage: (u: { input?: number; cacheRead?: number; output?: number }) => usages.push(u),
-      };
-      const req = {
-        message: "draw",
-        system: "sys",
-        tools: { url: "http://127.0.0.1:4777/mcp", token: "tok" },
-        signal: new AbortController().signal,
-      };
-      await session.run(req, events);
-      await session.run(req, events);
-      expect(usages).toEqual([
-        { input: 100, cacheRead: 20, output: 10 },
-        { input: 80, cacheRead: 30, output: 15 },
-      ]);
-      expect(spy.mock.calls[0][0].systemRules).toContain("one Easel tool call per exec invocation");
-    } finally {
-      spy.mockRestore();
-    }
   });
 });

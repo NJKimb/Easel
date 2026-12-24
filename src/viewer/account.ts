@@ -1,31 +1,14 @@
-// The account dialog of a hosted Easel: linking API keys, the password, signing out, and
-// deleting the account. On an Easel of one's own there is no account, and none of this shows.
+// The account dialog: linking API keys, connecting tools, the password, signing out, and
+// deleting the account.
 
 import type { AccountInfo, LinkedService } from "../shared/account.js";
 import { $, el } from "./dom.js";
 import { problem } from "./recordings.js";
 
 const dialog = $<HTMLDialogElement>("account");
-let hosted = false;
-/** this is an Easel of the person's own, where nobody signs in */
-let local = false;
-
-/** Called with every hello: whether this Easel has accounts. */
-export function showAccount(on: boolean): void {
-  local = !on;
-  if (on === hosted) return;
-  hosted = on;
-  $("account-btn").classList.toggle("hidden", !on);
-  $("discard-where").classList.toggle("hidden", on);
-  $("discard-gone").classList.toggle("hidden", !on);
-  $("discard-title").textContent = on ? "Delete this drawing?" : "Move this drawing to the trash?";
-  $("discard-yes").textContent = on ? "Delete it" : "Move to trash";
-  if (on) void greet();
-}
 
 /** The connection went away. If that is because the sign-in is over, go to the front door. */
 export async function checkSignedIn(): Promise<void> {
-  if (local) return; // but it may also be over before the first hello
   const res = await fetch("/api/account").catch(() => null);
   if (res?.status === 401) location.reload();
 }
@@ -213,6 +196,7 @@ function serviceRow(s: LinkedService): HTMLElement {
 }
 
 export function initAccount(): void {
+  void greet();
   initTools();
   $("account-btn").addEventListener("click", () => void openFresh());
   $("account-close").addEventListener("click", () => dialog.close());

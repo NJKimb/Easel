@@ -307,19 +307,6 @@ select:focus-visible {
   letter-spacing: 0.2px;
 }
 
-.mode {
-  font-size: 12px;
-  color: var(--muted);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 1px 8px;
-  white-space: nowrap;
-}
-
-.mode:empty {
-  display: none;
-}
-
 .status {
   display: flex;
   align-items: center;

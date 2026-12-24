@@ -1,4 +1,4 @@
-// Drawing on a hosted Easel with a tool of one's own: Claude Code, Codex, the Antigravity CLI
+// Drawing on the site with a tool of one's own: Claude Code, Codex, the Antigravity CLI
 // or any MCP client connects from the user's computer with the user's connection token, and
 // its model draws in the user's room. The tool runs under whatever plan it is signed in to;
 // the site never sees that sign-in, and never starts anything on the user's computer.
@@ -10,12 +10,12 @@ import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/
 import { z } from "zod";
 import { parseColor } from "../../shared/color.js";
 import { CANVAS_PRESETS, type CanvasSpec } from "../../shared/types.js";
-import { VERSION } from "../app.js";
 import { replyJson } from "../http.js";
 import { createEaselMcpServer } from "../mcp.js";
 import type { PenDriver } from "../pen.js";
 import { artistBriefing } from "../prompts.js";
 import type { Recorder } from "../recorder.js";
+import { VERSION } from "../root.js";
 import type { Studio } from "../studio.js";
 import type { ToolEnv } from "../tools.js";
 
@@ -173,27 +173,23 @@ export class Guests {
 
   private connect(): Connection {
     const { studio, pen } = this.deps;
-    // an env of its own: the room's would have the user's API key pay for the review
+    // an env of its own: the room's would have the user's API key pay for the review. Without a
+    // critic, the artist is asked to review the piece itself
     const env: ToolEnv = { studio, pen, mode: "mcp", imageFormat: "png", glimpses: true, critique: true, pauseLimitMs: PAUSE_MS };
     const { round } = this;
     const server = createEaselMcpServer(
-      studio,
       env,
       {
         instructions: `Easel lets you draw by hand on a sheet of paper while a person watches at ${this.deps.publicUrl}. When they ask for a drawing, call start_drawing. It puts up a fresh sheet and tells you how to draw. Then make every mark yourself with the other tools, and call finish when the picture is complete.`,
         refuse: (tool) => this.refuse(connection, tool),
-        beforeCall: () => {
-          studio.setStatus({ turn: studio.status.turn + 1 });
-          return null;
-        },
         began: () => {
+          studio.setStatus({ turn: studio.status.turn + 1 });
           const call = { since: Date.now() };
           this.began(call);
           return () => this.ended(call);
         },
       },
       VERSION,
-      false, // the client's own model can't be asked for the review here, so the artist reviews the piece itself
     );
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),

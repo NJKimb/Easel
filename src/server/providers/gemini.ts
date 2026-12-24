@@ -11,7 +11,6 @@ import {
   type CritiqueTurnRequest,
   type KeySource,
   type Provider,
-  type ProviderSession,
   type TurnSession,
   type Turn,
   type TurnEvents,
@@ -25,7 +24,6 @@ import {
   GEMINI_EFFORTS,
   GEMINI_MODELS,
   GEMINI_PREFIX,
-  geminiApiKey,
   geminiName,
   isGeminiModel,
   toGeminiTools,
@@ -45,7 +43,7 @@ export class GeminiProvider implements Provider {
   /** the key the models were last looked up with */
   private lookedWith: string | null | undefined;
   private readonly lookout = new Lookout(async () => {
-    this.lookedWith = this.key();
+    this.lookedWith = this.keys.key();
     this.available = await discoverGemini(this.lookedWith);
   });
   private readonly tools = toGeminiTools(toolSpecs());
@@ -54,12 +52,7 @@ export class GeminiProvider implements Provider {
     return groupGeminiModels(this.available);
   }
 
-  /** With no key source, the key is this computer's own, from the environment. */
-  constructor(private readonly keys?: KeySource) {}
-
-  private key(): string | null {
-    return this.keys ? this.keys.key() : geminiApiKey();
-  }
+  constructor(private readonly keys: KeySource) {}
 
   owns(model: string): boolean {
     return isGeminiModel(model);
@@ -79,7 +72,7 @@ export class GeminiProvider implements Provider {
   }
 
   refresh(): Promise<void> {
-    if (this.lookedWith !== undefined && this.lookedWith !== this.key()) this.lookout.forget();
+    if (this.lookedWith !== undefined && this.lookedWith !== this.keys.key()) this.lookout.forget();
     return this.lookout.refresh();
   }
 
@@ -90,9 +83,7 @@ export class GeminiProvider implements Provider {
       effortLabel: "Thinking",
       efforts: GEMINI_EFFORTS,
       defaultEffort: this.defaultEffort,
-      setupHint: this.key()
-        ? undefined
-        : this.keys?.hint ?? "No Gemini API key found. Set <code>GEMINI_API_KEY</code> (or <code>GOOGLE_API_KEY</code>) in your terminal, then restart Easel. On a Google AI Pro plan, pick <strong>Google AI Pro (Antigravity CLI)</strong> or <strong>Google AI Pro (Gemini CLI)</strong> instead.",
+      setupHint: this.keys.key() ? undefined : this.keys.hint,
     };
   }
 
@@ -114,27 +105,25 @@ export class GeminiProvider implements Provider {
     return models;
   }
 
-  open(model: string, effort: string): ProviderSession {
+  open(model: string, effort: string): TurnSession {
     const name = geminiName(model);
     // a model that only exists with an effort in its name is known once Google has listed its models
     const settle = async () => {
-      if (this.key()) await this.lookout.ready();
+      if (this.keys.key()) await this.lookout.ready();
       return resolveGeminiVariant(this.groups(), name, effort);
     };
-    return new GeminiSession(() => this.key(), this.keys, this.tools, name, settle);
+    return new GeminiSession(this.keys, this.tools, name, settle);
   }
 }
 
 class GeminiSession implements TurnSession {
-  readonly kind = "turns" as const;
   readonly who: string;
   readonly autoContinue = 0;
   /** Gemini wants its own parts (thoughts and their signatures) echoed back exactly. */
   private readonly rawParts = new WeakMap<BetaContentBlockParam[], GeminiPart[]>();
 
   constructor(
-    private readonly apiKey: () => string | null,
-    private readonly keys: KeySource | undefined,
+    private readonly keys: KeySource,
     private readonly tools: GeminiTool[],
     private readonly name: string,
     /** the model and thinking level to ask Google for */
@@ -166,7 +155,7 @@ class GeminiSession implements TurnSession {
   }
 
   async critique(req: CritiqueTurnRequest): Promise<{ text: string | null; usage: Partial<TokenUsage> }> {
-    const apiKey = this.apiKey();
+    const apiKey = this.keys.key();
     if (!apiKey) return { text: null, usage: {} };
     const { model, effort } = await this.settle();
     const turn = await chatGemini({
@@ -196,8 +185,8 @@ class GeminiSession implements TurnSession {
   }
 
   private requireKey(): string {
-    const key = this.apiKey();
-    if (!key) throw new ProviderError(this.keys?.missing ?? "Gemini could not be reached: no API key found. Set GEMINI_API_KEY (or GOOGLE_API_KEY) in a terminal, restart Easel, and try again.");
+    const key = this.keys.key();
+    if (!key) throw new ProviderError(this.keys.missing);
     return key;
   }
 }

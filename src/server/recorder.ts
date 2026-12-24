@@ -90,7 +90,7 @@ export class Recorder extends Archive {
 
   /**
    * An id no recording has yet, with its folder made so that nobody else takes it: two drawings
-   * of the same thing can begin within one second, also in two Easels.
+   * of the same thing can begin within one second.
    */
   freshId(label: string): string {
     if (this.closed) throw new Error("this easel has been cleared away");
@@ -134,7 +134,7 @@ export class Recorder extends Archive {
     this.resting = false;
     mkdirSync(join(this.dir, "files"), { recursive: true });
     writeFileSync(join(this.dir, "events.jsonl"), "");
-    writeFileSync(join(this.dir, IN_PROGRESS), String(process.pid));
+    writeFileSync(join(this.dir, IN_PROGRESS), "");
     this.saveMeta();
   }
 

@@ -11,32 +11,44 @@ Easel gives a language model a pencil, pens, brushes and a sheet of paper, and l
 
 ## Quick start
 
-You need [Node.js](https://nodejs.org) 20 or later.
+Easel is a website you host. To try it on your own computer, you need [Node.js](https://nodejs.org) 22.13 or later.
 
 ```
 npm install
 npm run build
-npm run serve -- --open
+node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 ```
 
-The viewer opens at http://127.0.0.1:4777. Pick a model, say what to draw (optionally upload, paste, drop, or link a reference image), and press **Start drawing**.
+The last line prints a secret that encrypts the API keys people link. Keep it: the same data needs the same secret each time. Then set it, choose an invite code, and start the site:
 
-## Choose a model
+```
+# Windows (PowerShell)
+$env:EASEL_SECRET_KEY = "<the secret>"
+$env:EASEL_SIGNUP_CODE = "<an invite code>"
+npm run site
 
-Each kind of model needs a little setup first:
+# macOS and Linux
+export EASEL_SECRET_KEY=<the secret>
+export EASEL_SIGNUP_CODE=<an invite code>
+npm run site
+```
 
-| Model | What you need |
+Open http://localhost:4777 (`localhost`, not `127.0.0.1`), sign up with the invite code, and link an API key or connect a tool of your own. Say what to draw (optionally upload, paste, drop, or link a reference image), and press **Start drawing**.
+
+To put it on a server for other people, see **[Hosting Easel](docs/hosting.md)**.
+
+## Who draws
+
+Each user has an account, with an easel and drawings of their own. They choose what draws:
+
+| | What the user needs |
 |---|---|
-| **Claude Pro or Max** | [Claude Code](https://code.claude.com), signed in with `claude auth login`. No API key needed |
-| **Claude API** | `ant auth login`, or an `ANTHROPIC_API_KEY` |
-| **Codex (CLI)** | [Codex CLI](https://developers.openai.com/codex/cli) (`codex login`) — works with a ChatGPT plan |
-| **Codex / OpenAI API** | an `OPENAI_API_KEY` |
-| **Google AI Pro** | the Antigravity CLI (`agy login`) or the Gemini CLI, signed in. No API key needed |
-| **Gemini API** | a `GEMINI_API_KEY` |
-| **Local models** | [Ollama](https://ollama.com) and a model with vision and tool calling, e.g. `qwen3-vl:8b` |
-| **Claude Code, Claude Desktop or any MCP client** | nothing extra: Easel is also an MCP server, and the client's own model draws |
+| **Claude** | an Anthropic API key |
+| **GPT and Codex models** | an OpenAI API key |
+| **Gemini** | a Gemini API key |
+| **Their own Claude Code, Codex, Antigravity CLI or another MCP client** | nothing extra: the tool runs on the user's computer, on the plan they use it with, and draws on the site |
 
-Step-by-step setup for each is in **[Setting up a model](docs/models.md)**.
+Keys and tools are set up on the site, under **Account**.
 
 ## While it draws
 
@@ -57,20 +69,6 @@ Every drawing is recorded, stroke by stroke. Open **Drawings** to:
 - **Carry on** with one: put it back on the easel and ask for more, even from another model.
 - **Save** a timelapse as a video or a GIF, the picture, or its layers.
 
-## From the command line
-
-Give several models the same prompt, and get their pictures and a table of marks, turns, tokens and time:
-
-```
-npm run draw -- "a fox in the snow" --model claude-opus-5-6 --model ollama:qwen3-vl:8b --out pictures
-```
-
-`npm run sessions` lists the recordings, and `npm run timelapse -- latest` saves the newest one as a GIF. All the options are in the **[Reference](docs/reference.md#command-line-options)**.
-
-## As a website
-
-Easel can also run on a server, where people sign in, link their own Anthropic, OpenAI or Google API keys, and draw without installing anything. They can also connect the Claude Code, Codex or Antigravity CLI on their computer and draw on the plan they have. Each user has an easel and drawings of their own. See **[Hosting Easel](docs/hosting.md)**.
-
 ## How it draws
 
 - **By hand.** Each stroke is a few waypoints. Easel turns them into real pen motion, with a slight tremor and natural pressure, and plays it out in real time.
@@ -85,8 +83,7 @@ More in **[How Easel works](docs/how-it-works.md)**.
 
 ## Learn more
 
-- [Setting up a model](docs/models.md): Claude, Claude Code, Codex, Google AI Pro, Gemini API, Ollama and MCP clients
 - [How Easel works](docs/how-it-works.md): the hand, the kit, the eyes, the review, and what keeps it hand-made
-- [Hosting Easel](docs/hosting.md): running it as a website with accounts
-- [Reference](docs/reference.md): the tools, command-line options and recordings
+- [Hosting Easel](docs/hosting.md): running the site, what users can link, and keeping it safe
+- [Reference](docs/reference.md): the tools, the models, the command line and the keyboard
 - [Development](docs/development.md): building, testing, the code layout, and adding a model or a brush
