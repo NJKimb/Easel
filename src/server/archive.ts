@@ -1,15 +1,14 @@
-// The recordings on disk: listing them, finding their files, and moving one to the trash. The
-// recorder adds to it; the viewer's gallery and the command line read from it.
-//
-// Deleted recordings go to sessions/.trash/, not away.
+// The recordings on disk: listing them, finding their files, and erasing one. The
+// recorder adds to it; the viewer's gallery reads from it.
 
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { rename } from "node:fs/promises";
+import { rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import type { SessionMeta } from "../shared/protocol.js";
 
+/** Where a deleted recording goes for the moment it takes to erase it. */
 const TRASH = ".trash";
-/** In a recording's folder while it is being written: the process that writes it. Several Easels can share the recordings. */
+/** An empty file in a recording's folder while it is being written. One that is still there afterwards was cut short. */
 export const IN_PROGRESS = "in-progress";
 /** A folder name Easel could have made: no path separators, no dot at either end (so not "..", nor .trash). */
 const SESSION_ID = /^[\w-](?:[\w.-]{0,198}[\w-])?$/;
@@ -17,11 +16,21 @@ const SESSION_FILE = /^(?:session\.json|events\.jsonl|final\.png|files\/[\w-][\w
 
 export const isSessionId = (id: string) => SESSION_ID.test(id);
 
+export interface ArchiveOptions {
+  /** how many bytes all the recordings together may take; left out, there is no limit */
+  maxBytes?: number;
+}
+
 export class Archive {
   /** session.json files already read, and the file time and size they were read at */
   private readonly known = new Map<string, { stamp: string; meta: SessionMeta | null }>();
+  /** sizes that had to be measured: of recordings that don't say, or that were cut short */
+  private readonly measured = new Map<string, number>();
 
-  constructor(readonly root: string) {}
+  constructor(
+    readonly root: string,
+    protected readonly options: ArchiveOptions = {},
+  ) {}
 
   /** The recording being written right now, if any. */
   get current(): SessionMeta | null {
@@ -42,6 +51,28 @@ export class Archive {
     }
     for (const id of this.known.keys()) if (!seen.has(id)) this.known.delete(id);
     return out.sort((a, b) => (a.startedAt < b.startedAt ? 1 : a.startedAt > b.startedAt ? -1 : 0));
+  }
+
+  /** What the recordings take on the disk, in bytes, leaving out the one that is being written. */
+  storedBytes(): number {
+    if (!existsSync(this.root)) return 0;
+    let total = 0;
+    const seen = new Set<string>();
+    for (const id of readdirSync(this.root)) {
+      if (!isSessionId(id) || id === this.current?.id) continue;
+      seen.add(id);
+      // one that wasn't ended properly has grown since it was last saved
+      const said = existsSync(join(this.root, id, IN_PROGRESS)) ? undefined : this.readMeta(id)?.bytes;
+      if (typeof said === "number") {
+        total += said;
+        continue;
+      }
+      let size = this.measured.get(id);
+      if (size === undefined) this.measured.set(id, (size = folderBytes(join(this.root, id))));
+      total += size;
+    }
+    for (const id of this.measured.keys()) if (!seen.has(id)) this.measured.delete(id);
+    return total;
   }
 
   /** One recording's session.json, or null if there is no such recording. */
@@ -78,24 +109,18 @@ export class Archive {
     return existsSync(f) ? f : null;
   }
 
-  /** Whether a process that is still running has this recording open. */
-  private inProgress(id: string): boolean {
-    try {
-      const pid = Number(readFileSync(join(this.root, id, IN_PROGRESS), "utf8"));
-      if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return false;
-      process.kill(pid, 0); // only asks whether it is there
-      return true;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException).code === "EPERM"; // it is there, and somebody else's
+  /** Erase what is in .trash, along with anything that could not be erased before. */
+  private async emptyTrash(trash: string): Promise<void> {
+    for (const name of readdirSync(trash)) {
+      await retrying(() => rm(join(trash, name), { recursive: true, force: true })).catch((err: unknown) => console.error("[easel] could not erase a recording yet:", err));
     }
   }
 
-  /** Move a recording to .trash. The one on the easel can't go: it is still being written. */
+  /** Erase a recording, for good. The one on the easel can't go: it is still being written. */
   async discard(id: string): Promise<{ ok: true } | { ok: false; reason: "missing" | "current" | "failed"; error: string }> {
     // match the folder's exact name: Windows would also open it under other spellings
     if (!isSessionId(id) || !existsSync(this.root) || !readdirSync(this.root).includes(id)) return { ok: false, reason: "missing", error: "There is no such recording." };
-    if (id === this.current?.id) return { ok: false, reason: "current", error: "That drawing is still on the easel. Start another one first, then delete it." };
-    if (this.inProgress(id)) return { ok: false, reason: "current", error: "Another Easel is still working on that drawing. Stop it there first, then delete it." };
+    if (id === this.current?.id) return { ok: false, reason: "current", error: "That drawing is still on the easel. Press Stop or start another one first, then delete it." };
     const trash = join(this.root, TRASH);
     try {
       mkdirSync(trash, { recursive: true });
@@ -104,12 +129,27 @@ export class Archive {
       // Windows won't move a folder while one of its files is still being sent to a viewer
       await retrying(() => rename(join(this.root, id), to));
       this.known.delete(id);
+      await this.emptyTrash(trash);
       return { ok: true };
     } catch (err) {
-      console.error("[easel] could not move a recording to .trash:", err);
-      return { ok: false, reason: "failed", error: `Could not move it to the trash: ${(err as Error).message}` };
+      console.error("[easel] could not erase a recording:", err);
+      return { ok: false, reason: "failed", error: `Could not delete it: ${(err as Error).message}` };
     }
   }
+}
+
+/** The files in a folder and the folders in it. */
+function folderBytes(dir: string): number {
+  let total = 0;
+  try {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      total += entry.isDirectory() ? folderBytes(path) : statSync(path).size;
+    }
+  } catch {
+    /* it is being deleted */
+  }
+  return total;
 }
 
 /** A session.json as the rest of Easel expects it, or null if it isn't one. The folder's name is the id. */

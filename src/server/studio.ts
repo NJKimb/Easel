@@ -116,7 +116,8 @@ export class Studio {
   stopped = false;
   private pausedFrom: Status["state"] | null = null;
   nudges: string[] = [];
-  viewerUrl = "";
+  /** draw what is asked for at once, whatever speed the person chose: whoever asked can't wait much longer */
+  hurry = false;
 
   private listeners = new Set<(e: StudioEvent) => void>();
   private resumeWaiters = new Set<() => void>();
@@ -124,7 +125,8 @@ export class Studio {
 
   constructor(
     spec: CanvasSpec,
-    readonly mode: Mode,
+    /** who draws on this sheet; it can change from one sheet to the next */
+    public mode: Mode,
     public limits: StudioLimits,
   ) {
     this.status = {
@@ -145,6 +147,7 @@ export class Studio {
 
   reset(spec: CanvasSpec, sessionId: string | null = null): void {
     this.epoch++;
+    this.hurry = false;
     this.width = spec.width;
     this.height = spec.height;
     this.paper = spec.paper;
@@ -207,11 +210,6 @@ export class Studio {
     return Date.now() - this.startedAt;
   }
 
-  /** Count from now: the sheet may have lain blank for hours before anybody drew on it. */
-  startClock(): void {
-    this.startedAt = Date.now();
-  }
-
   addFeed(kind: FeedKind, text: string, image?: string, tint?: string): number {
     const item: FeedItem = { id: this.nextFeedId++, kind, text, image, at: this.elapsed(), tint };
     this.feed.push(item);
@@ -231,6 +229,10 @@ export class Studio {
       // it stays paused for the person watching, or there would be no button to resume with
       this.pausedFrom = patch.state;
       patch = { ...patch, state: "paused" };
+    }
+    if (this.stopped && patch.state && !["stopped", "done", "error"].includes(patch.state)) {
+      // a tool that was still at it when the person pressed Stop doesn't set the artist to work again
+      patch = { ...patch, state: this.status.state };
     }
     this.status = { ...this.status, ...patch, marks: this.marks.length };
     this.emit({ type: "status", status: this.status });
@@ -261,7 +263,7 @@ export class Studio {
   // ------------------------------------------------------------ control
 
   pause(): void {
-    if (this.paused) return;
+    if (this.paused || this.stopped) return;
     this.paused = true;
     this.pausedFrom = this.status.state;
     this.addFeed("system", "Paused by the person watching.");
@@ -288,12 +290,17 @@ export class Studio {
     this.setStatus({ state: next });
   }
 
-  stop(): void {
+  stop(why = "Stopped by the person watching."): void {
+    this.letGo();
+    this.addFeed("system", why);
+    this.setStatus({ state: "stopped" });
+  }
+
+  /** Have whoever is drawing put the pen down, also in the middle of a stroke or a pause. */
+  letGo(): void {
     this.stopped = true;
     this.paused = false;
     this.wakeWaiters();
-    this.addFeed("system", "Stopped by the person watching.");
-    this.setStatus({ state: "stopped" });
   }
 
   /** Let everything waiting in waitWhilePaused look at the state again. */

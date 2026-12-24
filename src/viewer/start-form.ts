@@ -5,7 +5,7 @@
 import { chooseEffort } from "../shared/effort.js";
 import type { ClientMsg, ProviderInfo, RunnerChoices, ServerMsg, SessionMeta, Status } from "../shared/protocol.js";
 import { $, el, openLightbox } from "./dom.js";
-import { chooseModel, chooseSheet, lastTime, rememberSettings, sheetKey, type Remembered } from "./last-settings.js";
+import { chooseModel, chooseSheet, lastTime, rememberSettings, type Remembered } from "./last-settings.js";
 import { CARRY_ON, IDEAS, PAPERS, paperName, pick } from "./suggestions.js";
 
 /** What the form needs from the rest of the viewer. */
@@ -58,9 +58,7 @@ function fillModels(r: RunnerChoices): void {
     const group = document.createElement("optgroup");
     group.label = provider.label;
     for (const m of models) {
-      const o = new Option(m.note ? `${m.label} (${m.note})` : m.label, m.id);
-      o.disabled = m.usable === false;
-      group.append(o);
+      group.append(new Option(m.label, m.id));
     }
     modelBox.append(group);
   }
@@ -83,7 +81,7 @@ for (const box of [modelBox, effortBox])
     waitingChoices = null;
   });
 
-/** The effort control follows the selected model's provider (an effort level, a thinking level, thinking off/on). */
+/** The effort control follows the selected model's provider. */
 function modelChanged(): void {
   const r = choices;
   if (!r) return;
@@ -134,7 +132,7 @@ function choosePaper(color: string): void {
   own.parentElement!.style.setProperty("--paper", known ? "" : paper);
 }
 
-/** Put out the paper of last time, or the one Easel was started with. */
+/** Put out the paper of last time, or the site's usual one. */
 function layPaper(r: RunnerChoices): void {
   const sheet = chooseSheet(r.sheet, lastTime());
   if (!pickedPaper && /^#[0-9a-f]{6}$/i.test(sheet.paper ?? "")) choosePaper(sheet.paper!);
@@ -208,7 +206,10 @@ function write(text: string): void {
 /** Whether the form is on screen. */
 export const isStartFormOpen = () => !$("start").classList.contains("hidden");
 
-const RESTING: readonly Status["state"][] = ["idle", "done", "stopped", "error", "waiting"];
+const RESTING: readonly Status["state"][] = ["idle", "done", "stopped", "error"];
+/** the drawing is by the person's own tool, which rests after every call */
+let byTool = false;
+const resting = (s: Status) => RESTING.includes(s.state) || (s.state === "waiting" && !byTool);
 
 /** Show the form if it was asked for, or if nothing has been drawn yet; offer it when the artist rests. */
 function place(): void {
@@ -218,7 +219,7 @@ function place(): void {
   const was = isStartFormOpen();
   $("start").classList.toggle("hidden", !open);
   $("start-close").classList.toggle("hidden", fresh && !carrying);
-  $("new-btn").classList.toggle("hidden", open || !can || !status || !RESTING.includes(status.state));
+  $("new-btn").classList.toggle("hidden", open || !can || !status || !resting(status));
   if (open !== was) {
     if (open) offerIdeas();
     host.changed(open);
@@ -227,7 +228,7 @@ function place(): void {
 
 /** The person wants a new drawing. False if this isn't the time. */
 export function openStartForm(): boolean {
-  if (!choices || isStartFormOpen() || (status && !RESTING.includes(status.state))) return false;
+  if (!choices || isStartFormOpen() || (status && !resting(status))) return false;
   asked = true;
   place();
   prompt.focus();
@@ -249,14 +250,10 @@ function closeStartForm(): void {
 $("new-btn").addEventListener("click", openStartForm);
 $("start-close").addEventListener("click", closeStartForm);
 
-/** A fresh connection: offer the server's models, or hide the form when an MCP client does the drawing. */
+/** A fresh connection: offer the server's models. */
 export function setupStartForm(msg: Extract<ServerMsg, { type: "hello" }>): void {
   status = msg.status;
-  if (msg.mode !== "runner" || !msg.runner) {
-    choices = null;
-    place();
-    return;
-  }
+  byTool = msg.mode === "mcp";
   const first = choices === null;
   if (lostDuring !== null && msg.status.sessionId && msg.status.sessionId !== lostDuring) {
     // the drawing we never heard back about did begin
@@ -304,7 +301,7 @@ $("carry-drop").addEventListener("click", () => {
 
 /** Open the form for carrying on with a recorded drawing, on its own paper and with everything that is on it. */
 export function continueFrom(meta: SessionMeta): void {
-  if (!choices) return; // an MCP client does the drawing here
+  if (!choices) return; // not connected yet
   asked = true;
   // what was typed for another drawing says nothing about this one: it comes back afterwards
   if (!carrying) setAside = prompt.value;
@@ -588,7 +585,6 @@ export function startReplied(msg: Extract<ServerMsg, { type: "start_reply" }>): 
       canvas: sizeBox.value,
       paper,
       serverModel: choices?.defaultModel ?? "",
-      serverSheet: sheetKey(choices?.sheet),
     };
     rememberSettings(last);
     clearReference();

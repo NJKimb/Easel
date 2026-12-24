@@ -5,9 +5,9 @@
 // stateless mode (store: false), and multimodal function_call_output images.
 
 import type { BetaContentBlockParam, BetaMessageParam } from "@anthropic-ai/sdk/resources/beta/messages/messages";
-import { messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
+import { KeyRefusedError, messageBlocks, ProviderError, streamLines, type ToolCallBlock } from "./common.js";
 
-const DEFAULT_BASE_URL = "https://api.openai.com/v1";
+export const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 const EXCLUDED_MODEL_PARTS = [
   "audio",
   "realtime",
@@ -47,14 +47,6 @@ export const CODEX_MODELS = [
 
 export const isCodexModel = (id: string) => id.startsWith(CODEX_PREFIX);
 export const codexName = (id: string) => id.slice(CODEX_PREFIX.length);
-
-export function codexApiKey(): string | null {
-  return (process.env.OPENAI_API_KEY || "").trim() || null;
-}
-
-export function codexBaseUrl(): string {
-  return (process.env.OPENAI_BASE_URL || DEFAULT_BASE_URL).trim().replace(/\/+$/, "");
-}
 
 export function isReasoningModel(model: string): boolean {
   if (/(?:^|-)chat(?:-|$)/i.test(model)) return false;
@@ -119,7 +111,7 @@ export interface CodexChatOptions {
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /** Discover available OpenAI/Codex models, falling back to `CODEX_MODELS`. */
-export async function discoverCodex(apiKey?: string | null, baseUrl = codexBaseUrl(), timeoutMs = 2000): Promise<string[]> {
+export async function discoverCodex(apiKey?: string | null, baseUrl = DEFAULT_BASE_URL, timeoutMs = 2000): Promise<string[]> {
   const key = apiKey?.trim();
   if (!key) return [...CODEX_MODELS];
   try {
@@ -324,7 +316,7 @@ interface ResponsesApiResponse {
 let callSeq = 0;
 
 export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
-  const baseUrl = (opts.baseUrl ?? codexBaseUrl()).replace(/\/+$/, "");
+  const baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
   const reasoning = isReasoningModel(opts.model);
   const defaultMax = reasoning
     ? DEFAULT_REASONING_MAX_OUTPUT_TOKENS
@@ -368,7 +360,8 @@ export async function chatCodex(opts: CodexChatOptions): Promise<CodexTurn> {
     const text = await res.text().catch(() => "");
     const { message: msg, code } = extractApiErrorDetails(text, res.statusText);
     if (res.status === 401 || res.status === 403) {
-      throw new ProviderError(`Invalid or missing OpenAI API key (${res.status}): ${msg}`, false);
+      // a 403 is about what the key may do, and says so
+      throw new (res.status === 401 ? KeyRefusedError : ProviderError)(`Invalid or missing OpenAI API key (${res.status}): ${msg}`, false);
     }
     if (res.status === 429) {
       if (code === "insufficient_quota" || /insufficient_quota|exceeded your current quota/i.test(msg)) {

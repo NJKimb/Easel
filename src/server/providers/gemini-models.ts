@@ -1,9 +1,8 @@
-// Clean display labels and effort-variant grouping for Gemini and Antigravity model IDs.
+// Clean display labels and effort-variant grouping for Gemini model IDs.
 //
-// Some discovery endpoints (notably `agy models`) list separate IDs for each effort
-// level, e.g. `gemini-4-neon-low`, `gemini-4-neon-high`, `gemini-4-neon-xhigh`. Grouping
-// them under a single base model lets the viewer show clean names like "Gemini Neon"
-// while the Effort/Thinking selector chooses the underlying variant.
+// Google can list separate IDs for each effort level, e.g. `gemini-4-neon-low` and
+// `gemini-4-neon-high`. Grouping them under a single base model lets the viewer show clean
+// names like "Gemini Neon" while the Thinking selector chooses the underlying variant.
 
 import { isOrderedEffort, nearestEffort } from "../../shared/effort.js";
 
@@ -13,7 +12,6 @@ export const EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh"
 
 const EFFORT_SET = new Set<string>(EFFORT_ORDER);
 const EFFORT_SUFFIX_RE = /^(.+)-(none|minimal|low|medium|high|xhigh|max)$/i;
-const CLAUDE_RE = /^claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d+))?(?:-(.+))?$/i;
 const ORCHESTRATOR_RE = /^(?:gemini-(?:[0-9.]+-)?)?(?:pro-)?orchestrator(?:-(.+))?$/i;
 const ELEMENT_RE =
   /^gemini-(?:(?:\d+(?:\.\d+)*)-)?(?:(?:pro|flash|ultra)-)?(hydrogen|helium|lithium|beryllium|boron|carbon|nitrogen|oxygen|fluorine|neon|sodium|magnesium|aluminum|silicon|phosphorus|sulfur|chlorine|argon|potassium|calcium|krypton|xenon|radon)(?:-(.+))?$/i;
@@ -41,7 +39,6 @@ function formatQualifier(parts: string[]): string {
 
 /** Split a trailing effort suffix (e.g. `-high`, `-xhigh`) from a model ID, when present. */
 export function splitEffortVariant(modelId: string): { base: string; effort: string | null } {
-  if (modelId === "auto") return { base: "auto", effort: null };
   const match = EFFORT_SUFFIX_RE.exec(modelId);
   if (!match) return { base: modelId, effort: null };
   const base = match[1];
@@ -49,10 +46,8 @@ export function splitEffortVariant(modelId: string): { base: string; effort: str
   return { base, effort: match[2].toLowerCase() };
 }
 
-/** Format a Gemini/Antigravity model ID as a short, human-readable label. */
+/** Format a Gemini model ID as a short, human-readable label. */
 export function formatGeminiLabel(modelId: string): string {
-  if (modelId === "auto") return "Auto (Google AI Pro default)";
-
   const orch = ORCHESTRATOR_RE.exec(modelId);
   if (orch) {
     const tail = orch[1]?.trim();
@@ -89,15 +84,6 @@ export function formatGeminiLabel(modelId: string): string {
     }
     const head = tier.length ? `Gemini ${version} ${tier.join(" ")}` : `Gemini ${version}`;
     return qual.length ? `${head} (${formatQualifier(qual)})` : head;
-  }
-
-  const claude = CLAUDE_RE.exec(modelId);
-  if (claude) {
-    const version = claude[3] ? `${claude[2]}.${claude[3]}` : claude[2];
-    const head = `Claude ${titleWord(claude[1])} ${version}`;
-    const rest = claude[4];
-    if (!rest) return head;
-    return `${head} (${formatQualifier(rest.split("-").filter(Boolean))})`;
   }
 
   return modelId;
@@ -153,13 +139,6 @@ export function groupGeminiModels(rawIds: readonly string[]): GeminiModelGroup[]
     if ((counts.get(group.label) ?? 0) > 1) {
       group.label = `${group.label} (${group.id})`;
     }
-  }
-
-  // Keep "auto" first if present.
-  const autoIdx = order.findIndex((g) => g.id === "auto");
-  if (autoIdx > 0) {
-    const [auto] = order.splice(autoIdx, 1);
-    order.unshift(auto);
   }
 
   return order;

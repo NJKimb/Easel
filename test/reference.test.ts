@@ -8,7 +8,6 @@ import { Readable } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "ws";
 import { viewerControls } from "../src/server/controls.js";
-import { startHub } from "../src/server/http.js";
 import { PenDriver } from "../src/server/pen.js";
 import { Recorder } from "../src/server/recorder.js";
 import {
@@ -25,6 +24,7 @@ import {
 import type { DrawingRequest, Runner } from "../src/server/runner.js";
 import { Studio } from "../src/server/studio.js";
 import { runTool, type ToolEnv } from "../src/server/tools.js";
+import { serveDesk } from "./helpers/desk.js";
 
 function makePngBuffer(width: number, height: number, alpha = 1): Buffer {
   const canvas = createCanvas(width, height);
@@ -87,6 +87,44 @@ describe("reference image helpers", () => {
     await expect(assertSafePublicUrl("not a url")).rejects.toThrow(/valid/i);
   });
 
+  it("isn't fooled about a picture's size", async () => {
+    const canvas = createCanvas(3000, 2000);
+    const jpeg = canvas.encodeSync("jpeg");
+    expect(readImageHeaderDimensions(jpeg)).toEqual({ width: 3000, height: 2000 });
+    // decoders pass over what isn't a marker and read on; these make a reader that doesn't find another size
+    const small = Buffer.from("ffc0000b08000100010101110000", "hex");
+    const lure = (start: string) => Buffer.concat([jpeg.subarray(0, 2), Buffer.from(start, "hex"), small, jpeg.subarray(2)]);
+    for (const start of ["ff00", "ff000004ffff", "ffd8", "00", "ff01", "ffd0", "ffda", "ffe00001"]) {
+      expect(readImageHeaderDimensions(lure(start)), start).toBeNull();
+      await expect(normalizeReferenceImage(lure(start), "small.jpg"), start).rejects.toThrow(/image/i);
+    }
+
+    // a GIF with a screen of one pixel, and a frame that the decoder makes room for
+    const gif = (w: number, h: number) => {
+      const frame = Buffer.from("2c0000000000000000000202440100", "hex");
+      frame.writeUInt16LE(w, 5);
+      frame.writeUInt16LE(h, 7);
+      return Buffer.concat([Buffer.from("47494638396101000100800000000000ffffff21f904000a000000", "hex"), frame, Buffer.from(";")]);
+    };
+    expect(readImageHeaderDimensions(gif(200, 100))).toEqual({ width: 200, height: 100 });
+    expect((await normalizeReferenceImage(gif(200, 100), "dot.gif")).image).toMatchObject({ width: 200, height: 100 });
+    await expect(normalizeReferenceImage(gif(60_000, 60_000), "dot.gif")).rejects.toThrow(/dimensions/);
+  });
+
+  it("lets only so many large pictures wait", async () => {
+    const large = Buffer.concat([makePngBuffer(20, 20), Buffer.alloc(14 * 1024 * 1024)]);
+    const all = [...Array.from({ length: 9 }, () => normalizeReferenceImage(large, "large.png")), normalizeReferenceImage(makePngBuffer(20, 20), "small.png")];
+    const done = await Promise.allSettled(all);
+    expect(done.map((r) => (r.status === "fulfilled" ? "opened" : (r.reason as Error).message.slice(0, 11)))).toEqual([...Array(7).fill("opened"), "Many images", "Many images", "opened"]);
+    await expect(normalizeReferenceImage(large, "large.png")).resolves.toBeTruthy();
+  });
+
+  it("goes on to the next picture after one that can't be opened", async () => {
+    const broken = makePngBuffer(320, 200).subarray(0, 60);
+    const all = await Promise.allSettled([normalizeReferenceImage(broken, "broken.png"), ...[1, 2, 3].map((n) => normalizeReferenceImage(makePngBuffer(100 * n, 50), `${n}.png`))]);
+    expect(all.map((r) => (r.status === "fulfilled" ? r.value.image.width : "refused"))).toEqual(["refused", 100, 200, 300]);
+  });
+
   it("normalizes opaque images to JPEG, transparent images to PNG, downscales large images, and rejects invalid bytes", async () => {
     const opaque = await normalizeReferenceImage(makePngBuffer(320, 200, 1), "sketch.png");
     expect(opaque.image.mediaType).toBe("image/jpeg");
@@ -105,6 +143,10 @@ describe("reference image helpers", () => {
 
     await expect(normalizeReferenceImage(Buffer.alloc(0), "empty.png")).rejects.toThrow(/empty/i);
     await expect(normalizeReferenceImage(Buffer.from("not an image"), "bad.png")).rejects.toThrow(/image/i);
+
+    // An SVG is a program for the decoder to run, for as long as it likes
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64"/></svg>';
+    for (const text of [svg, `<?xml version="1.0"?>${svg}`, `GIF89a ${svg}`]) await expect(normalizeReferenceImage(Buffer.from(text), "drawing.png"), text).rejects.toThrow(/image/i);
 
     // Pre-decode header check rejects decompression bombs before calling loadImage
     const bombPng = Buffer.alloc(32);
@@ -269,7 +311,7 @@ describe("reference image helpers", () => {
     expect(fitted.content.find((c) => c.type === "image")).toMatchObject({ width: 300, height: 200 });
   });
 
-  it("serves POST /api/reference (upload & URL) and GET /api/reference/:id with origin checks", async () => {
+  it("serves POST /api/reference (upload & URL) and GET /api/reference/:id", async () => {
     const dir = mkdtempSync(join(tmpdir(), "easel-ref-test-"));
     temps.push(dir);
     const viewerDir = mkdtempSync(join(tmpdir(), "easel-ref-viewer-"));
@@ -278,30 +320,17 @@ describe("reference image helpers", () => {
     const studio = new Studio({ width: 300, height: 200, paper: "#fbf8f1" }, "runner", { maxMarks: 50, maxTurns: 10 });
     const recorder = new Recorder(studio, dir);
     const references = new ReferenceStore();
-    const hub = await startHub(studio, {
-      host: "127.0.0.1",
-      port: 0,
+    const hub = await serveDesk(studio, {
       viewerDir,
       recorder,
       references,
-      runnerChoices: () => null,
-      onClientMessage: () => {},
     });
     closes.push(() => hub.close());
-
-    // Foreign origin rejected
-    const forbidden = await fetch(`${hub.url}/api/reference`, {
-      method: "POST",
-      headers: { Origin: "https://evil.example", "Content-Type": "image/png" },
-      body: new Uint8Array(makePngBuffer(20, 20)),
-    });
-    expect(forbidden.status).toBe(403);
 
     // Binary upload succeeds and is retrievable via GET
     const upload = await fetch(`${hub.url}/api/reference`, {
       method: "POST",
       headers: {
-        Origin: hub.url,
         "Content-Type": "image/png",
         "X-Reference-Name": encodeURIComponent("cat photo.png"),
       },
@@ -342,13 +371,10 @@ describe("reference image helpers", () => {
       resume: () => {},
     } as unknown as Runner;
 
-    const hub = await startHub(studio, {
-      host: "127.0.0.1",
-      port: 0,
+    const hub = await serveDesk(studio, {
       viewerDir,
       recorder,
       references,
-      runnerChoices: () => null,
       onClientMessage: viewerControls({
         studio,
         recorder,

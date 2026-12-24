@@ -153,7 +153,6 @@ describe("studio + tools", () => {
     env.critique = false;
     const turnCalls: string[] = [];
     const fakeSession = {
-      kind: "turns" as const,
       who: "Fake",
       autoContinue: 1,
       turn: async (req: { messages: { role: string; content: unknown }[] }) => {

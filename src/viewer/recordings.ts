@@ -22,7 +22,7 @@ export async function loadTimeline(m: SessionMeta): Promise<Timeline> {
   return new Timeline(m, res.ok ? parseEvents(await res.text()) : []);
 }
 
-/** Move a recording to the trash folder. Throws with the server's reason if it won't. */
+/** Erase a recording, for good. Throws with the server's reason if it won't. */
 export async function discard(m: SessionMeta): Promise<void> {
   const res = await fetch(`/api/sessions/${encodeURIComponent(m.id)}`, { method: "DELETE" });
   if (!res.ok) throw new Error(await problem(res));

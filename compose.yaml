@@ -1,0 +1,30 @@
+# Easel as a website on a server of your own, with https from Caddy. See docs/hosting.md.
+services:
+  easel:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      EASEL_PUBLIC_URL: https://${EASEL_DOMAIN:?set it in .env}
+      EASEL_SECRET_KEY: ${EASEL_SECRET_KEY:?set it in .env}
+      EASEL_SIGNUP_CODE: ${EASEL_SIGNUP_CODE:-}
+      EASEL_OPEN_SIGNUP: ${EASEL_OPEN_SIGNUP:-}
+      EASEL_PROXY_HOPS: 1
+    volumes:
+      - easel:/data
+
+  caddy:
+    image: caddy:2
+    command: caddy reverse-proxy --from ${EASEL_DOMAIN:?set it in .env} --to easel:4777
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy:/data
+    depends_on:
+      - easel
+
+volumes:
+  easel:
+  caddy:

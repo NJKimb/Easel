@@ -17,15 +17,10 @@ export function when(m: SessionMeta, now = new Date()): string {
   return d.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", ...year });
 }
 
-/** Model ids that start with the service they run on, as in "ollama:qwen3-vl:8b". */
+/** Model ids that start with the service they run on, as in "codex:gpt-5.4". */
 const SERVICES: Record<string, string> = {
-  "claude-code": "Claude Code",
-  "codex-cli": "Codex CLI",
   codex: "OpenAI API",
-  antigravity: "Antigravity",
-  "gemini-cli": "Gemini CLI",
   gemini: "Gemini API",
-  ollama: "Ollama",
 };
 
 /** A model's own name, and the service it was reached through if its id says so. */

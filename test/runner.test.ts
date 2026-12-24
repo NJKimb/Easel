@@ -22,7 +22,7 @@ function setup(scripts: ((req: TurnRequest, on: TurnEvents, turn: number) => Pro
       open: (): TurnSession => {
         const script = scripts[opened++]!;
         let turn = 0;
-        return { kind: "turns", who: `artist ${opened}`, autoContinue: 0, turn: (req, on) => script(req, on, ++turn), critique: async () => ({ text: null, usage: {} }) };
+        return { who: `artist ${opened}`, autoContinue: 0, turn: (req, on) => script(req, on, ++turn), critique: async () => ({ text: null, usage: {} }) };
       },
     }),
   } as unknown as Providers;
@@ -99,6 +99,18 @@ describe("runner life cycle", () => {
     runner.resume();
     await until(() => studio.status.state === "done");
     expect(studio.status.title).toBe("Carried on");
+  });
+
+  it("goes back to thinking after a look or a stroke, also when it was paused", async () => {
+    const { studio, env } = setup([]);
+    for (const [name, input] of [["look", {}], ["draw", line(40)]] as const) {
+      await runTool(name, input, env);
+      expect(studio.status.state, name).toBe("thinking");
+    }
+    studio.pause();
+    expect(studio.status.state).toBe("paused");
+    studio.resume();
+    expect(studio.status.state).toBe("thinking");
   });
 
   it("stays paused, and can go on, whatever the artist does in the meantime", async () => {

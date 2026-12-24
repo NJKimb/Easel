@@ -25,8 +25,6 @@ export interface ReplayHost {
   showTitle(title: string | null, statement?: string | null): void;
   /** go back to the live canvas */
   backToLive(): void;
-  /** whether drawings can be started from here (not when an MCP client does the drawing) */
-  canStart(): boolean;
   /** show the start form for carrying on with a recording */
   carryOn(meta: SessionMeta): void;
 }
@@ -75,7 +73,6 @@ class Replay {
     });
     $("player-title").textContent = titleOf(meta);
     $("player-total").textContent = clock(timeline.duration);
-    $("player-carry").classList.toggle("hidden", !host.canStart());
     $("player").classList.remove("hidden");
     document.body.classList.add("replaying");
     host.feed.clear();
@@ -274,9 +271,6 @@ $("player-save").addEventListener("click", () => {
 $("player-carry").addEventListener("click", () => {
   if (current) carryOn(current.meta);
 });
-
-/** Whether drawings can be carried on with from here. */
-export const canCarryOn = () => host.canStart();
 
 /** Leave the replay, if one is open, and show the start form for going on with this drawing. */
 export function carryOn(meta: SessionMeta): void {

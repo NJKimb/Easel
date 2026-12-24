@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { RunnerChoices } from "../src/shared/protocol.js";
 import { LAYERS } from "../src/shared/types.js";
 import { quickMessages } from "../src/viewer/composer.js";
-import { chooseModel, chooseSheet, sheetKey } from "../src/viewer/last-settings.js";
+import { chooseModel, chooseSheet } from "../src/viewer/last-settings.js";
 import { actionFor, Guard, SHORTCUTS, type KeyContext } from "../src/viewer/shortcuts.js";
 import { CARRY_ON, IDEAS, PAPERS, paperName, pick } from "../src/viewer/suggestions.js";
 import { tabIcon, tabTitle } from "../src/viewer/tab.js";
@@ -99,8 +99,8 @@ describe("day and night", () => {
 });
 
 describe("the start form", () => {
-  const model = (id: string, usable?: boolean) => ({ id, label: id, provider: "claude", usable }) as RunnerChoices["models"][number];
-  const choices = { models: [model("a"), model("b"), model("broken", false)], providers: [], defaultModel: "a", defaultEffort: "high" } as unknown as RunnerChoices;
+  const model = (id: string) => ({ id, label: id, provider: "claude" }) as RunnerChoices["models"][number];
+  const choices = { models: [model("a"), model("b")], providers: [], defaultModel: "a", defaultEffort: "high" } as unknown as RunnerChoices;
 
   it("shows what was picked, then the last one used, then the server's", () => {
     expect(chooseModel(choices, "b", { model: "a", serverModel: "a" }, null)).toBe("b");
@@ -108,24 +108,20 @@ describe("the start form", () => {
     expect(chooseModel(choices, null, {}, "b")).toBe("a");
   });
 
-  it("follows a server that was started with another model", () => {
+  it("follows the server when it suggests another model than last time", () => {
     expect(chooseModel(choices, null, { model: "b", serverModel: "c" }, null)).toBe("a");
   });
 
-  it("puts out the last paper, unless the server was started with another", () => {
+  it("puts out the last paper, otherwise the usual one", () => {
     const usual = { width: 1024, height: 768, paper: "#fbf8f1" };
-    const special = { width: 768, height: 1024, paper: "#223344" };
-    const last = { canvas: "square", paper: "#1f2a44", serverSheet: sheetKey(usual) };
     expect(chooseSheet(usual, {})).toEqual({ canvas: "landscape", paper: "#fbf8f1" });
-    expect(chooseSheet(usual, last)).toEqual({ canvas: "square", paper: "#1f2a44" });
-    expect(chooseSheet(special, last)).toEqual({ canvas: "portrait", paper: "#223344" });
-    expect(chooseSheet(special, {})).toEqual({ canvas: "portrait", paper: "#223344" });
-    expect(chooseSheet(undefined, last)).toEqual({ canvas: "square", paper: "#1f2a44" });
+    expect(chooseSheet(usual, { canvas: "square", paper: "#1f2a44" })).toEqual({ canvas: "square", paper: "#1f2a44" });
+    expect(chooseSheet(undefined, { canvas: "square", paper: "#1f2a44" })).toEqual({ canvas: "square", paper: "#1f2a44" });
   });
 
-  it("never shows a model that is gone or can't draw", () => {
-    expect(chooseModel(choices, "gone", { model: "broken", serverModel: "a" }, null)).toBe("a");
-    expect(chooseModel({ ...choices, defaultModel: "broken" }, null, {}, null)).toBe("a");
+  it("never shows a model that is gone", () => {
+    expect(chooseModel(choices, "gone", { model: "gone too", serverModel: "a" }, null)).toBe("a");
+    expect(chooseModel({ ...choices, defaultModel: "gone" }, null, {}, null)).toBe("a");
     expect(chooseModel({ ...choices, models: [] }, "b", {}, null)).toBe("");
   });
 

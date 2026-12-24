@@ -1,11 +1,10 @@
-// Serves the viewer and pushes studio events to every open viewer over a WebSocket.
-// Bound to 127.0.0.1 unless told otherwise. The socket only accepts viewer controls
-// (start, nudge, pause, speed); nothing a browser sends can draw on the canvas.
+// Serves the viewer of one studio and pushes its events to every open viewer over a WebSocket.
+// The socket only accepts viewer controls (start, nudge, pause, speed); nothing a browser
+// sends can draw on the canvas. Who may come in is up to site/site.ts.
 
 import { createReadStream, existsSync, statSync } from "node:fs";
-import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { isIP } from "node:net";
-import { hostname } from "node:os";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Duplex } from "node:stream";
 import { extname, join } from "node:path";
 import { WebSocketServer, type WebSocket } from "ws";
 import type { ClientMsg, FeedItem, RunnerChoices, ServerMsg } from "../shared/protocol.js";
@@ -20,23 +19,27 @@ import type { Studio } from "./studio.js";
 import { NothingDrawnError, timelapseProblem } from "./timelapse.js";
 import { BusyError, Timelapses } from "./timelapses.js";
 
-export interface HubOptions {
-  host: string;
-  port: number;
+/** What a desk needs to serve one studio. */
+export interface DeskOptions {
   viewerDir: string;
   recorder: Recorder;
   references?: ReferenceStore;
-  runnerChoices: () => RunnerChoices | null;
+  runnerChoices: () => RunnerChoices;
   /** Called when a viewer has connected, to look for new models. Calls `heard` whenever runnerChoices may have changed. */
   refreshChoices?: (heard: () => void) => Promise<void>;
-  /** Optional local-only Streamable HTTP MCP handler mounted at /mcp. */
-  mcpHandler?: (req: IncomingMessage, res: ServerResponse) => Promise<void>;
   onClientMessage: (msg: ClientMsg) => StartResult | Promise<StartResult> | void;
 }
 
-export interface Hub {
-  url: string;
-  close(): Promise<void>;
+/** One studio's viewers and files. Whoever calls it has checked who the request comes from. */
+export interface Desk {
+  /** Answers by itself, whatever happens. Resolves when the work for the request is over, which can be after its sender has gone. */
+  handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
+  upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
+  /** how many viewers are watching */
+  viewers(): number;
+  /** Look for models again, and tell the viewers if the list or a setup hint has changed. */
+  refreshChoices(): void;
+  close(): void;
 }
 
 const MIME: Record<string, string> = {
@@ -59,31 +62,15 @@ const HELLO_IMAGES = 24;
 /** How long to gather news about the models before telling the viewers. */
 const CHOICES_PAUSE_MS = 250;
 
-export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
-  const timelapses = new Timelapses(opts.recorder);
-  const server = createServer((req, res) => {
-    try {
-      handleHttp(req, res, studio, opts, timelapses);
-    } catch (err) {
-      console.error("[easel] request failed:", req.method, req.url, err);
-      if (!res.headersSent) reply(res, 500, "something went wrong");
-      else res.destroy();
-    }
-  });
-  const port = await listen(server, opts.host, opts.port);
-  const name = { "0.0.0.0": "127.0.0.1", "::": "[::1]" }[opts.host] ?? (isIP(opts.host) === 6 ? `[${opts.host}]` : opts.host);
-  const url = `http://${name}:${port}`;
-  studio.viewerUrl = url;
+export function refuseUpgrade(socket: Duplex, status: string): void {
+  socket.write(`HTTP/1.1 ${status}\r\n\r\n`);
+  socket.destroy();
+}
 
+/** Serve one studio: the viewer's files, its recordings, and the WebSocket. */
+export function createDesk(studio: Studio, opts: DeskOptions): Desk {
+  const timelapses = new Timelapses(opts.recorder);
   const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
-  server.on("upgrade", (req, socket, head) => {
-    if (req.url !== "/ws" || !trustedHost(req, opts.host) || !sameOrigin(req)) {
-      socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
-      socket.destroy();
-      return;
-    }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req));
-  });
 
   const clients = new Set<WebSocket>();
   const send = (ws: WebSocket, msg: ServerMsg) => {
@@ -103,18 +90,25 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     }
   };
   let telling: NodeJS.Timeout | null = null;
+  let closed = false;
   /** Pass on a changed model list. The answers come in one by one, so wait a moment for more of them. */
   const tellChoices = () => {
+    if (closed) return; // an answer that came too late
     telling ??= setTimeout(() => {
       telling = null;
       const runner = opts.runnerChoices();
       const list = JSON.stringify(runner);
       for (const ws of clients) {
-        if (!runner || listed.get(ws) === list) continue;
+        if (listed.get(ws) === list) continue;
         listed.set(ws, list);
         send(ws, { type: "choices", runner });
       }
     }, CHOICES_PAUSE_MS);
+  };
+
+  // looking for models can take seconds, so nobody waits for it
+  const refreshChoices = () => {
+    opts.refreshChoices?.(tellChoices).catch((err) => console.error("[easel] looking for models failed:", err));
   };
 
   /** Starting can take a moment (an earlier drawing is rebuilt first), and the form waits for the answer. */
@@ -156,8 +150,7 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     ws.on("error", () => clients.delete(ws));
     clients.add(ws); // from here on it gets every event; the hello is a snapshot of now
     sayHello([ws]);
-    // looking for models can take seconds (CLIs have to start), so nobody waits for it
-    opts.refreshChoices?.(tellChoices).catch((err) => console.error("[easel] looking for models failed:", err));
+    refreshChoices();
   });
 
   studio.on((e) => {
@@ -168,19 +161,28 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
   });
 
   return {
-    url,
-    close: () =>
-      new Promise((resolve) => {
-        if (telling) clearTimeout(telling);
-        for (const ws of clients) ws.terminate();
-        wss.close();
-        server.close(() => resolve());
-        server.closeAllConnections();
-      }),
+    handle: async (req, res) => {
+      try {
+        await handleHttp(req, res, studio, opts, timelapses);
+      } catch (err) {
+        console.error("[easel] request failed:", req.method, req.url, err);
+        if (!res.headersSent) reply(res, 500, "something went wrong");
+        else res.destroy();
+      }
+    },
+    upgrade: (req, socket, head) => wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws, req)),
+    viewers: () => clients.size,
+    refreshChoices,
+    close: () => {
+      closed = true;
+      if (telling) clearTimeout(telling);
+      for (const ws of clients) ws.terminate();
+      wss.close();
+    },
   };
 }
 
-function hello(studio: Studio, runner: RunnerChoices | null): ServerMsg {
+function hello(studio: Studio, runner: RunnerChoices): ServerMsg {
   const layers = {} as Record<LayerName, string | null>;
   for (const l of LAYERS) layers[l] = studio.blank ? null : studio.layerDataUrl(l);
   const recentLookIds = studio.feed
@@ -205,9 +207,11 @@ function hello(studio: Studio, runner: RunnerChoices | null): ServerMsg {
     speed: studio.speed,
     elapsed: studio.elapsed(),
     runner,
-    viewerUrl: studio.viewerUrl,
   };
 }
+
+/** Any slower and a stroke would never end. */
+const SLOWEST = 0.1;
 
 const isValidRequestId = (v: unknown): v is string =>
   typeof v === "string" && v.length <= 64 && /^[a-zA-Z0-9_-]+$/.test(v);
@@ -230,40 +234,14 @@ function isClientMsg(m: unknown): m is ClientMsg {
     case "control":
       return o.action === "pause" || o.action === "resume" || o.action === "stop";
     case "speed":
-      return typeof o.speed === "number" && o.speed >= 0 && o.speed <= 64;
+      return typeof o.speed === "number" && (o.speed === 0 || (o.speed >= SLOWEST && o.speed <= 64));
     default:
       return false;
   }
 }
 
-/**
- * Whether a request is addressed to this machine by a name that can't be someone else's: an
- * IP address, localhost, the machine's own name, or the --host Easel was given. A web page
- * can point its own domain at 127.0.0.1, but its requests then carry that domain here.
- */
-function trustedHost(req: IncomingMessage, bound: string): boolean {
-  const name = hostName(`http://${req.headers.host ?? ""}`);
-  if (!name) return false;
-  const self = hostname().toLowerCase();
-  return isIP(name) !== 0 || ["localhost", bound.toLowerCase(), self, `${self}.local`].includes(name);
-}
-
-/** Whether a request comes from Easel's own page, or from something that isn't a browser page at all. */
-function sameOrigin(req: IncomingMessage): boolean {
-  const { origin, host } = req.headers;
-  return origin === undefined || origin.toLowerCase() === `http://${host}`.toLowerCase();
-}
-
-function hostName(url: string): string | null {
-  try {
-    return new URL(url).hostname.replace(/^\[|\]$/g, "").toLowerCase() || null;
-  } catch {
-    return null;
-  }
-}
-
 /** The decoded path and query of a request, or null if they are malformed. */
-function parseTarget(target: string | undefined): { path: string; query: URLSearchParams } | null {
+export function parseTarget(target: string | undefined): { path: string; query: URLSearchParams } | null {
   try {
     const url = new URL(`http://local${target ?? "/"}`);
     return { path: decodeURIComponent(url.pathname), query: url.searchParams };
@@ -272,27 +250,16 @@ function parseTarget(target: string | undefined): { path: string; query: URLSear
   }
 }
 
-function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: HubOptions, timelapses: Timelapses): void {
+function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: DeskOptions, timelapses: Timelapses): void | Promise<void> {
   const target = parseTarget(req.url);
   if (!target) return reply(res, 400, "bad request");
-  if (!trustedHost(req, opts.host)) return reply(res, 403, "forbidden");
   const { path } = target;
-  if (path === "/mcp" && opts.mcpHandler) {
-    void opts.mcpHandler(req, res).catch((err) => {
-      console.error("[easel] /mcp error:", err);
-      if (!res.headersSent) reply(res, 500, "mcp handler error");
-    });
-    return;
-  }
   if (path === "/api/reference" && req.method === "POST") {
-    if (!sameOrigin(req)) return reply(res, 403, "forbidden");
     if (!opts.references) return replyJson(res, 404, { error: "reference images are not enabled" });
-    void handleReferenceUpload(req, res, opts.references);
-    return;
+    return handleReferenceUpload(req, res, opts.references);
   }
   const session = /^\/api\/sessions\/([^/]+)$/.exec(path);
   if (session && req.method === "DELETE") {
-    if (!sameOrigin(req)) return reply(res, 403, "forbidden");
     return answer(res, async () => {
       const done = await opts.recorder.discard(session[1]);
       if (done.ok) replyJson(res, 200, { ok: true });
@@ -367,8 +334,8 @@ function sendFile(res: ServerResponse, data: Buffer, name: string): void {
 }
 
 /** Run a request that takes a while, and answer it whatever happens. */
-function answer(res: ServerResponse, job: () => Promise<void>): void {
-  job().catch((err: unknown) => {
+function answer(res: ServerResponse, job: () => Promise<void>): Promise<void> {
+  return job().catch((err: unknown) => {
     if (res.headersSent) return void res.destroy();
     if (err instanceof NothingDrawnError) return reply(res, 404, err.message);
     if (err instanceof BusyError) return reply(res, 503, err.message);
@@ -377,25 +344,26 @@ function answer(res: ServerResponse, job: () => Promise<void>): void {
   });
 }
 
-function serveFile(res: ServerResponse, file: string): void {
+/** Send a file. Browsers ask for it anew each time, unless the response already says otherwise. */
+export function serveFile(res: ServerResponse, file: string): void {
   const type = MIME[extname(file)] ?? "application/octet-stream";
-  res.writeHead(200, { "content-type": type, "content-length": statSync(file).size, "cache-control": "no-cache" });
+  res.writeHead(200, { "content-type": type, "content-length": statSync(file).size, "cache-control": String(res.getHeader("cache-control") ?? "no-cache") });
   const stream = createReadStream(file);
   stream.on("error", () => res.destroy()); // moved or deleted just now
   stream.pipe(res);
 }
 
-function reply(res: ServerResponse, code: number, text: string): void {
+export function reply(res: ServerResponse, code: number, text: string): void {
   res.writeHead(code, { "content-type": "text/plain; charset=utf-8" });
   res.end(text);
 }
 
-function replyJson(res: ServerResponse, code: number, body: unknown): void {
+export function replyJson(res: ServerResponse, code: number, body: unknown): void {
   res.writeHead(code, { "content-type": "application/json", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
 
-function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+export function readRequestBody(req: IncomingMessage, maxBytes: number, tooLarge = `The reference image is too large (max ${Math.round(maxBytes / (1024 * 1024))} MB).`): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     let total = 0;
@@ -406,7 +374,7 @@ function readRequestBody(req: IncomingMessage, maxBytes: number): Promise<Buffer
       if (total > maxBytes) {
         done = true;
         req.resume();
-        reject(new Error(`The reference image is too large (max ${Math.round(maxBytes / (1024 * 1024))} MB).`));
+        reject(new Error(tooLarge));
         return;
       }
       chunks.push(chunk);
@@ -464,27 +432,4 @@ async function handleReferenceUpload(req: IncomingMessage, res: ServerResponse, 
   } catch (err) {
     replyJson(res, 400, { error: (err as Error).message || "Could not load reference image." });
   }
-}
-
-/** Listen on `port`, or the next free port above it. */
-function listen(server: Server, host: string, port: number): Promise<number> {
-  return new Promise((resolve, reject) => {
-    let attempt = 0;
-    const tryPort = (p: number) => {
-      const onError = (err: NodeJS.ErrnoException) => {
-        server.off("listening", onListening);
-        if (err.code === "EADDRINUSE" && attempt++ < 20) tryPort(p + 1);
-        else reject(err);
-      };
-      const onListening = () => {
-        server.off("error", onError);
-        const addr = server.address();
-        resolve(typeof addr === "object" && addr ? addr.port : p);
-      };
-      server.once("error", onError);
-      server.once("listening", onListening);
-      server.listen(p, host);
-    };
-    tryPort(port);
-  });
 }

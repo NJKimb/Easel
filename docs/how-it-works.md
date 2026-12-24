@@ -83,21 +83,20 @@ All of this is for the eye only. The contours and comparisons are drawn on copie
 ## Review before signing
 
 The first time the artist calls `finish`, it gets review notes instead of finishing:
-- **Claude, Gemini API and Ollama:** the same model looks at the canvas with fresh eyes, without the drawing's history, and lists up to six concrete problems with coordinates.
-- **MCP clients:** Easel asks the client's own model, if the client allows it (MCP sampling).
-- **Everyone else, including Claude Code and the other CLIs:** the artist is shown the canvas and asked to review its own work.
+- **Models the site runs:** the same model looks at the canvas with fresh eyes, without the drawing's history, and lists up to six concrete problems with coordinates.
+- **A user's own tool, such as Claude Code:** the artist is shown the canvas and asked to review its own work.
 
 The review comes with measurements: how the tones are spread and, if there is a reference, the fitted reference and the list of differences from `compare`.
 
-The artist fixes what it agrees with and calls `finish` again. Turn this off with `--no-critique`.
+The artist fixes what it agrees with and calls `finish` again.
 
 ## Live ink
 
 Strokes start drawing before the model's turn is over:
 - **With Claude,** each stroke goes onto the pen as soon as it is complete in the stream. You see the first line while the model is still writing the last.
-- **With the Gemini API and Ollama,** a `draw` call starts as soon as it arrives.
+- **With OpenAI and Gemini,** a `draw` call starts as soon as it arrives.
 
-If the finished call turns out different from what streamed in, or the turn fails, those strokes are taken back. Turn this off with `--no-live-ink`.
+If the finished call turns out different from what streamed in, or the turn fails, those strokes are taken back.
 
 ## Watching
 
@@ -129,10 +128,8 @@ A recorded drawing can go back on the easel, finished or not, with a new request
 ## Keeping it hand-made
 
 - **Only Easel's tools.**
-  - Claude, Gemini API and Ollama models get no tools but Easel's: no code, no shell.
-  - Claude Code runs with all of its own tools switched off. Easel checks the list it starts with and stops it if anything else is on it.
-  - The Google AI Pro CLIs are agents with tools of their own. Gemini CLI runs with its shell, file and web tools turned off. Antigravity's own tools stay on; its rules tell it to use only Easel's.
-  - Codex CLI runs in a read-only sandbox with shell, file, app, browser, and image-generation features disabled. Because current Codex models call MCP tools through a JS `exec` runner (`code_mode_only`), Easel adds a rule instructing it to make one hand-crafted Easel call per `exec` without loops or generated coordinates (prompt-enforced only).
+  - Models the site runs get no tools but Easel's: no code, no shell.
+  - A user's own tool, such as Claude Code or Codex, runs on the user's computer with whatever tools it has there. Easel tells it to make every mark itself and not to script its drawing calls, but can't enforce that.
 - **Gesture limits.** At most 16 strokes per `draw`, 48 waypoints per stroke, coordinates on the paper, and a mark budget per session.
 - **Real time.** The pen runs on a real clock, and `draw` returns only after the strokes have played, so flooding the canvas gains nothing.
-- **A read-only viewer.** The browser can only send viewer controls, never marks. The viewer binds to 127.0.0.1 and refuses other origins.
+- **A read-only viewer.** The browser can only send viewer controls, never marks. The site takes them only from its own pages, and only from the user whose easel it is.

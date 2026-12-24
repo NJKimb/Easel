@@ -11,10 +11,8 @@ export interface Remembered {
   effort: string;
   canvas: string;
   paper: string;
-  /** what the server offered first at the time: if that has changed, someone chose it on purpose */
+  /** what the server offered first at the time: that changes when the person links another service */
   serverModel: string;
-  /** and the paper it was started with, for the same reason */
-  serverSheet?: string;
 }
 
 export function lastTime(): Partial<Remembered> {
@@ -28,23 +26,19 @@ export function lastTime(): Partial<Remembered> {
 
 /**
  * The model to show. What the person picked by hand comes first, then the last one used here
- * unless Easel was started with another in mind, then what the server suggests; always one
- * that is on the list and can draw.
+ * unless the server suggests another by now, then what the server suggests; always one that
+ * is on the list.
  */
 export function chooseModel(r: RunnerChoices, picked: string | null, last: Partial<Remembered>, shown: string | null): string {
-  const usable = r.models.filter((m) => m.usable !== false).map((m) => m.id);
+  const offered = r.models.map((m) => m.id);
   const wishes = [picked, last.serverModel === r.defaultModel ? last.model : null, r.defaultModel, shown];
-  return wishes.find((id): id is string => !!id && usable.includes(id)) ?? usable[0] ?? "";
+  return wishes.find((id): id is string => !!id && offered.includes(id)) ?? offered[0] ?? "";
 }
 
-/** A sheet in one word, to compare. */
-export const sheetKey = (s: CanvasSpec | undefined): string => (s ? `${s.width}x${s.height} ${s.paper.toLowerCase()}` : "");
-
-/** The paper to show: the last one used here, unless Easel was started with another in mind. */
-export function chooseSheet(sheet: CanvasSpec | undefined, last: Partial<Remembered>): { canvas?: string; paper?: string } {
-  const asLast = !sheet || last.serverSheet === sheetKey(sheet);
-  const size = Object.keys(CANVAS_PRESETS).find((k) => CANVAS_PRESETS[k].width === sheet?.width && CANVAS_PRESETS[k].height === sheet?.height);
-  return { canvas: (asLast ? last.canvas : null) ?? size, paper: (asLast ? last.paper : null) ?? sheet?.paper };
+/** The paper to show: the last one used here, otherwise the site's usual one. */
+export function chooseSheet(usual: CanvasSpec | undefined, last: Partial<Remembered>): { canvas?: string; paper?: string } {
+  const size = Object.keys(CANVAS_PRESETS).find((k) => CANVAS_PRESETS[k].width === usual?.width && CANVAS_PRESETS[k].height === usual?.height);
+  return { canvas: last.canvas ?? size, paper: last.paper ?? usual?.paper };
 }
 
 export function rememberSettings(last: Remembered): void {

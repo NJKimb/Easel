@@ -1,18 +1,13 @@
 #!/usr/bin/env node
-// Easel: a harness where LLMs draw by hand while you watch.
+// Easel: a website where LLMs draw by hand while you watch.
 //
-//   easel serve       start the viewer and the built-in runner
-//   easel mcp         run as an MCP server over stdio (and start the viewer)
-//   easel draw        draw from a script, with one model or several
-//   easel sessions    list the recordings
-//   easel timelapse   save a recording as an animated GIF
+//   easel site             host it: people sign in and link their own API keys
+//   easel reset-password   give a user a new password
 //
-// This is only the front door: options.ts reads the command line and app.ts wires the
-// pieces together.
+// This is only the front door: options.ts reads the command line and site/ does the rest.
 
-import { checkViewerBuilt, log, openBrowser, serveStdio, startApp } from "./app.js";
-import { checkModels, parseCommand, USAGE, UsageError, type ServeCommand } from "./options.js";
-import { Providers } from "./providers/index.js";
+import { parseCommand, USAGE, UsageError } from "./options.js";
+import { runResetPasswordCommand, runSiteCommand } from "./site/command.js";
 
 /** A folder that isn't one or can't be written to, or an address this computer doesn't have: worth a line, not a stack trace. */
 const SETUP_ERRORS = ["ENOTDIR", "ENOENT", "EACCES", "EPERM", "EROFS", "ENOSPC", "EADDRNOTAVAIL", "EADDRINUSE", "ENOTFOUND"];
@@ -32,40 +27,9 @@ async function main(): Promise<number> {
     case "help":
       process.stdout.write(USAGE);
       return 0;
-    case "draw":
-      return (await import("./draw-command.js")).runDrawCommand(cmd);
-    case "sessions":
-      return (await import("./recordings-command.js")).runSessionsCommand(cmd);
-    case "timelapse":
-      return (await import("./recordings-command.js")).runTimelapseCommand(cmd);
-    default:
-      return serve(cmd);
+    case "site":
+      return runSiteCommand(cmd);
+    case "reset-password":
+      return runResetPasswordCommand(cmd);
   }
-}
-
-/** `serve` and `mcp`: keep going until told to stop. */
-async function serve({ command, app: opts, open }: ServeCommand): Promise<number> {
-  const providers = command === "serve" ? new Providers(opts.backends) : undefined;
-  if (providers) checkModels(providers, [opts.model], opts.effort);
-  checkViewerBuilt();
-  const app = await startApp({ ...opts, providers });
-  log(`viewer: ${app.url}`);
-
-  let stop!: () => void;
-  const stopped = new Promise<void>((r) => (stop = r));
-  for (const signal of ["SIGINT", "SIGTERM", "SIGBREAK", "SIGHUP"] as const) process.on(signal, stop);
-
-  if (command === "mcp") {
-    await serveStdio(app, opts.sheet, open ? () => openBrowser(app.url) : undefined);
-    log("MCP server ready on stdio");
-    process.stdin.on("end", stop);
-    process.stdin.on("close", stop);
-  } else {
-    if (open) openBrowser(app.url);
-    log(`open ${app.url} and give the artist something to draw`);
-  }
-
-  await stopped;
-  await app.close();
-  process.exit(0);
 }

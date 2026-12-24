@@ -2,14 +2,9 @@
 // backend lives in providers/; the runner owns the conversation, retries, the studio log
 // and live ink, whichever backend answers.
 //
-// Most backends answer a turn at a time (turnLoop). Agent backends, such as Claude Code and
-// the other CLIs, run their own loop and call Easel's tools over the local MCP endpoint; for
-// those the runner only starts them and passes on the person's messages (agentLoop).
-//
 // History is append-only: earlier messages are never edited, which keeps the prompt
-// cache valid and the conversation's thinking blocks usable. (A provider may send a
-// trimmed copy, as Ollama does to fit a small context.) The person's nudges ride along
-// at the end of tool results, or start a new turn when the artist is idle.
+// cache valid and the conversation's thinking blocks usable. The person's nudges ride along at the end
+// of tool results, or start a new turn when the artist is idle.
 
 import type {
   BetaContentBlockParam,
@@ -20,10 +15,10 @@ import type { RunnerChoices } from "../shared/protocol.js";
 import { LiveInk } from "./live-ink.js";
 import type { PenDriver } from "./pen.js";
 import { artistBriefing, CRITIC_BRIEFING, critiqueRequest } from "./prompts.js";
-import { ProviderError, type AgentEvents, type Turn, type TurnEvents } from "./providers/common.js";
-import type { AgentSession, Providers, ProviderSession, ToolEndpoint, TurnSession } from "./providers/index.js";
+import { ProviderError, type Turn, type TurnEvents, type TurnSession } from "./providers/common.js";
+import type { Providers } from "./providers/index.js";
 import { StoppedError, type Studio } from "./studio.js";
-import { runTool, TOOLS, type CritiqueRequest, type ToolEnv, type ToolResult } from "./tools.js";
+import { runTool, type CritiqueRequest, type ToolEnv, type ToolResult } from "./tools.js";
 import type { VisionImage } from "./vision.js";
 
 /** How often a turn that failed is asked for again, and how long to wait before each: 1, 3, 9, then 27 seconds. */
@@ -33,8 +28,6 @@ const retryDelay = (attempt: number) => 1000 * 3 ** attempt;
 /** What the artist hears when its turns run out, and how much longer it may take to round off the piece. */
 const FINISH_NOW = "You have used your turns for this session. Finish the piece now and call finish.";
 const EXTRA_TURNS = 3;
-/** The same for an agent, whose turns are single tool calls. */
-const EXTRA_CALLS = 12;
 
 /** The answer to a call that was still to come when the artist was stopped. */
 const NOT_RUN: ToolResult = { content: [{ type: "text", text: "Not done: you were stopped before this." }], isError: true };
@@ -68,16 +61,12 @@ interface Drawing {
   readonly prompt: string;
   readonly reference: VisionImage | null;
   readonly onSheet: DrawingRequest["onSheet"];
-  readonly session: ProviderSession;
+  readonly session: TurnSession;
   readonly live: LiveInk;
-  /** agent sessions: how they get at the tools, for this sheet only */
-  readonly tools: ToolEndpoint | null;
   messages: BetaMessageParam[];
   pending: BetaContentBlockParam[];
   /** turns in a row that the session sent the artist back to the paper */
   idleTurns: number;
-  /** agent sessions: whether an agent has been at work on this sheet */
-  agentStarted: boolean;
   /** whether the artist signed the piece */
   finished: boolean;
   /** whether there is something left to do: it isn't signed yet, or the person has asked for more since */
@@ -97,8 +86,6 @@ const halted = (loop: Loop) => loop.abort.signal.aborted;
 
 export class Runner {
   private drawing: Drawing | null = null;
-  /** where agent backends reach Easel's tools */
-  private toolEndpoint: (() => ToolEndpoint) | null = null;
   model: string;
   effort: string;
 
@@ -124,11 +111,6 @@ export class Runner {
     });
   }
 
-  /** Where agent backends (which call Easel's tools over MCP) find the tools. Asked once for each drawing, when its sheet is up. */
-  setToolEndpoint(endpoint: () => ToolEndpoint): void {
-    this.toolEndpoint = endpoint;
-  }
-
   /** Ask the providers which models are available, whenever a viewer connects. `heard` is called as the answers come in. */
   refreshModels(heard?: () => void): Promise<void> {
     return this.providers.refresh(heard);
@@ -145,8 +127,7 @@ export class Runner {
    */
   async critique(req: CritiqueRequest): Promise<string | null> {
     const d = this.drawing;
-    // agents review their own work: the finish tool asks them to look once more
-    if (d?.session.kind !== "turns") return null;
+    if (!d) return null;
     const st = this.studio;
     const { epoch } = st;
     const reference = req.reference ?? d.reference ?? undefined;
@@ -187,11 +168,9 @@ export class Runner {
       onSheet: req.onSheet ?? null,
       session: this.providers.for(this.model)!.open(this.model, this.effort),
       live: new LiveInk(st, this.pen),
-      tools: this.toolEndpoint?.() ?? null,
       messages: [],
       pending: [],
       idleTurns: 0,
-      agentStarted: false,
       finished: false,
       open: true,
       loop: null,
@@ -215,6 +194,19 @@ export class Runner {
     this.start(d);
   }
 
+  /** Halt whoever is drawing now, and wait until they have let go. Somebody else may have begun by then. */
+  async letGo(): Promise<void> {
+    this.halt();
+    await this.drawing?.loop?.done;
+  }
+
+  /** Send the artist home, unless one is at work: a message or Resume no longer sets anybody to work on that drawing. */
+  dismiss(): boolean {
+    if (this.drawing?.loop) return false;
+    this.drawing = null;
+    return true;
+  }
+
   /** What the artist is asked to do. */
   private request(d: Drawing): string {
     return d.onSheet ? `Please carry on with the drawing that is already on your sheet: ${d.prompt}` : `Please draw: ${d.prompt}`;
@@ -224,7 +216,6 @@ export class Runner {
   private sheetNote(d: Drawing): string {
     const st = this.studio;
     const sheet = `Your sheet is ${st.width}×${st.height} px on ${st.paper} paper`;
-    if (d.agentStarted && st.marks.length) return `${sheet}. It already holds marks from your first go at this drawing. Look at it before you make another, and carry on from there.`;
     if (!d.onSheet) return `${sheet}, and it is blank.`;
     const { title, prompt } = d.onSheet;
     const about = [title ? `it was signed "${title}"` : "", prompt ? `the original request was: ${prompt}` : ""].filter(Boolean).join("; ");
@@ -243,30 +234,6 @@ export class Runner {
     const d = this.drawing;
     if (!d || (d.loop && !halted(d.loop))) return;
     this.start(d, true);
-  }
-
-  /**
-   * An agent is about to call a tool. Its calls count as its turns, and like turns they run
-   * out: returns what to tell it then, and stops it if it just goes on.
-   */
-  agentCalls(): string | null {
-    const st = this.studio;
-    const turn = st.status.turn + 1;
-    st.setStatus(st.activity === "waiting" ? { state: "thinking", turn } : { turn });
-    if (turn < this.cfg.maxTurns) return null;
-    const loop = this.drawing?.loop;
-    if (turn > this.cfg.maxTurns + EXTRA_CALLS && loop && !halted(loop)) {
-      st.addFeed("error", `Stopped after ${turn} tool calls, the limit for one session.`);
-      st.setStatus({ state: "stopped" });
-      loop.abort.abort();
-    }
-    return FINISH_NOW;
-  }
-
-  /** Why an agent may not call a tool now, if it may not: one that was stopped can take a moment to notice. */
-  refusal(): string | null {
-    const loop = this.drawing?.loop;
-    return loop && !halted(loop) ? null : "You have been stopped, so this was not done. Stop now.";
   }
 
   /** Stop drawing now (the person pressed stop). */
@@ -293,8 +260,7 @@ export class Runner {
         if (before) await before;
         if (halted(loop)) return;
         if (resumed && !this.pickUp(d)) return;
-        if (d.session.kind === "turns") await this.turnLoop(d, d.session, loop);
-        else await this.agentLoop(d, d.session, loop);
+        await this.turnLoop(d, loop);
       } finally {
         if (d.loop === loop) d.loop = null;
       }
@@ -307,7 +273,7 @@ export class Runner {
       this.studio.setStatus({ state: "done" });
       return false;
     }
-    if (d.session.kind === "turns") d.pending.push({ type: "text", text: CARRY_ON });
+    d.pending.push({ type: "text", text: CARRY_ON });
     return true;
   }
 
@@ -318,7 +284,7 @@ export class Runner {
     return nudges.map((n) => `Message from the person watching: ${n}`);
   }
 
-  private async turnLoop(d: Drawing, session: TurnSession, loop: Loop): Promise<void> {
+  private async turnLoop(d: Drawing, loop: Loop): Promise<void> {
     const st = this.studio;
     try {
       while (!halted(loop)) {
@@ -336,7 +302,7 @@ export class Runner {
         }
 
         st.setStatus({ state: "thinking", turn: st.status.turn + 1 });
-        const message = await this.ask(d, session, loop);
+        const message = await this.ask(d, loop);
         if (!message) break;
 
         if (message.stopReason === "refusal") {
@@ -350,9 +316,9 @@ export class Runner {
         }
 
         const toolUses = message.content.filter((b) => b.type === "tool_use");
-        const canAutoContinue = !d.finished && d.idleTurns < session.autoContinue;
+        const canAutoContinue = !d.finished && d.idleTurns < d.session.autoContinue;
         if (message.stopReason === "max_tokens" && !toolUses.length && canAutoContinue) {
-          // a local model ran away (usually a tool call that never closed): drop it and ask again
+          // the model ran away (usually a tool call that never closed): drop it and ask again
           d.idleTurns++;
           await d.live.rollback();
           if (halted(loop)) break;
@@ -377,7 +343,7 @@ export class Runner {
 
         if (!toolUses.length) {
           if (st.nudges.length) continue;
-          // small local models often stop to talk; send them back to the paper a couple of times
+          // some models stop to talk; send them back to the paper
           if (canAutoContinue) {
             d.idleTurns++;
             d.pending.push({ type: "text", text: "Keep drawing: make your next marks with the tools (draw, fill, look...). When the picture is complete, call finish with a title." });
@@ -419,73 +385,6 @@ export class Runner {
     }
   }
 
-  /** An agent draws on its own; start it, then wake it again for each of the person's messages. */
-  private async agentLoop(d: Drawing, session: AgentSession, loop: Loop): Promise<void> {
-    const st = this.studio;
-    if (!d.tools) {
-      st.addFeed("error", "The local MCP endpoint is not ready for CLI drawing.");
-      st.setStatus({ state: "error" });
-      return;
-    }
-    const system = `${artistBriefing(st.width, st.height, "runner", Boolean(d.reference))}\n\nUse ONLY the easel MCP tools. Never run shell commands, write code, or read/write files.`;
-    try {
-      while (!halted(loop)) {
-        await st.waitWhilePaused();
-        const nudges = this.takeMessages(d);
-        let message: string;
-        let runReference: VisionImage | undefined;
-        if (!d.open && !nudges.length) break;
-        if (!session.resumable) {
-          // it hasn't heard of the drawing yet, or its earlier conversation is gone: tell it everything
-          runReference = d.reference ?? undefined;
-          const refNote = d.reference
-            ? `A reference image (${d.reference.width}×${d.reference.height} px) has been provided. Call look_reference before you begin drawing (it shows the reference fitted onto your sheet with rulers), and compare your canvas with it as you go.`
-            : "";
-          message = [
-            this.request(d),
-            ...(refNote ? ["", refNote] : []),
-            "",
-            this.sheetNote(d),
-            `Make every mark strictly using the easel MCP tools (${TOOLS.map((t) => t.name).join(", ")}). Do not use shell, file, or code tools. When the drawing is complete, call finish with a title.`,
-            ...nudges.map((n) => `\n${n}`),
-          ].join("\n");
-          d.agentStarted = true;
-        } else if (nudges.length) {
-          message = nudges.join("\n");
-        } else {
-          message = "Continue the drawing using the easel MCP tools, and call finish when complete.";
-        }
-
-        st.setStatus({ state: "thinking" });
-        const outcome = await session.run({ message, system, tools: d.tools, reference: runReference, signal: loop.abort.signal }, this.agentEvents(d, loop));
-        if (st.stopped || halted(loop)) break;
-        if (outcome.error) {
-          st.addFeed("error", outcome.error);
-          if (d.open) {
-            st.setStatus({ state: "error" });
-            break;
-          }
-          // it only failed at its closing words: the piece is signed all the same
-        }
-        if (st.nudges.length) continue;
-        if (d.finished) {
-          d.open = false;
-          st.setStatus({ state: "done" });
-          break;
-        }
-        st.addFeed("system", `${this.who(d)} has finished its turn and is waiting. Send a message to continue.`);
-        st.setStatus({ state: "waiting" });
-        break;
-      }
-    } catch (err) {
-      if (!(err instanceof StoppedError || st.stopped || halted(loop) || (err as Error).name === "AbortError")) {
-        console.error(`[easel] ${this.who(d)} failed:`, err);
-        st.addFeed("error", `The ${this.who(d)} runner failed: ${(err as Error).message}`);
-        st.setStatus({ state: "error" });
-      }
-    }
-  }
-
   /** Re-send the last user message with a hint added, in place of the reply that was dropped. */
   private retryWithHint(d: Drawing, text: string): void {
     const hint = { type: "text" as const, text };
@@ -497,14 +396,14 @@ export class Runner {
   }
 
   /** One streamed turn, retried when the stream breaks. Returns null if it was aborted or failed for good. */
-  private async ask(d: Drawing, session: TurnSession, loop: Loop): Promise<Turn | null> {
+  private async ask(d: Drawing, loop: Loop): Promise<Turn | null> {
     const st = this.studio;
     const system = artistBriefing(st.width, st.height, "runner", Boolean(d.reference));
     const { signal } = loop.abort;
     for (let attempt = 0; ; attempt++) {
       d.live.beginMessage();
       try {
-        const turn = await session.turn({ system, messages: d.messages, signal }, this.turnEvents(d, loop));
+        const turn = await d.session.turn({ system, messages: d.messages, signal }, this.turnEvents(d, loop));
         if (halted(loop)) {
           await d.live.rollback().catch(() => 0);
           return null;
@@ -555,27 +454,6 @@ export class Runner {
     };
   }
 
-  /** Streams an agent's run into the studio log and the status line. */
-  private agentEvents(d: Drawing, loop: Loop): AgentEvents {
-    const st = this.studio;
-    const feed = this.feedWriter(loop);
-    return {
-      thinking: feed.thinking,
-      text: feed.text,
-      toolUse: (name) => {
-        if (halted(loop)) return;
-        feed.next();
-        this.showToolUse(name);
-      },
-      error: (msg) => {
-        if (!halted(loop)) st.addFeed("error", `${this.who(d)}: ${msg}`);
-      },
-      usage: (u) => {
-        if (!halted(loop)) st.addTokens(u);
-      },
-    };
-  }
-
   /** Writes streamed thinking and speech into the log, one item per run of the same kind. */
   private feedWriter(loop: Loop) {
     const st = this.studio;
@@ -598,7 +476,7 @@ export class Runner {
     };
   }
 
-  /** Show on the status line what a tool call is doing. Agents' tool names may carry a server prefix. */
+  /** Show on the status line what a tool call is doing. */
   private showToolUse(name: string): void {
     this.studio.setStatus({ state: /look|compare|measure|preview|sample/.test(name) ? "looking" : "drawing" });
   }

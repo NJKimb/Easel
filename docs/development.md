@@ -3,12 +3,11 @@
 ```
 npm test            # run the tests (vitest)
 npm run typecheck
-npm run dev         # build the viewer and serve with --open
 npm run build       # build the viewer (esbuild) and the server (tsc) into dist/
-npm run draw -- "a red kite" --model ollama:qwen3-vl:8b    # one drawing, without the viewer
+npm run site        # build the viewer and run the site; see hosting.md for what it needs
 ```
 
-`npm run draw` calls the model for real. The tests never do: they use scripted stand-ins (`test/command-line.test.ts` has some to borrow).
+The site calls the models for real. The tests never do: they use scripted stand-ins (`test/runner.test.ts` has some to borrow).
 
 ## Where things are
 
@@ -29,9 +28,7 @@ src/shared/       runs in Node and in the browser
 src/server/
   index.ts          the front door: runs the command it is given
   options.ts        the command line: options, checks and the help text
-  app.ts            wires the studio, recorder, runner and viewer together, for every command that draws
-  draw-command.ts   easel draw
-  recordings-command.ts  easel sessions and easel timelapse; terminal.ts lays out their text
+  root.ts           the Easel folder and version
   studio.ts         the official canvas: layers, mark log, undo, pause/stop, nudges
   pen.ts            plays strokes on a real clock
   tools.ts          the tools, shared by the runner and MCP; validate.ts checks their input
@@ -42,17 +39,25 @@ src/server/
   contours.ts       main contours, and finding shapes that are out of place
   measure.ts        the measure tool
   prompts.ts        the artist's briefing and the reviewer's
-  runner.ts         the drawing loop for every backend; live-ink.ts streams strokes early
-  providers/        one module per model backend; cli-process.ts runs the CLIs and stops them
+  runner.ts         the drawing loop for the models the site runs; live-ink.ts streams strokes early
+  providers/        one module per model backend
   controls.ts       what the viewer's buttons do
-  mcp.ts            MCP over stdio, and the local /mcp endpoint the CLI agents draw through
-  http.ts           serves the viewer and its WebSocket
+  mcp.ts            the tools over MCP, for the users' own tools
+  http.ts           serves one studio's viewer, files and WebSocket
   recorder.ts       writes the recording of the drawing in progress
-  archive.ts        finds, lists and discards recordings
+  archive.ts        finds, lists and erases recordings
   playback.ts       rebuilds a recorded drawing as it was at any moment
   timelapse.ts      a recording as a GIF; timelapses.ts makes them one at a time for the viewer
   gif.ts            GIF writer that stores only what changed in each frame
   ora.ts            layered OpenRaster files; zip.ts packs them
+
+  site/             the website around it (docs/hosting.md)
+    command.ts        easel site and easel reset-password
+    site.ts           the front door: checks every request, signing in, the account
+    rooms.ts          a studio, recorder and runner for each user
+    guests.ts         the user's own Claude Code, Codex or agy, drawing over MCP
+    accounts.ts       users, sign-ins and linked keys, in SQLite; vault.ts encrypts the keys
+    links.ts          the services a user can link; limits.ts slows down guessing
 
 src/viewer/       the viewer in the browser
   main.ts           the connection, the status line and the buttons; wires the rest together
@@ -74,6 +79,7 @@ src/viewer/       the viewer in the browser
   painter.ts        rebuilds the layers as they were at a moment
   playback.ts       shows a moment on a stage, and the clock that runs a replay
   scrubber.ts       the scrub bar, with one track per drawing
+  login.ts          the website's sign-in page (login.html); account.ts is its account dialog
   css/              one file per part of the page
 ```
 
@@ -83,17 +89,15 @@ Every color in the viewer's stylesheets is a named variable in `src/viewer/css/b
 
 ## Adding a model backend
 
-Each backend is a `Provider` in its own file in `src/server/providers/`, listed in `providers/index.ts`. The runner, the command line and the viewer's start form all work from that list, so nothing else needs to change.
+Each backend is a `Provider` in its own file in `src/server/providers/`, listed in `providers/index.ts`. The runner and the viewer's start form work from that list. A service with keys of its own also needs an entry in `LINKABLE` there, in `ProviderId` in `src/shared/protocol.ts`, and in `src/server/site/links.ts`, which says how to check a key.
 
 A provider:
-- says which model ids it owns (usually by a prefix such as `ollama:`);
+- says which model ids it owns (usually by a prefix such as `gemini:`);
 - lists its effort levels and the models to offer;
-- gives a setup hint when it isn't ready (no key, not installed);
+- gives a setup hint when there is no key;
 - opens a session for each drawing.
 
-A session is one of two kinds (see `providers/common.ts`):
-- **turns**, like Claude, Gemini API and Ollama. The provider only speaks its API: it streams one reply back. The runner runs the tool calls, retries broken streams and feeds live ink.
-- **agent**, like Claude Code and the other CLIs. The backend runs its own loop and calls Easel's tools through the local `/mcp` endpoint. The runner starts it with the request and wakes it again with each of your messages. `cli-process.ts` starts a CLI, reads its output line by line, and makes sure it is gone, with everything it started, after a stop.
+A session (`TurnSession` in `providers/common.ts`) only speaks its API: it streams one reply back. The runner runs the tool calls, retries broken streams and feeds live ink. Keys come from a `KeySource`, which looks up the user's linked key each time. A provider never takes one from the server's environment.
 
 Finding out which models there are can take seconds, so nobody waits for it. A viewer gets its `hello` at once, and a `choices` message later if the list changed. A provider that has to look uses a `Lookout` (see `common.ts`), and until it has looked, it offers the models it expects.
 

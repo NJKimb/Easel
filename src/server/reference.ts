@@ -5,7 +5,7 @@
 // (without upscaling), and are re-encoded as PNG (when any pixel is translucent) or JPEG
 // q90 (when opaque) so every model backend accepts them reliably.
 
-import { createCanvas, loadImage } from "@napi-rs/canvas";
+import { createCanvas, loadImage, type Image } from "@napi-rs/canvas";
 import { randomBytes } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { request as httpRequest, type IncomingHttpHeaders } from "node:http";
@@ -173,7 +173,7 @@ export function readImageHeaderDimensions(buf: Buffer): { width: number; height:
   if (buf.length >= 10) {
     const sig = buf.toString("ascii", 0, 6);
     if (sig === "GIF87a" || sig === "GIF89a") {
-      return { width: buf.readUInt16LE(6), height: buf.readUInt16LE(8) };
+      return gifDimensions(buf);
     }
   }
 
@@ -196,28 +196,19 @@ export function readImageHeaderDimensions(buf: Buffer): { width: number; height:
 
   // JPEG
   if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    // Anything odd before the size is refused, not passed over: the decoder might read on from
+    // another place, and find another size there.
     let offset = 2;
-    while (offset + 1 < buf.length) {
-      if (buf[offset] !== 0xff) {
-        offset++;
-        continue;
-      }
-      while (offset < buf.length && buf[offset] === 0xff) offset++;
-      if (offset >= buf.length) break;
+    while (offset + 1 < buf.length && buf[offset] === 0xff) {
+      while (offset < buf.length && buf[offset] === 0xff) offset++; // padding
       const marker = buf[offset++];
-      if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
-      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue; // standalone
-      if (offset + 1 >= buf.length) break;
+      // from 0xc0 on they come with a length, but for restarts, a second start, the end and the picture itself
+      if (marker === undefined || marker < 0xc0 || (marker >= 0xd0 && marker <= 0xda)) return null;
+      if (offset + 1 >= buf.length) return null;
       const len = buf.readUInt16BE(offset);
-      if (len < 2 || offset + len > buf.length) break;
-      const isSof =
-        (marker >= 0xc0 && marker <= 0xc3) ||
-        (marker >= 0xc5 && marker <= 0xc7) ||
-        (marker >= 0xc9 && marker <= 0xcb) ||
-        (marker >= 0xcd && marker <= 0xcf);
-      if (isSof && offset + 7 <= buf.length) {
-        return { height: buf.readUInt16BE(offset + 3), width: buf.readUInt16BE(offset + 5) };
-      }
+      if (len < 2 || offset + len > buf.length) return null;
+      const isSof = marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+      if (isSof) return len < 8 ? null : { height: buf.readUInt16BE(offset + 3), width: buf.readUInt16BE(offset + 5) };
       offset += len;
     }
   }
@@ -225,9 +216,63 @@ export function readImageHeaderDimensions(buf: Buffer): { width: number; height:
   return null;
 }
 
+/**
+ * The size a GIF is opened at. A frame may be larger than the screen the file announces, and the
+ * decoder then makes room for it, so what counts is the largest of them all.
+ */
+function gifDimensions(buf: Buffer): { width: number; height: number } | null {
+  let width = buf.readUInt16LE(6);
+  let height = buf.readUInt16LE(8);
+  const table = (flags: number) => (flags & 0x80 ? 3 * 2 ** ((flags & 7) + 1) : 0);
+  let frames = 0;
+  let at = 13 + table(buf[10] ?? 0);
+  while (at < buf.length) {
+    const block = buf[at];
+    if (block === 0x2c && at + 10 <= buf.length) {
+      width = Math.max(width, buf.readUInt16LE(at + 1) + buf.readUInt16LE(at + 5));
+      height = Math.max(height, buf.readUInt16LE(at + 3) + buf.readUInt16LE(at + 7));
+      frames++;
+      at += 10 + table(buf[at + 9]) + 1; // the 1 says how the pixels are packed
+    } else if (block === 0x21) at += 2;
+    else break; // the end, or nothing a GIF should have
+    while (at < buf.length && buf[at] !== 0) at += buf[at] + 1;
+    at++;
+  }
+  return frames ? { width, height } : null;
+}
+
 function sanitizeLabel(label: string): string {
   const clean = label.replace(/[\r\n\t]+/g, " ").trim().slice(0, 120);
   return clean || "reference image";
+}
+
+const NOT_AN_IMAGE = "Could not read that file as an image. Try a PNG, JPEG, WebP, or GIF.";
+
+/** The smallest GIF there is, to put in the place of a picture that is done with. */
+const NOTHING = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+
+/** Let go of a decoded picture now. The garbage collector only sees a small object, and may take its time over 270 MB. */
+function release(img: Image): Promise<void> {
+  return new Promise((resolve) => {
+    img.onload = img.onerror = () => resolve();
+    img.src = NOTHING;
+  });
+}
+
+let decoding: Promise<unknown> = Promise.resolve();
+/** the bytes of the pictures in line */
+let waiting = 0;
+const MAX_WAITING = 100 * 1024 * 1024;
+/** Smaller ones always get in line: among them are Easel's own, from drawings that are carried on with. */
+const SMALL = 1024 * 1024;
+
+/** Open pictures one at a time, whoever they come from: a large one takes some 270 MB while it is open. */
+function oneAtATime<T>(bytes: number, job: () => Promise<T>): Promise<T> {
+  if (bytes > SMALL && waiting + bytes > MAX_WAITING) throw new Error("Many images are being opened right now. Try again in a moment.");
+  waiting += bytes;
+  const done = decoding.then(job).finally(() => void (waiting -= bytes));
+  decoding = done.catch(() => undefined);
+  return done;
 }
 
 /** Decode, proportionally resize (<= MAX_REF_EDGE), and re-encode a reference image buffer. */
@@ -240,29 +285,30 @@ export async function normalizeReferenceImage(
   if (buf.length > MAX_REF_BYTES) {
     throw new Error(`The reference image is too large (max ${Math.round(MAX_REF_BYTES / (1024 * 1024))} MB).`);
   }
+  // Only these four kinds get as far as the decoder. It also knows others, and an SVG among them can
+  // hold drawing work without end, which would hold up everybody.
   const headerDims = readImageHeaderDimensions(buf);
-  if (
-    headerDims &&
-    (headerDims.width < 1 ||
-      headerDims.height < 1 ||
-      headerDims.width > MAX_DIMENSION ||
-      headerDims.height > MAX_DIMENSION ||
-      headerDims.width * headerDims.height > MAX_PIXELS)
-  ) {
-    throw new Error("The reference image has unsupported dimensions.");
-  }
+  if (!headerDims) throw new Error(NOT_AN_IMAGE);
+  if (!isSupportedSize(headerDims.width, headerDims.height)) throw new Error("The reference image has unsupported dimensions.");
+  return oneAtATime(buf.length, async () => {
+    const img = await loadImage(buf).catch(() => {
+      throw new Error(NOT_AN_IMAGE);
+    });
+    try {
+      return await redraw(img, label, sourceUrl);
+    } finally {
+      await release(img);
+    }
+  });
+}
 
-  let img;
-  try {
-    img = await loadImage(buf);
-  } catch {
-    throw new Error("Could not read that file as an image. Try a PNG, JPEG, WebP, or GIF.");
-  }
+const isSupportedSize = (width: number, height: number) => width >= 1 && height >= 1 && width <= MAX_DIMENSION && height <= MAX_DIMENSION && width * height <= MAX_PIXELS;
+
+/** A decoded picture at the size and in the format every backend takes. */
+async function redraw(img: Image, label: string, sourceUrl: string | undefined): Promise<Omit<StoredReference, "id">> {
   const srcW = Math.round(img.width);
   const srcH = Math.round(img.height);
-  if (srcW < 1 || srcH < 1 || srcW > MAX_DIMENSION || srcH > MAX_DIMENSION || srcW * srcH > MAX_PIXELS) {
-    throw new Error("The reference image has unsupported dimensions.");
-  }
+  if (!isSupportedSize(srcW, srcH)) throw new Error("The reference image has unsupported dimensions.");
 
   const scale = Math.min(1, MAX_REF_EDGE / Math.max(srcW, srcH));
   const width = Math.max(1, Math.round(srcW * scale));

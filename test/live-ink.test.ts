@@ -40,6 +40,22 @@ describe("live ink", () => {
     expect(begun).toHaveLength(3);
   });
 
+  it("leaves a new sheet alone when another drawing starts while strokes are taken back", async () => {
+    const { studio, pen, live, env, begun } = setup();
+    studio.setSpeed(1);
+    live.beginMessage();
+    live.blockStart({ type: "tool_use", id: "t2", name: "draw" });
+    live.inputSnapshot({ tool: "ink", strokes: [s1, s2] });
+    const call = runTool("draw", { tool: "ink", color: "red", strokes: [s1, s2] }, env, "t2");
+    await new Promise((r) => setTimeout(r, 30));
+    studio.reset(studio.spec);
+    studio.setSpeed(0);
+    begun.length = 0;
+    expect((await call).isError).toBe(true);
+    await pen.idle();
+    expect([studio.marks.length, begun.length]).toEqual([0, 0]);
+  });
+
   it("takes strokes back when the finished call differs", async () => {
     const { studio, pen, live, env } = setup();
     live.beginMessage();

@@ -1,4 +1,4 @@
-// The tools, defined once and served to both the built-in Claude runner and MCP clients.
+// The tools, defined once and served to both the runner and MCP clients.
 
 import type { z } from "zod";
 import { BRUSH_PRESETS, inkColor } from "../shared/brushes.js";
@@ -65,11 +65,15 @@ export interface ToolEnv {
   mode: Mode;
   imageFormat: ImageFormat;
   glimpses: boolean;
+  /** how long a call of an MCP client waits while the person has paused the drawing (default a minute) */
+  pauseLimitMs?: number;
   claimLiveInk?: (callId: string) => LiveInkClaim | null;
   /** how many of a draw call's strokes live ink has already put among the marks */
   liveMarks?: (callId: string) => number;
   /** review the drawing once before it is signed */
   critique?: boolean;
+  /** why a call may not go ahead, asked when its turn has come: calls that came in together wait for each other */
+  refuse?: (tool: string) => string | null;
   /** a reviewer with fresh eyes; returns its notes, or null if none is available */
   critic?: (req: CritiqueRequest) => Promise<string | null>;
 }
@@ -89,7 +93,7 @@ interface ToolDef {
   title: string;
   description: string;
   schema: z.ZodObject;
-  /** it changes the paper (in MCP mode, using it after finish starts a fresh sheet) */
+  /** it changes the paper */
   marking?: true;
   /** marks it adds to the canvas count against the budget */
   marks?: (input: any) => number;
@@ -137,7 +141,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     run: async (input: z.infer<typeof lookSchema>, env) => {
       const st = env.studio;
       st.setStatus({ state: "looking" });
-      const v = await look(st, input, env.imageFormat);
+      const v = await onThisSheet(st, look(st, input, env.imageFormat));
       const only = input.layers ? ` Showing only: ${input.layers.join(", ")}.` : "";
       st.addFeed("look", `Stepped back to look at the whole canvas${lookedHow(input)}.${only}`, dataUrl(v.image));
       const where = v.mirrored ? `at 1:1. ${describeFrame(v)}` : "at 1:1: image pixels are canvas pixels.";
@@ -160,7 +164,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     run: async (input: z.infer<typeof lookCloserSchema>, env) => {
       const st = env.studio;
       st.setStatus({ state: "looking" });
-      const v = await closer(st, { x: input.x, y: input.y, w: input.width, h: input.height }, env.imageFormat, input);
+      const v = await onThisSheet(st, closer(st, { x: input.x, y: input.y, w: input.width, h: input.height }, env.imageFormat, input));
       st.addFeed("look", `Leaned in on ${describeRegion(v)}${lookedHow(input)}.`, dataUrl(v.image));
       return {
         content: [text(`Region ${describeRegion(v)}${lookedHow(input)}. ${describeFrame(v)}${v.tones ? `\nTones: ${v.tones}` : ""}`), image(v.image)],
@@ -181,8 +185,8 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
         st.addFeed("look", "Looked at the reference.", dataUrl(st.reference));
         return { content: [text(`Reference image (${st.reference.width}×${st.reference.height} px), as it was given to you. Its pixels are not canvas coordinates.`), image(st.reference)] };
       }
-      const ref = (await referenceSheet(st, input.fit))!;
-      const v = await viewReference(ref, rectOf(input.region), env.imageFormat, input);
+      const ref = (await onThisSheet(st, referenceSheet(st, input.fit)))!;
+      const v = await onThisSheet(st, viewReference(ref, rectOf(input.region), env.imageFormat, input));
       st.addFeed("look", `Studied the reference${input.region ? `, ${describeRegion(v)}` : ""}${lookedHow(input)}.`, dataUrl(v.image));
       return {
         content: [
@@ -238,7 +242,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
       const y = clamp(Math.round(input.y), 0, st.height - 1);
       const own = named(st.sampleColor(x, y));
       if (input.from !== "reference") return { content: [text(`Color at (${x}, ${y}) is ${own}.`)] };
-      const ref = await referenceSheet(st);
+      const ref = await onThisSheet(st, referenceSheet(st));
       if (!ref) return { content: [text(`${NO_REFERENCE} Your canvas at (${x}, ${y}) is ${own}.`)] };
       const hex = referenceColor(ref, x, y);
       if (!hex) return { content: [text(`(${x}, ${y}) is outside the reference picture. ${describeFit(ref)}`)] };
@@ -313,6 +317,14 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
 
 export const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
+/** Wait for something about the sheet that is up now. Throws if there is another one by then: it is no news to that. */
+async function onThisSheet<T>(st: Studio, job: Promise<T>): Promise<T> {
+  const { epoch } = st;
+  const result = await job;
+  if (st.epoch !== epoch) throw new StoppedError();
+  return result;
+}
+
 /** Validate and run one tool call, serialized with every other call, and add the footer. */
 export async function runTool(name: string, rawInput: unknown, env: ToolEnv, callId?: string): Promise<ToolResult> {
   const def = TOOL_BY_NAME.get(name);
@@ -328,15 +340,17 @@ export async function runTool(name: string, rawInput: unknown, env: ToolEnv, cal
   const { epoch } = st;
   const run = st.exclusive(async () => {
     try {
-      const ok = await st.waitWhilePaused(env.mode === "mcp" ? 60_000 : Infinity);
+      const ok = await st.waitWhilePaused(env.mode === "mcp" ? (env.pauseLimitMs ?? 60_000) : Infinity);
       if (!ok) {
         return withFooter({ content: [text("The person watching has paused you. Wait a little, then call look to continue.")] }, env);
       }
+      const no = env.refuse?.(name);
+      if (no) return withFooter(fail(no), env);
       const want = (def.marks?.(parsed.data) ?? 0) - ((callId && env.liveMarks?.(callId)) || 0);
       if (want > 0 && st.marks.length + want > st.limits.maxMarks) {
         return withFooter(fail(`That would pass the limit of ${st.limits.maxMarks} marks for this session. Wrap up and call finish.`), env);
       }
-      const result = await def.run(parsed.data, env, callId);
+      const result = await onThisSheet(st, def.run(parsed.data, env, callId));
       if (result.isError) {
         const first = result.content.find((c) => c.type === "text");
         reportRejected(env, name, first?.type === "text" ? first.text : "rejected", rawInput);
@@ -401,7 +415,7 @@ async function runDraw(input: DrawInput, env: ToolEnv, callId?: string): Promise
       mask = claim.mask;
     } else {
       // the call ended up different from what streamed in: take those strokes back
-      await Promise.allSettled(claim.queued.map((q) => q.done));
+      await onThisSheet(st, Promise.allSettled(claim.queued.map((q) => q.done)));
       st.removeMarks(new Set(claim.queued.map((q) => q.id)));
     }
   }
@@ -414,8 +428,8 @@ async function runDraw(input: DrawInput, env: ToolEnv, callId?: string): Promise
     const p = planGesture(input.strokes[i], i, st.width, st.height, seed, style);
     if (!p.ok) {
       if (!reused.length) return fail(p.error);
-      await Promise.allSettled(reused.map((q) => q.done));
-      const live = await mask;
+      await onThisSheet(st, Promise.allSettled(reused.map((q) => q.done)));
+      const live = mask && (await onThisSheet(st, mask));
       if (live && !live.ok) return fail(describeProblem(live.problem)); // so those never landed either
       return fail(`Strokes 1–${reused.length} were drawn as you wrote them, but the rest were not: ${p.error}`);
     }
@@ -423,7 +437,7 @@ async function runDraw(input: DrawInput, env: ToolEnv, callId?: string): Promise
   }
 
   if (input.inside) mask ??= env.pen.cutMask(pairs(input.inside), style.layer);
-  const cut = await mask;
+  const cut = mask && (await onThisSheet(st, mask));
   if (cut && !cut.ok) return fail(describeProblem(cut.problem));
 
   st.setStatus({ state: "drawing" });
@@ -552,7 +566,7 @@ async function runPreview(input: DrawInput, env: ToolEnv): Promise<ToolResult> {
   if (cut && !cut.ok) return fail(describeProblem(cut.problem));
   if (cut) for (const s of strokes) s.style.stencil = cut.id;
   st.setStatus({ state: "looking" });
-  const v = await preview(st, strokes, env.imageFormat);
+  const v = await onThisSheet(st, preview(st, strokes, env.imageFormat));
   const n = strokes.length;
   const what = `${n} stroke${n > 1 ? "s" : ""}`;
   if (!v) return { content: [text(`Preview: none of those ${what} would land on the paper.`)] };
@@ -589,17 +603,17 @@ async function runCompare(input: z.infer<typeof compareSchema>, env: ToolEnv): P
   const st = env.studio;
   if (!st.reference) return { content: [text(`${NO_REFERENCE} There is nothing to compare with: judge your work with look and measure.`)] };
   await env.pen.idle();
-  const ref = (await referenceSheet(st, input.fit))!;
+  const ref = (await onThisSheet(st, referenceSheet(st, input.fit)))!;
   st.setStatus({ state: "looking" });
   const want = rectOf(input.region);
   const how = lookedHow(input);
   let v: RegionView;
   let intro: string;
   if (input.overlay) {
-    v = await overlayContours(st, ref, want, env.imageFormat, input);
+    v = await onThisSheet(st, overlayContours(st, ref, want, env.imageFormat, input));
     intro = `Your canvas, ${describeRegion(v)}${how}, with the reference's main contours over it in magenta (only in this image, not on the paper). Where your edge and the magenta line part, that is how far off it is. ${describeFrame(v)}`;
   } else {
-    const pair = await sideBySide(st, ref, want, env.imageFormat, input);
+    const pair = await onThisSheet(st, sideBySide(st, ref, want, env.imageFormat, input));
     v = pair;
     intro = `${pair.layout === "beside" ? "The reference on the left, your canvas on the right" : "The reference on top, your canvas below it"}, both ${describeRegion(v)}${how}. The rulers on both are the same true canvas coordinates${v.mirrored ? ", with x running from right to left" : ""}.`;
   }

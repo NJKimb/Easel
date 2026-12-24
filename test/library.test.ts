@@ -19,10 +19,10 @@ describe("what a recording is called", () => {
   });
 
   it("takes the service out of a model's id", () => {
-    expect(modelName(made({ model: "ollama:qwen3-vl:8b" }))).toEqual({ name: "qwen3-vl:8b", via: "Ollama" });
-    expect(modelName(made({ model: "claude-code:opus" }))).toEqual({ name: "opus", via: "Claude Code" });
+    expect(modelName(made({ model: "codex:gpt-5.4" }))).toEqual({ name: "gpt-5.4", via: "OpenAI API" });
+    expect(modelName(made({ model: "gemini:gemini-4-neon" }))).toEqual({ name: "gemini-4-neon", via: "Gemini API" });
     expect(modelName(made({ model: "claude-opus-5" }))).toEqual({ name: "claude-opus-5", via: null });
-    expect(modelName(made({ model: "qwen3-vl:8b" }))).toEqual({ name: "qwen3-vl:8b", via: null });
+    expect(modelName(made({ model: "some:model" }))).toEqual({ name: "some:model", via: null });
     expect(modelName(made({ mode: "mcp" })).name).toBe("MCP client");
   });
 
@@ -57,7 +57,7 @@ describe("the figures", () => {
 
 describe("finding recordings", () => {
   const kim = made({ prompt: "Kim Kitsuragi", model: "claude-opus-5", marks: 40 });
-  const cafe = made({ prompt: "a café at night", model: "ollama:qwen3-vl:8b", marks: 300 });
+  const cafe = made({ prompt: "a café at night", model: "gemini:gemini-4-neon", marks: 300 });
   const blank = made({ prompt: "kim, again", model: "claude-opus-5", marks: 0 });
   const mcp = made({ mode: "mcp", title: "Harbour", statement: "Boats at rest", marks: 120 });
   const all = [kim, cafe, blank, mcp];
@@ -70,7 +70,7 @@ describe("finding recordings", () => {
 
   it("matches every word, in any order and without accents", () => {
     expect(ids({ query: "NIGHT cafe" })).toEqual([cafe.id]);
-    expect(ids({ query: "ollama" })).toEqual([cafe.id]);
+    expect(ids({ query: "gemini api" })).toEqual([cafe.id]);
     expect(ids({ query: "boats" })).toEqual([mcp.id]);
     expect(ids({ query: "kim night" })).toEqual([]);
   });
@@ -80,7 +80,7 @@ describe("finding recordings", () => {
     expect(ids({ sort: "marks" })).toEqual([cafe.id, mcp.id, kim.id]);
     expect(ids({ sort: "oldest" })).toEqual([kim.id, cafe.id, mcp.id]);
     expect(all[0]).toBe(kim);
-    expect(models(all)).toEqual([{ id: "claude-opus-5", count: 2 }, { id: "ollama:qwen3-vl:8b", count: 1 }]);
+    expect(models(all)).toEqual([{ id: "claude-opus-5", count: 2 }, { id: "gemini:gemini-4-neon", count: 1 }]);
   });
 
   it("finds others with the same prompt, however it was typed", () => {

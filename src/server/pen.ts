@@ -146,7 +146,7 @@ export class PenDriver {
     let virtual = 0;
     let last = performance.now();
     while (virtual < duration) {
-      if (st.speed === 0 && !st.paused) {
+      if (st.hurry || (st.speed === 0 && !st.paused)) {
         await new Promise((r) => setImmediate(r));
         st.checkCurrent(epoch);
         virtual = duration;

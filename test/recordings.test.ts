@@ -1,6 +1,6 @@
 // Recordings: what is kept, playing one back on the server, and carrying on with one.
 import { createCanvas, type Canvas } from "@napi-rs/canvas";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -292,7 +292,7 @@ describe("what a recording keeps", () => {
     }
   });
 
-  it("never shares a folder with another Easel that starts the same thing in the same second", () => {
+  it("never gives two recorders the same folder for the same thing in the same second", () => {
     const { recorder, studio, dir } = easel();
     const other = new Recorder(studio, dir);
     const ids = [recorder, other, recorder, other].map((r) => r.freshId("same"));
@@ -304,6 +304,102 @@ describe("what a recording keeps", () => {
     const ids = ["same", "same", "same"].map((p) => (begin(p), recorder.current!.id));
     expect(new Set(ids).size).toBe(3);
     expect(Recorder.newId("  Ça va? A very long prompt that goes on and on, far past the limit")).toMatch(/^\d{8}-\d{6}-[a-z0-9]+(-[a-z0-9]+)*$/);
+  });
+});
+
+describe("a limit on what the recordings take up", () => {
+  const MB = 1024 * 1024;
+  const size = (dir: string): number => readdirSync(dir, { withFileTypes: true }).reduce((n, e) => n + (e.isDirectory() ? size(join(dir, e.name)) : statSync(join(dir, e.name)).size), 0);
+
+  it("knows what they take, also of one that doesn't say", async () => {
+    const { dir, recorder, tool, begin } = easel();
+    begin("first");
+    await tool("draw", line(60));
+    await tool("look");
+    const first = recorder.current!.id;
+    recorder.end();
+    begin("second");
+    await tool("draw", line(90));
+    expect(recorder.storedBytes() / size(join(dir, first))).toBeCloseTo(1, 1);
+    recorder.end();
+    const said = recorder.storedBytes();
+    expect(said / size(dir)).toBeCloseTo(1, 1);
+    // one from before Easel wrote it down
+    const file = join(dir, first, "session.json");
+    const { bytes, ...old } = JSON.parse(readFileSync(file, "utf8"));
+    expect(bytes).toBeGreaterThan(0);
+    writeFileSync(file, JSON.stringify(old));
+    expect(new Archive(dir).storedBytes() / said).toBeCloseTo(1, 1);
+    rmSync(join(dir, first), { recursive: true });
+    expect(new Archive(dir).storedBytes()).toBeLessThan(said);
+  });
+
+  it("says so again when a drawing that got room reaches it once more", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easel-rec-"));
+    temps.push(dir);
+    const studio = new Studio(sheet, "runner", { maxMarks: 500, maxTurns: 50 });
+    const full = vi.fn();
+    const recorder = new Recorder(studio, dir, { maxBytes: 4 * MB }, { full });
+    const draw = async (label: string, mb: number) => {
+      if (label) recorder.begin({ id: recorder.freshId(label), mode: "runner", prompt: label, model: null, effort: null, canvas: studio.spec });
+      for (let i = 0; i < mb; i++) studio.addFeed("note", "x".repeat(MB));
+      await new Promise((r) => setImmediate(r));
+      return recorder.current!.id;
+    };
+    const old = await draw("old", 2);
+    await draw("new", 2);
+    expect(full).toHaveBeenCalledTimes(1);
+    expect(await recorder.discard(old)).toEqual({ ok: true });
+    expect(recorder.isFull()).toBe(false); // Resume asks this
+    await draw("", 1);
+    expect(full).toHaveBeenCalledTimes(1);
+    await draw("", 1);
+    expect(full).toHaveBeenCalledTimes(2);
+    recorder.end();
+  });
+
+  it("measures one whose last save failed", async () => {
+    const { dir, recorder, tool, begin } = easel();
+    begin("first");
+    await tool("draw", line(60));
+    const { id } = recorder.current!;
+    // a folder in the way of the new session.json
+    mkdirSync(join(dir, id, "session.json.tmp"));
+    const complaint = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    recorder.end();
+    expect(complaint).toHaveBeenCalled();
+    complaint.mockRestore();
+    expect(recorder.storedBytes() / size(join(dir, id))).toBeCloseTo(1, 1);
+    expect(await recorder.discard(id)).toEqual({ ok: true });
+  });
+
+  it("says once that they have reached it, and soon writes nothing more", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "easel-rec-"));
+    temps.push(dir);
+    const studio = new Studio(sheet, "mcp", { maxMarks: 500, maxTurns: 50 });
+    const full = vi.fn();
+    const recorder = new Recorder(studio, dir, { maxBytes: 2 * MB }, { full });
+    const begin = () => recorder.begin({ id: recorder.freshId("big"), mode: "mcp", prompt: "big", model: null, effort: null, canvas: studio.spec });
+    const write = async () => {
+      studio.addFeed("note", "x".repeat(MB));
+      await new Promise((r) => setImmediate(r));
+    };
+    begin();
+    await write();
+    expect([recorder.isFull(), full.mock.calls.length]).toEqual([false, 0]);
+    for (let i = 0; i < 12; i++) await write();
+    expect([recorder.isFull(), full.mock.calls.length]).toEqual([true, 1]);
+    const first = recorder.current!.id;
+    recorder.end();
+    expect(size(dir)).toBeLessThan(8 * MB);
+    expect(recorder.isFull()).toBe(true);
+
+    // what is deleted makes room again
+    begin();
+    await recorder.discard(first);
+    await write();
+    expect([recorder.isFull(), full.mock.calls.length]).toEqual([false, 1]);
+    recorder.end();
   });
 });
 
@@ -345,16 +441,14 @@ describe("the archive", () => {
     expect(a.find("..")).toBeNull();
   });
 
-  it("leaves a drawing alone that another Easel is still working on", async () => {
-    const { dir, archive: a } = archive({ theirs: meta("theirs", "2026-01-01T00:00:00.000Z"), crashed: meta("crashed", "2026-01-02T00:00:00.000Z") });
-    writeFileSync(join(dir, "theirs", IN_PROGRESS), String(process.ppid)); // a process that is running, and isn't this one
-    writeFileSync(join(dir, "crashed", IN_PROGRESS), "4194301"); // none can have this number on Windows, where they are multiples of four
-    expect(await a.discard("theirs")).toMatchObject({ ok: false, reason: "current" });
-    expect(await a.discard("crashed")).toMatchObject({ ok: true });
-    expect(a.list().map((m) => m.id)).toEqual(["theirs"]);
+  it("erases a drawing that was cut short when the site went down", async () => {
+    const { dir, archive: a } = archive({ crashed: meta("crashed", "2026-01-02T00:00:00.000Z") });
+    writeFileSync(join(dir, "crashed", IN_PROGRESS), String(process.ppid)); // from before the marker was empty: a number another program has by now
+    expect(await a.discard("crashed")).toEqual({ ok: true });
+    expect(a.list()).toEqual([]);
   });
 
-  it("moves a recording to the trash, but not the one on the easel", async () => {
+  it("erases a recording, but not the one on the easel", async () => {
     const { recorder, begin, dir } = easel();
     begin("one");
     const first = recorder.current!.id;
@@ -362,7 +456,7 @@ describe("the archive", () => {
     expect(await recorder.discard(recorder.current!.id)).toMatchObject({ ok: false, reason: "current" });
     for (const id of ["..", ".trash", `${first}.`, first.toUpperCase(), "nope"]) expect(await recorder.discard(id), id).toMatchObject({ ok: false, reason: "missing" });
     expect(await recorder.discard(first)).toEqual({ ok: true });
-    expect(existsSync(join(dir, ".trash", first, "session.json"))).toBe(true);
+    expect([existsSync(join(dir, first)), readdirSync(join(dir, ".trash"))]).toEqual([false, []]);
     expect(recorder.list().map((m) => m.prompt)).toEqual(["two"]);
   });
 });

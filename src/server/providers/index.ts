@@ -1,49 +1,28 @@
 // Every model backend the runner can drive. To add one, implement Provider (see common.ts)
-// and list it here; the runner, the CLI and the viewer's start form pick it up from this list.
+// and list it here; the runner and the viewer's start form pick it up from this list. A
+// service that users link a key for also needs an entry in site/links.ts.
 
 import type { RunnerChoices } from "../../shared/protocol.js";
 import { ClaudeProvider } from "./claude.js";
-import { ClaudeCodeProvider } from "./claude-code.js";
-import { CodexCliProvider } from "./codex-cli.js";
 import { CodexProvider } from "./codex.js";
-import { pickEffort, type Provider } from "./common.js";
+import { pickEffort, type KeySource, type Provider } from "./common.js";
 import { GeminiProvider } from "./gemini.js";
-import { AntigravityProvider, GeminiCliProvider } from "./google-cli.js";
-import { OllamaProvider, type OllamaOptions } from "./ollama.js";
 
-export { CLAUDE_EFFORTS, CLAUDE_MODELS } from "./claude.js";
-export { CLAUDE_CODE_EFFORTS, CLAUDE_CODE_PREFIX } from "./claude-code.js";
-export { CODEX_CLI_EFFORTS, CODEX_CLI_PREFIX } from "./codex-cli.js";
-export { CODEX_EFFORTS, CODEX_PREFIX } from "./codex.js";
-export type { AgentSession, Provider, ProviderSession, ToolEndpoint, TurnSession } from "./common.js";
-export { GEMINI_EFFORTS, GEMINI_PREFIX } from "./gemini.js";
-export { ANTIGRAVITY_EFFORTS, ANTIGRAVITY_PREFIX, GEMINI_CLI_EFFORTS, GEMINI_CLI_PREFIX } from "./google-cli.js";
-export { ollamaUrl } from "./ollama-api.js";
-export { OLLAMA_EFFORTS, OLLAMA_PREFIX } from "./ollama.js";
+export type { KeySource, Provider, TurnSession } from "./common.js";
 
 export const DEFAULT_MODEL = "claude-opus-5-6";
 export const DEFAULT_EFFORT = "high";
 
-export interface ProviderOptions {
-  ollama: OllamaOptions;
-}
+/** The services a user links with an API key of their own. */
+export const LINKABLE = ["claude", "codex", "gemini"] as const;
+export type Linkable = (typeof LINKABLE)[number];
+
+/** A user's backends, each with the user's own key, in the order the start form lists them. Nothing of the server's. */
+export const linkedProviders = (keyFor: (service: Linkable) => KeySource): Providers =>
+  new Providers([new ClaudeProvider(keyFor("claude")), new CodexProvider(keyFor("codex")), new GeminiProvider(keyFor("gemini"))]);
 
 export class Providers {
-  readonly list: readonly Provider[];
-
-  constructor(opts: ProviderOptions) {
-    // in the order the start form lists them
-    this.list = [
-      new ClaudeProvider(),
-      new ClaudeCodeProvider(),
-      new CodexCliProvider(),
-      new CodexProvider(),
-      new AntigravityProvider(),
-      new GeminiCliProvider(),
-      new GeminiProvider(),
-      new OllamaProvider(opts.ollama),
-    ];
-  }
+  constructor(readonly list: readonly Provider[]) {}
 
   /** The provider that serves a model id, if any does. */
   for(model: string | undefined): Provider | undefined {
