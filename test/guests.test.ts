@@ -1,6 +1,6 @@
 // Drawing on a hosted Easel with a tool of one's own, over MCP with a connection token.
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -129,6 +129,10 @@ describe("a user's own tool", () => {
     const claude = await tool(ann.token);
     const next = await newToken(ann.cookie);
     await expect(use(claude, "look")).rejects.toThrow();
+    // the old connection is gone, also for whoever has the new token
+    const id = (claude.transport as StreamableHTTPClientTransport).sessionId!;
+    const headers = { authorization: `Bearer ${next}`, "mcp-session-id": id, "content-type": "application/json", accept: "application/json, text/event-stream" };
+    expect((await fetch(`${origin}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" }) })).status).toBe(404);
     await tool(next);
     expect((await call("/api/account/tools", "DELETE", ann.cookie)).status).toBe(200);
     await expect(tool(next)).rejects.toThrow();
@@ -160,6 +164,44 @@ describe("a user's own tool", () => {
     expect(await use(codex, "start_drawing", { request: "a dot" })).toMatchObject({ isError: false });
     expect(await use(claude, "draw", LINE)).toMatchObject({ isError: true, text: expect.stringContaining("another one was started") });
     expect(await use(codex, "draw", LINE)).toMatchObject({ isError: false });
+  });
+
+  it("puts the pen down when its token is taken back", async () => {
+    for (const [name, end] of [
+      ["ann", (p: Person) => call("/api/account/tools", "DELETE", p.cookie)],
+      ["bob", (p: Person) => call("/api/account/password", "POST", p.cookie, { current: "a long password", next: "a longer password" })],
+      ["cy", (p: Person) => call("/api/account/delete", "POST", p.cookie, { password: "a long password" })],
+    ] as const) {
+      const someone = await person(name);
+      const claude = await tool(someone.token);
+      const viewer = await watch(someone.cookie);
+      await use(claude, "start_drawing", { request: "a line" });
+      const drawing = use(claude, "draw", { tool: "ink", strokes: Array.from({ length: 16 }, () => ({ points: [[10, 10], [1000, 700], [10, 700], [1000, 10]] })) }).catch(() => undefined);
+      await vi.waitFor(() => expect(viewer.heard.some((m) => m.type === "stroke_begin")).toBe(true));
+      expect((await end(someone)).status, name).toBe(200);
+      // the other two viewers were signed out along with the tool
+      if (name === "ann") await vi.waitFor(() => expect(viewer.heard.some((m) => m.type === "stroke_cancel")).toBe(true));
+      const strokes = () => viewer.heard.filter((m) => m.type === "stroke_end").length;
+      const then = strokes();
+      await new Promise((r) => setTimeout(r, 300));
+      expect(strokes(), name).toBe(then);
+      await claude.close();
+      await drawing;
+    }
+    expect(readdirSync(join(dir, "data", "users"))).toHaveLength(2); // nothing of cy
+  });
+
+  it("starts anew after a goodbye, but doesn't touch what was signed", async () => {
+    const ann = await person("ann");
+    const first = await tool(ann.token);
+    await use(first, "start_drawing", { request: "a line" });
+    await (first.transport as StreamableHTTPClientTransport).terminateSession();
+    const second = await tool(ann.token);
+    expect(await use(second, "start_drawing", { request: "a dot" })).toMatchObject({ isError: false });
+    await use(second, "draw", LINE);
+    for (let i = 0; i < 2; i++) await use(second, "finish", { title: "Dot" });
+    await (second.transport as StreamableHTTPClientTransport).terminateSession();
+    expect(await use(await tool(ann.token), "draw", LINE)).toMatchObject({ isError: true, text: expect.stringContaining("start_drawing first") });
   });
 
   it("goes on with its drawing over a new connection", async () => {
@@ -218,6 +260,7 @@ describe("small print", () => {
   it("finishes a long stroke at once when told to hurry", async () => {
     const studio = new Studio({ width: 200, height: 200, paper: "#ffffff" }, "mcp", { maxMarks: 10, maxTurns: 10 });
     const { done } = new PenDriver(studio).stroke({ brush: "ink", color: "#000000", size: 4, opacity: 1, layer: "lines" } as never, toSamples(60_000));
+    setTimeout(() => studio.pause(), 20); // a pause doesn't keep the client waiting either
     setTimeout(() => (studio.hurry = true), 50);
     const began = performance.now();
     await done;

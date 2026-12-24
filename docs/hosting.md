@@ -1,6 +1,6 @@
 # Hosting Easel
 
-`easel site` runs Easel as a website. People sign up, link API keys of their own, and draw in the browser. No command-line tools are involved, and no user sees another's drawings.
+`easel site` runs Easel as a website. People sign up, link API keys of their own, and draw in the browser. No command-line tools run on the server, and no user sees another's drawings.
 
 ## What users can link
 
@@ -23,7 +23,7 @@ Users can also draw on the plan they already have. Their tool runs on their own 
 
 | Tool | Set up with |
 |---|---|
-| Claude Code | `claude mcp add --transport http --scope user easel https://easel.example.com/mcp --header "Authorization: Bearer <token>"` |
+| Claude Code | `claude mcp add --transport http --scope user easel "https://easel.example.com/mcp" --header "Authorization: Bearer <token>"` |
 | Codex | in `~/.codex/config.toml`, a `[mcp_servers.easel]` table with `url`, `http_headers` and `tool_timeout_sec` |
 | Antigravity CLI | `agy mcp add --type http -H "Authorization: Bearer <token>" easel https://easel.example.com/mcp` |
 
@@ -33,7 +33,8 @@ Then they ask the tool for a drawing, such as "draw a fox in the snow with Easel
 - `agy` asks before it uses a site's tools for the first time. When it runs without a person to ask (`agy -p`), allow them beforehand with the rule `mcp(easel/*)` in its settings.
 - One drawing is on a user's easel at a time. **Stop**, **Pause** and messages on the site reach the tool at its next step.
 - A user has one token. A new one replaces it, and changing the password removes it. The token only lets a tool draw on that user's easel: it can't sign in, or read keys or earlier drawings.
-- Tools give up on a call that takes long, so after 35 seconds the pen finishes its strokes at once.
+- Tools give up on a call that takes long, so after 35 seconds the pen finishes its strokes at once, also when the drawing was paused in the middle of them. The pause then holds from the next step.
+- A drawing by a tool may take 500 calls.
 
 ## Try it on your own computer
 
@@ -100,7 +101,7 @@ All the options are in `easel --help`. By default at most 8 drawings are in the 
 
 - Linked keys are encrypted with AES-256-GCM, each tied to its user and service. They are opened only to call that service, never sent back to a browser, and never written to a recording.
 - A user's drawings use that user's keys only, never one from the server's environment.
-- Passwords are stored as scrypt hashes, and sign-ins as hashes of their tokens. A sign-in lasts 30 days, or until the user signs out or changes the password.
-- Changes are only accepted from the site's own pages, and repeated wrong passwords are held off.
+- Passwords are stored as scrypt hashes, and sign-ins and connection tokens as hashes. A sign-in lasts 30 days, or until the user signs out or changes the password.
+- In a browser, changes are only accepted from the site's own pages. A user's own tools need the connection token, and repeated wrong passwords are held off.
 
 Whoever runs the server can still read its memory and its secret, so users have to trust you with their keys. Suggest that they make a key just for Easel, with a spending limit.

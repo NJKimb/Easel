@@ -95,7 +95,10 @@ let overheard: Status | null = null;
 /** A live event that comes in during a replay: there is nothing to show, but the person may be waiting for it. */
 function overhear(msg: ServerMsg): void {
   if (msg.type === "start_reply") startForm.startReplied(msg);
-  else if (msg.type === "finished") tellFinished(msg);
+  else if (msg.type === "hello") {
+    mode = msg.mode; // who draws now, which decides what is news
+    overheard = msg.status;
+  } else if (msg.type === "finished") tellFinished(msg);
   else if (msg.type === "status") {
     const before = overheard ?? status;
     overheard = msg.status;

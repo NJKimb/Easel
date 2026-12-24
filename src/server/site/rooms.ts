@@ -27,8 +27,9 @@ const MAX_TURNS = 160;
 const AT_WORK: readonly ActivityState[] = ["thinking", "drawing", "looking"];
 /** How long an empty room is kept, so a user who comes back finds the easel as they left it. */
 const KEEP_MS = 30 * 60_000;
-/** With more rooms open than this, empty ones are cleared at once: each holds some 20 MB of paper. */
+/** With this many rooms open, empty ones are cleared sooner: each holds some 20 MB of paper. */
 const PLENTY_OF_ROOMS = 40;
+const KEEP_LESS_MS = 5 * 60_000;
 /** What a viewer may send in a minute. Every message is written to the recording. */
 const PER_MINUTE = { nudge: 20, other: 120 };
 /** How long to give a halted model to let go. */
@@ -71,7 +72,7 @@ export class Rooms {
   for(user: User): Room {
     let known = this.open.get(user.id);
     if (!known) {
-      if (this.open.size >= PLENTY_OF_ROOMS) this.tidy(Date.now(), 0);
+      if (this.open.size >= PLENTY_OF_ROOMS) this.tidy(Date.now(), KEEP_LESS_MS);
       this.open.set(user.id, (known = { room: this.furnish(user), lastSeen: 0 }));
     }
     known.lastSeen = Date.now();
@@ -89,6 +90,11 @@ export class Rooms {
       if (known.room.desk.viewers() || known.room.atWork()) known.lastSeen = now;
       else if (now - known.lastSeen > keepMs) void this.clear(id);
     }
+  }
+
+  /** Send away the tools whose token has been replaced or taken back without this server hearing of it. */
+  checkGuests(): void {
+    for (const [id, { room }] of this.open) if (room.guests.outdated(this.accounts.toolTokenSince(id))) void room.guests.disconnect();
   }
 
   async clear(userId: string): Promise<void> {
@@ -135,7 +141,7 @@ export class Rooms {
     const runnerAtWork = () => !guests.onEasel() && AT_WORK.includes(studio.activity);
     /** a drawing that is being carried on with is rebuilt first, and has its place already */
     let starting = 0;
-    const atWork = () => starting > 0 || (!studio.paused && (runnerAtWork() || guests.atWork()));
+    const atWork = () => starting > 0 || (!studio.paused && (runnerAtWork() || guests.busy()));
     const limiter = new Limiter(60_000);
     /** Why the user can't have another drawing now, whoever is to draw it. */
     const noMore = (): string | null =>
@@ -148,7 +154,7 @@ export class Rooms {
       recorder,
       sheet: SHEET,
       publicUrl: opts.publicUrl,
-      refusal: () => (runnerAtWork() ? "The site is drawing for this person right now. Let it finish, or ask them to press Stop there." : noMore()),
+      refusal: () => (runnerAtWork() || starting ? "The site is drawing for this person right now. Let it finish, or ask them to press Stop there." : noMore()),
       makeRoom: async () => {
         runner.halt();
         await runner.settled();
@@ -161,6 +167,7 @@ export class Rooms {
     const refusal = (msg: Extract<ClientMsg, { type: "start" }>): string | null => {
       const { model } = runner.resolve(msg.model, msg.effort);
       const info = providers.for(model)!.info();
+      if (guests.isStarting()) return "One of your own tools is starting a drawing right now.";
       if (info.setupHint) return `There is no API key linked for ${info.label}. Open Account to link one, or pick another model.`;
       return noMore();
     };

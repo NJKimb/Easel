@@ -91,6 +91,7 @@ let mcpUrl = "";
 
 function showTools(info: AccountInfo): void {
   mcpUrl = info.mcpUrl;
+  $("tools-message").classList.add("hidden");
   const on = info.toolsSince !== null;
   $("tools-state").textContent = on ? "Token made" : "Not set up";
   if (on) $("tools-state").textContent += ` on ${new Date(info.toolsSince!).toLocaleDateString()}`;
@@ -101,11 +102,14 @@ function showTools(info: AccountInfo): void {
 /** What to type for each tool. The token has only letters, digits, - and _, so it needs no quoting. */
 export function toolCommands(url: string, token: string): { tool: string; how: string; text: string }[] {
   return [
-    { tool: "Claude Code", how: "In a terminal:", text: `claude mcp add --transport http --scope user easel ${url} --header "Authorization: Bearer ${token}"` },
-    { tool: "Codex", how: "Add to ~/.codex/config.toml:", text: `[mcp_servers.easel]\nurl = "${url}"\nhttp_headers = { "Authorization" = "Bearer ${token}" }\ntool_timeout_sec = 300` },
-    { tool: "Antigravity CLI (agy)", how: "In a terminal:", text: `agy mcp add --type http -H "Authorization: Bearer ${token}" easel ${url}` },
+    { tool: "Claude Code", how: "In a terminal (if easel is there already, first run: claude mcp remove --scope user easel):", text: `claude mcp add --transport http --scope user easel "${url}" --header "Authorization: Bearer ${token}"` },
+    { tool: "Codex", how: "Add to ~/.codex/config.toml, in place of an [mcp_servers.easel] that is there already:", text: `[mcp_servers.easel]\nurl = "${url}"\nhttp_headers = { "Authorization" = "Bearer ${token}" }\ntool_timeout_sec = 300` },
+    { tool: "Antigravity CLI (agy)", how: "In a terminal:", text: `agy mcp add --type http -H "Authorization: Bearer ${token}" easel "${url}"` },
   ];
 }
+
+/** What was asked for is done by now, so if this fails there is nothing to complain about. */
+const refreshTools = () => load().then(showTools, () => undefined);
 
 function setupSteps(token: string): HTMLElement[] {
   return toolCommands(mcpUrl, token).map(({ tool, how, text }) => {
@@ -115,10 +119,10 @@ function setupSteps(token: string): HTMLElement[] {
     copy.type = "button";
     copy.setAttribute("aria-label", `Copy the setup for ${tool}`);
     copy.addEventListener("click", () => {
-      navigator.clipboard.writeText(text).then(
-        () => (copy.textContent = "Copied"),
-        () => getSelection()?.selectAllChildren(code), // not allowed to: select it, so the person can
-      );
+      // where that isn't allowed, select it, so the person can
+      const select = () => getSelection()?.selectAllChildren(code);
+      if (navigator.clipboard) navigator.clipboard.writeText(text).then(() => (copy.textContent = "Copied"), select);
+      else select();
     });
     head.append(el("b", "", tool), copy);
     const code = el("pre", "", text);
@@ -136,14 +140,14 @@ function initTools(): void {
       const { token } = (await (await ask("/api/account/tools", "POST")).json()) as { token: string };
       $("tools-commands").replaceChildren(...setupSteps(token));
       setup.classList.remove("hidden");
-      showTools(await load());
+      await refreshTools();
     });
   });
   $("tools-drop").addEventListener("click", () => {
     void busy(box, $("tools-message"), async () => {
       await ask("/api/account/tools", "DELETE");
       hideSetup();
-      showTools(await load());
+      await refreshTools();
     });
   });
 }
@@ -239,6 +243,8 @@ export function initAccount(): void {
     void busy(password, $("account-password-message"), async () => {
       await ask("/api/account/password", "POST", { current, next });
       password.reset();
+      hideSetup(); // that token is gone too
+      await refreshTools();
       return "Your password is changed, and you are signed out everywhere else. Tools you had connected need a new token.";
     });
   });

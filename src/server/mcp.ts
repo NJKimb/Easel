@@ -24,9 +24,9 @@ export interface McpHooks {
   /** before every tool call; may return a note to put in front of the result */
   beforeCall?: (tool: string) => string | null;
   /** why this connection may no longer draw (its drawing has been replaced), if so */
-  refuse?: () => string | null;
-  /** after every tool call that beforeCall heard of, however it ended */
-  afterCall?: () => void;
+  refuse?: (tool: string) => string | null;
+  /** a tool call begins; what it returns is called when that call is over, however it ended */
+  began?: () => () => void;
   /** what the client is told about the server, in place of the artist's briefing */
   instructions?: string;
   /** the artist signed the piece */
@@ -88,17 +88,18 @@ export function createEaselMcpServer(studio: Studio, env: ToolEnv, hooks: McpHoo
       },
       async (args: unknown) => {
         const no = (why: string) => toMcp({ content: [{ type: "text", text: why }], isError: true });
-        let refused = hooks.refuse?.();
+        let refused = hooks.refuse?.(tool.name);
         if (refused) return no(refused);
         const note = hooks.beforeCall?.(tool.name) ?? null;
+        const over = hooks.began?.();
         try {
-          refused = hooks.refuse?.(); // this may have been one call too many
+          refused = hooks.refuse?.(tool.name); // this may have been one call too many
           if (refused) return no(refused);
           const r = await runTool(tool.name, args, env);
           if (r.finished) hooks.onFinish?.(r.finished);
           return toMcp(note ? { ...r, content: [{ type: "text", text: note }, ...r.content] } : r);
         } finally {
-          hooks.afterCall?.();
+          over?.();
         }
       },
     );
@@ -210,7 +211,7 @@ export function createHttpMcpHandler(studio: Studio, env: ToolEnv, version: stri
     }
     if (req.method !== "POST") return replyJson(res, 400, { error: "missing mcp-session-id" });
 
-    const refuse = () => (studio.epoch === epoch ? (hooks.refuse?.() ?? null) : "This drawing is over: the person watching has started another one. Stop now.");
+    const refuse = (tool: string) => (studio.epoch === epoch ? (hooks.refuse?.(tool) ?? null) : "This drawing is over: the person watching has started another one. Stop now.");
     const server = createEaselMcpServer(studio, env, { ...hooks, refuse }, version, false);
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),

@@ -23,11 +23,21 @@ import type { ToolEnv } from "../tools.js";
 const MAX_CONNECTIONS = 10;
 /** A drawing whose tool hasn't called for this long is taken to be left. */
 const LEFT_MS = 5 * 60_000;
+/** How long after its last call a drawing still takes one of the site's places. */
+const BUSY_MS = 60_000;
+/** Calls for one drawing, since each may write a picture to the disk. After that there are a few to sign it with. */
+const MAX_CALLS = 500;
+const SIGNING_CALLS = 10;
+/** Connections being made at once, and the size of a request. */
+const MAX_GREETINGS = 5;
+const MAX_REQUEST = 512 * 1024;
 /** Clients give up on a call after a while (Codex after 60 seconds), so the pen hurries before that. */
 const HURRY_MS = 35_000;
 const PAUSE_MS = 30_000;
 
 const START_FIRST = "Nothing is on the easel for you yet. Call start_drawing first.";
+const STOPPED = "The person watching has stopped this drawing. Stop now, and go on only if they ask you to.";
+const USED_UP = `That was the last of the ${MAX_CALLS} calls a drawing may take. Call finish to sign it.`;
 const REPLACED = "This drawing is over: another one was started on the site. Stop now, and call start_drawing only if the person asks you for a new drawing.";
 
 /** What the tools call themselves when they connect. */
@@ -72,6 +82,13 @@ export class Guests {
   private readonly running = new Set<{ since: number }>();
   private hurrying: NodeJS.Timeout | null = null;
   private starting = false;
+  private greeting = 0;
+  /** calls for the drawing on the easel */
+  private calls = 0;
+  /** goes up when everybody is disconnected, so that whoever was on the way in notices */
+  private round = 0;
+  /** when the token was made that the connections came with */
+  private since: string | null = null;
 
   constructor(private readonly deps: GuestDeps) {}
 
@@ -87,10 +104,31 @@ export class Guests {
     return this.running.size > 0 || now - this.lastCall < LEFT_MS;
   }
 
-  /** A request of a user whose token has been checked. */
-  async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  /** Whether a connected tool takes one of the site's places for drawings. */
+  busy(now = Date.now()): boolean {
+    return this.atWork(now) && (this.starting || this.running.size > 0 || (now - this.lastCall < BUSY_MS && this.held()));
+  }
+
+  /** Whether a connected tool is about to get the easel. */
+  isStarting(): boolean {
+    return this.starting;
+  }
+
+  /** Whether a connection, other than this one, has the drawing on the easel. */
+  private held(except?: Connection): boolean {
+    return [...this.connections.values()].some((c) => c !== except && c.epoch === this.deps.studio.epoch);
+  }
+
+  /** Whether tools are connected with a token that is not the one made at that time. */
+  outdated(since: string | null): boolean {
+    return this.connections.size > 0 && this.since !== since;
+  }
+
+  /** A request of a user whose token has been checked, and when that was made. */
+  async handle(req: IncomingMessage, res: ServerResponse, since: string | null): Promise<void> {
+    this.since = since;
     const given = req.headers["mcp-session-id"];
-    if (given !== undefined) {
+    if (given) {
       const known = this.connections.get(String(given));
       // the client connects anew when it hears this
       if (!known) return replyJson(res, 404, { error: "unknown mcp session" });
@@ -98,14 +136,28 @@ export class Guests {
       return known.transport.handleRequest(req, res);
     }
     if (req.method !== "POST") return replyJson(res, 400, { error: "missing mcp-session-id" });
+    if (this.greeting >= MAX_GREETINGS) return replyJson(res, 429, { error: "too many connections at once" });
+    this.greeting++;
     const connection = this.connect();
-    await connection.server.connect(connection.transport);
-    await connection.transport.handleRequest(req, res);
-    // it was no greeting, so nothing will ever come back to it
-    if (!connection.transport.sessionId) await connection.server.close();
+    try {
+      await connection.server.connect(connection.transport);
+      await connection.transport.handleRequest(req, res);
+    } finally {
+      this.greeting--;
+      // it was no greeting, or everybody was sent away meanwhile, so nothing will ever come back to it
+      const id = connection.transport.sessionId;
+      if (!id || !this.connections.has(id)) await connection.server.close();
+    }
+  }
+
+  /** Send every tool away, and have the one that is drawing put the pen down. */
+  async disconnect(): Promise<void> {
+    if (this.onEasel() && !["done", "stopped"].includes(this.deps.studio.activity)) this.deps.studio.stop();
+    await this.close();
   }
 
   async close(): Promise<void> {
+    this.round++;
     if (this.hurrying) clearInterval(this.hurrying);
     this.hurrying = null;
     const all = [...this.connections.values()];
@@ -119,27 +171,31 @@ export class Guests {
     const { studio, pen } = this.deps;
     // an env of its own: the room's would have the user's API key pay for the review
     const env: ToolEnv = { studio, pen, mode: "mcp", imageFormat: "png", glimpses: true, critique: true, pauseLimitMs: PAUSE_MS };
-    const calls: { since: number }[] = [];
+    const { round } = this;
     const server = createEaselMcpServer(
       studio,
       env,
       {
         instructions: `Easel lets you draw by hand on a sheet of paper while a person watches at ${this.deps.publicUrl}. When they ask for a drawing, call start_drawing. It puts up a fresh sheet and tells you how to draw. Then make every mark yourself with the other tools, and call finish when the picture is complete.`,
-        refuse: () => this.refuse(connection),
+        refuse: (tool) => this.refuse(connection, tool),
         beforeCall: () => {
           studio.setStatus({ turn: studio.status.turn + 1 });
-          const call = { since: Date.now() };
-          calls.push(call);
-          this.began(call);
           return null;
         },
-        afterCall: () => this.ended(calls.shift()),
+        began: () => {
+          const call = { since: Date.now() };
+          this.began(call);
+          return () => this.ended(call);
+        },
       },
       VERSION,
+      false, // the client's own model can't be asked for the review here, so the artist reviews the piece itself
     );
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => randomUUID(),
+      maxRequestBodySize: MAX_REQUEST,
       onsessioninitialized: (id) => {
+        if (round !== this.round) return;
         this.connections.set(id, connection);
         this.dropOldest();
       },
@@ -175,25 +231,30 @@ export class Guests {
   }
 
   /** Why a connection may not touch the paper, if it may not. */
-  private refuse(c: Connection): string | null {
+  private refuse(c: Connection, tool: string): string | null {
     const { studio } = this.deps;
     // a client that lost its connection comes back with a new one, and may go on with what nobody else holds
-    if (c.epoch === null && this.onEasel() && ![...this.connections.values()].some((o) => o !== c && o.epoch === studio.epoch)) c.epoch = studio.epoch;
+    if (c.epoch === null && this.onEasel() && !["done", "stopped"].includes(studio.activity) && !this.held(c)) c.epoch = studio.epoch;
     if (c.epoch === null) return START_FIRST;
-    return c.epoch === studio.epoch ? null : REPLACED;
+    if (c.epoch !== studio.epoch) return REPLACED;
+    if (studio.stopped) return STOPPED;
+    return this.calls > MAX_CALLS + (tool === "finish" ? SIGNING_CALLS : 0) ? USED_UP : null;
   }
 
   private async start(c: Connection, o: { request: string; canvas?: keyof typeof CANVAS_PRESETS; paper?: string }): Promise<{ ok: boolean; text: string }> {
     const { studio, recorder, sheet, publicUrl } = this.deps;
     const paper = o.paper === undefined ? sheet.paper : parseColor(o.paper);
     if (!paper) return { ok: false, text: `"${o.paper}" is not a paper color. Use #rrggbb or a name such as cream.` };
-    if (this.starting || (this.atWork() && c.epoch !== studio.epoch)) return { ok: false, text: "Another tool of this person is drawing right now. Let it finish, or ask them to press Stop on the site." };
+    if (c.epoch === studio.epoch && this.running.size) return { ok: false, text: "Another call of yours is still running. Wait for it, then call start_drawing again." };
+    if (this.starting || (this.atWork() && c.epoch !== studio.epoch && (this.running.size || this.held(c)))) return { ok: false, text: "Another tool of this person is drawing right now. Let it finish, or ask them to press Stop on the site." };
     const why = this.deps.refusal();
     if (why) return { ok: false, text: why };
 
     this.starting = true;
+    const { round } = this;
     try {
       await this.deps.makeRoom();
+      if (round !== this.round) return { ok: false, text: "This connection has been closed." };
       const size = CANVAS_PRESETS[o.canvas ?? "landscape"];
       const model = clientName(c.server.server.getClientVersion()?.name);
       recorder.end();
@@ -205,6 +266,7 @@ export class Guests {
       studio.addFeed("prompt", o.request);
       this.epoch = c.epoch = studio.epoch;
       this.lastCall = Date.now();
+      this.calls = 0;
     } finally {
       this.starting = false;
     }
@@ -215,13 +277,14 @@ export class Guests {
 
   private began(call: { since: number }): void {
     this.lastCall = Date.now();
+    this.calls++;
     this.running.add(call);
     this.hurrying ??= setInterval(() => this.hurry(), 1000).unref();
   }
 
-  private ended(call: { since: number } | undefined): void {
+  private ended(call: { since: number }): void {
     this.lastCall = Date.now();
-    if (call) this.running.delete(call);
+    this.running.delete(call);
     this.hurry();
     if (this.running.size || !this.hurrying) return;
     clearInterval(this.hurrying);

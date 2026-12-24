@@ -208,7 +208,10 @@ function write(text: string): void {
 /** Whether the form is on screen. */
 export const isStartFormOpen = () => !$("start").classList.contains("hidden");
 
-const RESTING: readonly Status["state"][] = ["idle", "done", "stopped", "error", "waiting"];
+const RESTING: readonly Status["state"][] = ["idle", "done", "stopped", "error"];
+/** the drawing is by the person's own tool, which rests after every call */
+let byTool = false;
+const resting = (s: Status) => RESTING.includes(s.state) || (s.state === "waiting" && !byTool);
 
 /** Show the form if it was asked for, or if nothing has been drawn yet; offer it when the artist rests. */
 function place(): void {
@@ -218,7 +221,7 @@ function place(): void {
   const was = isStartFormOpen();
   $("start").classList.toggle("hidden", !open);
   $("start-close").classList.toggle("hidden", fresh && !carrying);
-  $("new-btn").classList.toggle("hidden", open || !can || !status || !RESTING.includes(status.state));
+  $("new-btn").classList.toggle("hidden", open || !can || !status || !resting(status));
   if (open !== was) {
     if (open) offerIdeas();
     host.changed(open);
@@ -227,7 +230,7 @@ function place(): void {
 
 /** The person wants a new drawing. False if this isn't the time. */
 export function openStartForm(): boolean {
-  if (!choices || isStartFormOpen() || (status && !RESTING.includes(status.state))) return false;
+  if (!choices || isStartFormOpen() || (status && !resting(status))) return false;
   asked = true;
   place();
   prompt.focus();
@@ -252,6 +255,7 @@ $("start-close").addEventListener("click", closeStartForm);
 /** A fresh connection: offer the server's models, or hide the form when an MCP client does the drawing. */
 export function setupStartForm(msg: Extract<ServerMsg, { type: "hello" }>): void {
   status = msg.status;
+  byTool = msg.mode === "mcp";
   if ((msg.mode !== "runner" && !msg.hosted) || !msg.runner) {
     choices = null;
     place();

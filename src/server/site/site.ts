@@ -51,6 +51,8 @@ const WINDOW_MS = 15 * 60_000;
 const TRIES = { pair: 10, address: 40, account: 100 };
 /** Keys a user may have checked in that time. */
 const KEY_CHECKS = 20;
+/** Requests from a user's own tools in that time. */
+const TOOL_REQUESTS = 3000;
 /** Viewers a user may have open. */
 const VIEWERS = 10;
 /** Pictures and files that take work to make or take in: for a user in that time, and at once. */
@@ -168,7 +170,7 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
     if (path === "/api/account/tools" && (method === "POST" || method === "DELETE")) {
       const token = method === "POST" ? accounts.newToolToken(user.id) : null;
       if (!token) accounts.dropToolToken(user.id);
-      await rooms.peek(user.id)?.guests.close(); // whatever is connected used the old one
+      await rooms.peek(user.id)?.guests.disconnect(); // whatever is connected used the old one
       return replyJson(res, 200, token ? { token } : { ok: true });
     }
     /** Changing the password and deleting the account ask for the password again. */
@@ -181,9 +183,9 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       const body = await jsonBody(req);
       await confirm(text(body, "current"));
       await accounts.setPassword(user.id, text(body, "next"));
-      signIn(res, user); // everybody is signed out, but whoever changed it may stay
-      await rooms.peek(user.id)?.guests.close();
-      return hangUp();
+      await rooms.peek(user.id)?.guests.disconnect();
+      hangUp();
+      return signIn(res, user); // everybody is signed out, but whoever changed it may stay
     }
     if (path === "/api/account/delete" && method === "POST") {
       await confirm(text(await jsonBody(req), "password"));
@@ -205,7 +207,8 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
     const token = /^Bearer (\S{1,200})$/i.exec(req.headers.authorization ?? "")?.[1];
     const user = token ? accounts.whoseTool(token) : null;
     if (!user) return replyJson(res, 401, { error: `This connection token is missing or no longer works. Make a new one at ${origin} under Account.` });
-    await rooms.for(user).guests.handle(req, res);
+    if (!limiter.allow(`tools ${user.id}`, TOOL_REQUESTS)) return replyJson(res, 429, { error: "Too many requests. Wait a quarter of an hour." });
+    await rooms.for(user).guests.handle(req, res, accounts.toolTokenSince(user.id));
   };
 
   // -------------------------------------------------------------- the front door
@@ -307,7 +310,7 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
         console.error("[easel] tidying up failed:", err);
       }
     }, ms).unref();
-  const chores = [every(HANG_UP_MS, hangUp), every(TIDY_MS, () => rooms.tidy())];
+  const chores = [every(HANG_UP_MS, () => (hangUp(), rooms.checkGuests())), every(TIDY_MS, () => rooms.tidy())];
 
   const bound = server.address();
   return {
