@@ -97,6 +97,8 @@ function overhear(msg: ServerMsg): void {
   if (msg.type === "start_reply") startForm.startReplied(msg);
   else if (msg.type === "hello") {
     mode = msg.mode; // who draws now, which decides what is news
+    hosted = msg.hosted === true;
+    showAccount(hosted);
     overheard = msg.status;
   } else if (msg.type === "finished") tellFinished(msg);
   else if (msg.type === "status") {

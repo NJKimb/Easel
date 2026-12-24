@@ -61,6 +61,8 @@ export interface GuestDeps {
   publicUrl: string;
   /** why no drawing can be started now, if none can */
   refusal(): string | null;
+  /** why the site has no place for a drawing now, if it has none */
+  full(): string | null;
   /** the easel is about to be taken: whoever is winding down there lets go first */
   makeRoom(): Promise<void>;
 }
@@ -233,6 +235,9 @@ export class Guests {
   /** Why a connection may not touch the paper, if it may not. */
   private refuse(c: Connection, tool: string): string | null {
     const { studio } = this.deps;
+    // a drawing that was left alone has given up its place, and needs one to go on; signing it takes none
+    const full = this.onEasel() && !studio.stopped && tool !== "finish" && !this.busy() ? this.deps.full() : null;
+    if (full && (c.epoch === null || c.epoch === studio.epoch)) return full;
     // a client that lost its connection comes back with a new one, and may go on with what nobody else holds
     if (c.epoch === null && this.onEasel() && !["done", "stopped"].includes(studio.activity) && !this.held(c)) c.epoch = studio.epoch;
     if (c.epoch === null) return START_FIRST;
@@ -254,7 +259,7 @@ export class Guests {
     const { round } = this;
     try {
       await this.deps.makeRoom();
-      if (round !== this.round) return { ok: false, text: "This connection has been closed." };
+      if (round !== this.round || ![...this.connections.values()].includes(c)) return { ok: false, text: "This connection has been closed." };
       const size = CANVAS_PRESETS[o.canvas ?? "landscape"];
       const model = clientName(c.server.server.getClientVersion()?.name);
       recorder.end();

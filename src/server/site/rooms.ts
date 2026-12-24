@@ -32,6 +32,8 @@ const PLENTY_OF_ROOMS = 40;
 const KEEP_LESS_MS = 5 * 60_000;
 /** What a viewer may send in a minute. Every message is written to the recording. */
 const PER_MINUTE = { nudge: 20, other: 120 };
+/** Messages that may wait for an artist who has stopped. */
+const NUDGES_WAITING = 20;
 /** How long to give a halted model to let go. */
 const GOODBYE_MS = 3000;
 
@@ -154,6 +156,7 @@ export class Rooms {
       recorder,
       sheet: SHEET,
       publicUrl: opts.publicUrl,
+      full: () => this.full(user.id),
       refusal: () => (runnerAtWork() || starting ? "The site is drawing for this person right now. Let it finish, or ask them to press Stop there." : noMore()),
       makeRoom: async () => {
         runner.halt();
@@ -197,6 +200,8 @@ export class Rooms {
         if (tooMany) return;
         // these can set the artist to work again, and that takes a place too
         const wakes = msg.type === "nudge" ? !guests.onEasel() && !studio.stopped && !studio.paused : msg.type === "control" && msg.action === "resume";
+        if (wakes && guests.isStarting()) return; // the easel is being cleared for it
+        if (msg.type === "nudge" && studio.nudges.length >= NUDGES_WAITING) return;
         const full = wakes && !atWork() ? this.full(user.id) : null;
         if (full) return void studio.addFeed("system", full);
         return guests.onEasel() ? guestControls(msg) : controls(msg);

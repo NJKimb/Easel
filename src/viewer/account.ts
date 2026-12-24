@@ -112,7 +112,7 @@ export function toolCommands(url: string, token: string): { tool: string; how: s
 const refreshTools = () => load().then(showTools, () => undefined);
 
 function setupSteps(token: string): HTMLElement[] {
-  return toolCommands(mcpUrl, token).map(({ tool, how, text }) => {
+  return toolCommands(mcpUrl || `${location.origin}/mcp`, token).map(({ tool, how, text }) => {
     const step = el("div", "tool-step");
     const head = el("div", "service-head");
     const copy = el("button", "", "Copy");

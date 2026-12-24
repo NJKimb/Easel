@@ -247,13 +247,14 @@ export async function startSite(opts: SiteOptions): Promise<Site> {
       const now = making.get(user.id) ?? 0;
       if (now >= HEAVY.atOnce || !limiter.allow(`heavy ${user.id}`, HEAVY.tries)) throw new Refusal(429, "That was a lot at once. Try again in a while.");
       making.set(user.id, now + 1);
-      res.once("close", () => {
+      // until the work is done: whoever hangs up doesn't stop it
+      return rooms.for(user).desk.handle(req, res).finally(() => {
         const left = making.get(user.id)! - 1;
         if (left) making.set(user.id, left);
         else making.delete(user.id);
       });
     }
-    rooms.for(user).desk.handle(req, res);
+    await rooms.for(user).desk.handle(req, res);
   };
 
   const server = createServer((req, res) => {

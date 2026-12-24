@@ -43,7 +43,8 @@ export interface HubOptions extends DeskOptions {
 
 /** The part of a hub that doesn't mind which server it is on. Whoever calls it has checked where the request comes from. */
 export interface Desk {
-  handle(req: IncomingMessage, res: ServerResponse): void;
+  /** Answers by itself, whatever happens. Resolves when the work for the request is over, which can be after its sender has gone. */
+  handle(req: IncomingMessage, res: ServerResponse): Promise<void>;
   upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
   /** how many viewers are watching */
   viewers(): number;
@@ -83,7 +84,7 @@ export async function startHub(studio: Studio, opts: HubOptions): Promise<Hub> {
     if (!parseTarget(req.url)) return reply(res, 400, "bad request");
     if (!trustedHost(req, opts.host)) return reply(res, 403, "forbidden");
     if (req.method !== "GET" && req.method !== "HEAD" && req.url !== "/mcp" && !sameOrigin(req)) return reply(res, 403, "forbidden");
-    desk.handle(req, res);
+    void desk.handle(req, res);
   });
   const port = await listen(server, opts.host, opts.port);
   const name = { "0.0.0.0": "127.0.0.1", "::": "[::1]" }[opts.host] ?? (isIP(opts.host) === 6 ? `[${opts.host}]` : opts.host);
@@ -204,9 +205,9 @@ export function createDesk(studio: Studio, opts: DeskOptions): Desk {
   });
 
   return {
-    handle: (req, res) => {
+    handle: async (req, res) => {
       try {
-        handleHttp(req, res, studio, opts, timelapses);
+        await handleHttp(req, res, studio, opts, timelapses);
       } catch (err) {
         console.error("[easel] request failed:", req.method, req.url, err);
         if (!res.headersSent) reply(res, 500, "something went wrong");
@@ -320,7 +321,7 @@ export function parseTarget(target: string | undefined): { path: string; query: 
   }
 }
 
-function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: DeskOptions, timelapses: Timelapses): void {
+function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, opts: DeskOptions, timelapses: Timelapses): void | Promise<void> {
   const target = parseTarget(req.url);
   if (!target) return reply(res, 400, "bad request");
   const { path } = target;
@@ -333,8 +334,7 @@ function handleHttp(req: IncomingMessage, res: ServerResponse, studio: Studio, o
   }
   if (path === "/api/reference" && req.method === "POST") {
     if (!opts.references) return replyJson(res, 404, { error: "reference images are not enabled" });
-    void handleReferenceUpload(req, res, opts.references);
-    return;
+    return handleReferenceUpload(req, res, opts.references);
   }
   const session = /^\/api\/sessions\/([^/]+)$/.exec(path);
   if (session && req.method === "DELETE") {
@@ -412,8 +412,8 @@ function sendFile(res: ServerResponse, data: Buffer, name: string): void {
 }
 
 /** Run a request that takes a while, and answer it whatever happens. */
-function answer(res: ServerResponse, job: () => Promise<void>): void {
-  job().catch((err: unknown) => {
+function answer(res: ServerResponse, job: () => Promise<void>): Promise<void> {
+  return job().catch((err: unknown) => {
     if (res.headersSent) return void res.destroy();
     if (err instanceof NothingDrawnError) return reply(res, 404, err.message);
     if (err instanceof BusyError) return reply(res, 503, err.message);

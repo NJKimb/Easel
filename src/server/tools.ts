@@ -139,7 +139,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     run: async (input: z.infer<typeof lookSchema>, env) => {
       const st = env.studio;
       st.setStatus({ state: "looking" });
-      const v = await look(st, input, env.imageFormat);
+      const v = await onThisSheet(st, look(st, input, env.imageFormat));
       const only = input.layers ? ` Showing only: ${input.layers.join(", ")}.` : "";
       st.addFeed("look", `Stepped back to look at the whole canvas${lookedHow(input)}.${only}`, dataUrl(v.image));
       const where = v.mirrored ? `at 1:1. ${describeFrame(v)}` : "at 1:1: image pixels are canvas pixels.";
@@ -162,7 +162,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
     run: async (input: z.infer<typeof lookCloserSchema>, env) => {
       const st = env.studio;
       st.setStatus({ state: "looking" });
-      const v = await closer(st, { x: input.x, y: input.y, w: input.width, h: input.height }, env.imageFormat, input);
+      const v = await onThisSheet(st, closer(st, { x: input.x, y: input.y, w: input.width, h: input.height }, env.imageFormat, input));
       st.addFeed("look", `Leaned in on ${describeRegion(v)}${lookedHow(input)}.`, dataUrl(v.image));
       return {
         content: [text(`Region ${describeRegion(v)}${lookedHow(input)}. ${describeFrame(v)}${v.tones ? `\nTones: ${v.tones}` : ""}`), image(v.image)],
@@ -184,7 +184,7 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
         return { content: [text(`Reference image (${st.reference.width}×${st.reference.height} px), as it was given to you. Its pixels are not canvas coordinates.`), image(st.reference)] };
       }
       const ref = (await referenceSheet(st, input.fit))!;
-      const v = await viewReference(ref, rectOf(input.region), env.imageFormat, input);
+      const v = await onThisSheet(st, viewReference(ref, rectOf(input.region), env.imageFormat, input));
       st.addFeed("look", `Studied the reference${input.region ? `, ${describeRegion(v)}` : ""}${lookedHow(input)}.`, dataUrl(v.image));
       return {
         content: [
@@ -315,6 +315,14 @@ Example, a roof line, a sun and a hill: {"tool": "ink", "note": "roof, sun and h
 
 export const TOOL_BY_NAME = new Map(TOOLS.map((t) => [t.name, t]));
 
+/** Wait for something about the sheet that is up now. Throws if there is another one by then: it is no news to that. */
+async function onThisSheet<T>(st: Studio, job: Promise<T>): Promise<T> {
+  const { epoch } = st;
+  const result = await job;
+  if (st.epoch !== epoch) throw new StoppedError();
+  return result;
+}
+
 /** Validate and run one tool call, serialized with every other call, and add the footer. */
 export async function runTool(name: string, rawInput: unknown, env: ToolEnv, callId?: string): Promise<ToolResult> {
   const def = TOOL_BY_NAME.get(name);
@@ -338,7 +346,7 @@ export async function runTool(name: string, rawInput: unknown, env: ToolEnv, cal
       if (want > 0 && st.marks.length + want > st.limits.maxMarks) {
         return withFooter(fail(`That would pass the limit of ${st.limits.maxMarks} marks for this session. Wrap up and call finish.`), env);
       }
-      const result = await def.run(parsed.data, env, callId);
+      const result = await onThisSheet(st, def.run(parsed.data, env, callId));
       if (result.isError) {
         const first = result.content.find((c) => c.type === "text");
         reportRejected(env, name, first?.type === "text" ? first.text : "rejected", rawInput);
@@ -554,7 +562,7 @@ async function runPreview(input: DrawInput, env: ToolEnv): Promise<ToolResult> {
   if (cut && !cut.ok) return fail(describeProblem(cut.problem));
   if (cut) for (const s of strokes) s.style.stencil = cut.id;
   st.setStatus({ state: "looking" });
-  const v = await preview(st, strokes, env.imageFormat);
+  const v = await onThisSheet(st, preview(st, strokes, env.imageFormat));
   const n = strokes.length;
   const what = `${n} stroke${n > 1 ? "s" : ""}`;
   if (!v) return { content: [text(`Preview: none of those ${what} would land on the paper.`)] };
@@ -598,10 +606,10 @@ async function runCompare(input: z.infer<typeof compareSchema>, env: ToolEnv): P
   let v: RegionView;
   let intro: string;
   if (input.overlay) {
-    v = await overlayContours(st, ref, want, env.imageFormat, input);
+    v = await onThisSheet(st, overlayContours(st, ref, want, env.imageFormat, input));
     intro = `Your canvas, ${describeRegion(v)}${how}, with the reference's main contours over it in magenta (only in this image, not on the paper). Where your edge and the magenta line part, that is how far off it is. ${describeFrame(v)}`;
   } else {
-    const pair = await sideBySide(st, ref, want, env.imageFormat, input);
+    const pair = await onThisSheet(st, sideBySide(st, ref, want, env.imageFormat, input));
     v = pair;
     intro = `${pair.layout === "beside" ? "The reference on the left, your canvas on the right" : "The reference on top, your canvas below it"}, both ${describeRegion(v)}${how}. The rulers on both are the same true canvas coordinates${v.mirrored ? ", with x running from right to left" : ""}.`;
   }
